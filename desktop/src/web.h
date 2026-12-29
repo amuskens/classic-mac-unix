@@ -66,11 +66,15 @@ enum {
 };
 enum {
 	WS_BOLD = 1, WS_ITALIC = 2, WS_UNDER = 4, WS_STRIKE = 8,
-	WS_PRE = 16,	/* text: fixed cells, kept as written. A break: one the page asked for (<br>) */
+	WS_PRE = 16,	/* text: kept as written, lines not broken at blanks. A break: one the page asked for (<br>) */
 	WS_CENTER = 32, WS_BIG = 64, WS_RIGHT = 128,
 	WS_NOUNDER = 256,	/* a link the page wants without its line */
-	WS_BG = 512		/* bg is painted behind the text */
+	WS_BG = 512,		/* bg is painted behind the text */
+	/* The family, of the faces Expedition has (web_font.c): neither
+	 * is sans, which in body text is the desktop's own font. */
+	WS_SERIF = 1024, WS_MONO = 2048
 };
+#define WS_FAMILY (WS_SERIF | WS_MONO)
 
 typedef struct {
 	uint8_t kind;
@@ -233,13 +237,28 @@ typedef struct {
 	uint32_t first;		/* its first WebFrag */
 } WebLine;
 
+/* The faces text is drawn in: family (sans, serif, mono), then WS_BIG,
+ * then WS_BOLD. Sans that is not big is the desktop's font (gfx.c); the
+ * others are bundled (web_font.c). */
+enum { WEB_FACES = 12 };
+static inline int web_face(int style)
+{
+	return (style & WS_MONO ? 8 : style & WS_SERIF ? 4 : 0) + (style & WS_BIG ? 2 : 0) + (style & WS_BOLD ? 1 : 0);
+}
+int web_face_bundled(int face);
+/* Each character's advance in a bundled face (0 below a blank). */
+void web_face_widths(int face, uint8_t cw[256]);
+/* Draw n characters of MacRoman in a bundled face, going by the advances
+ * cw (web_face_widths). Returns the x after them. */
+int web_face_draw(Surface *s, int face, int x, int base, const unsigned char *t, int n, uint8_t ink, const uint8_t *cw);
+
 typedef struct {
 	WebFrag *frags;
 	int n_frags, cap_frags;
 	WebLine *lines;
 	int n_lines, cap_lines;
 	int width, height;
-	uint8_t cw[2][256];	/* the width of each character, plain and bold */
+	uint8_t cw[WEB_FACES][256];	/* the advance of each character in each face (web_face), in pixels */
 	int rom;		/* the Mac's own fonts: all of MacRoman can be drawn */
 } WebLayout;
 

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "finder.h"
 #include "web.h"
+#include "web_css.h"
 
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -2706,6 +2707,134 @@ static void test_start_order(void)
 	web_close(&web);
 }
 
+/* The faces: families from style sheets, <font face> and elements, and
+ * each face measured as it is drawn. */
+static int family_of(const WebItem *it) { return it ? it->style & WS_FAMILY : -1; }
+
+static void test_fonts(const char *pages)
+{
+	static const struct { const char *list; int fam; } lists[] = {
+		{ "Georgia, serif", FAM_SERIF }, { "\"Times New Roman\", Times", FAM_SERIF }, { "'Palatino Linotype'", FAM_SERIF },
+		{ "Garamond", FAM_SERIF }, { "Cambria", FAM_SERIF }, { "Book Antiqua", FAM_SERIF }, { "serif", FAM_SERIF },
+		{ "Noto Serif, Georgia", FAM_SERIF }, { "Consolas, monospace", FAM_MONO }, { "Courier New", FAM_MONO },
+		{ "ui-monospace, SFMono-Regular", FAM_MONO }, { "Lucida Console", FAM_MONO }, { "Menlo", FAM_MONO },
+		{ "Monaco", FAM_MONO }, { "Fira Code", FAM_MONO }, { "DejaVu Sans Mono", FAM_MONO },
+		{ "Arial, Helvetica, sans-serif", FAM_SANS }, { "Verdana", FAM_SANS }, { "system-ui", FAM_SANS },
+		{ "-apple-system, BlinkMacSystemFont, 'Segoe UI'", FAM_SANS }, { "Source Sans Pro", FAM_SANS },
+		{ "Unheard Of, Tahoma", FAM_SANS }, { "  TIMES  ,  arial", FAM_SERIF }, { "Fancy Script, cursive", -1 },
+		{ "", -1 }, { ",,,", -1 }, { "\"\"", -1 },
+	};
+	for (unsigned i = 0; i < sizeof lists / sizeof lists[0]; i++)
+		CHECK(css_family(lists[i].list) == lists[i].fam, "font-family %s: %d", lists[i].list, css_family(lists[i].list));
+
+	size_t n;
+	char *body = slurp(pages, "fonts.html", &n);
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+	WebDoc d;
+	web_parse(&d, "http://example.test/fonts.html", "text/html", body, n, 1 << 20, &ws);
+	static const struct { const char *text; int fam; } want[] = {
+		{ "Serif heading", WS_SERIF }, { "Serif body", WS_SERIF }, { "Bold serif", WS_SERIF }, { "Italic serif", WS_SERIF },
+		{ "Sans heading", 0 }, { "Sans body", 0 }, { "code words", WS_MONO }, { "kbd", WS_MONO }, { "samp", WS_MONO },
+		{ "tt words", WS_MONO }, { "var words", 0 }, { "Mono heading", WS_MONO }, { "Mono body", WS_MONO },
+		{ "Bold mono", WS_MONO }, { "pre text", WS_MONO }, { "Sans by its list", 0 }, { "Shorthand words", WS_SERIF },
+		{ "Spaced shorthand", WS_MONO }, { "Unknown family", WS_SERIF }, { "Font face words", WS_SERIF },
+		{ "Courier face", WS_MONO }, { "span words", WS_SERIF }, { "serif code", WS_MONO }, { "Proportional pre", WS_SERIF },
+	};
+	for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++)
+		CHECK(family_of(item_with(&d, want[i].text)) == want[i].fam, "\"%s\" in family %x: %x", want[i].text, want[i].fam,
+		      family_of(item_with(&d, want[i].text)));
+	const WebItem *it = item_with(&d, "Serif heading");
+	CHECK(it && it->style & WS_BIG && it->style & WS_BOLD, "the serif heading is big and bold");
+	it = item_with(&d, "Shorthand words");
+	CHECK(it && it->style & WS_BOLD && it->style & WS_ITALIC && !(it->style & WS_BIG), "font: italic bold 12px/1.5 ...");
+	it = item_with(&d, "pre text");
+	CHECK(it && it->style & WS_PRE, "<pre> is kept as written");
+	it = item_with(&d, "var words");
+	CHECK(it && it->style & WS_ITALIC, "<var> is slanted");
+
+	/* Measured as drawn: each fragment is as wide as its characters' advances
+	 * in its face, and drawing them moves the pen exactly that far. */
+	WebLayout l = { 0 };
+	web_layout(&l, &d, 560);
+	check_layout(&l, &d, 560, "fonts.html");
+	int bad = 0, faces = 0;
+	for (int i = 0; i < l.n_frags; i++) {
+		const WebFrag *f = &l.frags[i];
+		const WebItem *fi = &d.items[f->item];
+		if (f->asc < 0 || fi->kind != WI_TEXT) continue;
+		int face = web_face(fi->style), w = 0;
+		for (uint32_t k = 0; k < f->len; k++) w += l.cw[face][(unsigned char)d.pool[f->text + k]];
+		if (w != f->w) bad++;
+		if (web_face_bundled(face)) {
+			faces |= 1 << face;
+			uint8_t tmp[64 * 40];
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 64, 40, 64);
+			if (web_face_draw(&t, face, 3, 30, (const unsigned char *)d.pool + f->text, (int)f->len, 1, l.cw[face]) - 3 != w) bad++;
+		}
+	}
+	CHECK(!bad, "%d fragments measured otherwise than drawn", bad);
+	CHECK(faces == (1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10),
+	      "the page uses the faces it asks for: %x", faces);
+	/* <pre> in Mono: its columns line up by whole characters */
+	const WebFrag *a = frag_with(&l, &d, "pre text"), *b = frag_with(&l, &d, "columns");
+	CHECK(a && b && a->x == b->x && a->w == b->w && a->w == 34 * l.cw[8]['0'], "<pre> lines up in columns");
+	web_layout_free(&l);
+	web_doc_free(&d);
+
+	/* Every bundled face: the tables agree with the strike, Mono is of one
+	 * width, every character has ink but the blanks, and the ink stays in
+	 * the line that the layout gives the face. */
+	for (int face = 0; face < WEB_FACES; face++) {
+		if (!web_face_bundled(face)) continue;
+		uint8_t cw[256], tmp[80 * 60];
+		web_face_widths(face, cw);
+		int big = face & 2, asc = big ? 20 : 10, h = big ? 30 : 15, wide = 0, blank = 0, out = 0;
+		for (int c = 32; c < 256; c++) {
+			if (face >= 8 && cw[c] != cw['0']) wide++;
+			unsigned char ch = (unsigned char)c;
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 80, 60, 80);
+			web_face_draw(&t, face, 20, 20 + asc, &ch, 1, 1, cw);
+			int ink = 0;
+			for (int y = 0; y < 60; y++)
+				for (int x = 0; x < 80; x++)
+					if (tmp[y * 80 + x]) {
+						ink++;
+						/* accents on capitals may reach above the line */
+						if (y >= 20 + h || y < 20 - (big ? 8 : 4)) out++;
+					}
+			if (!ink && c != ' ' && c != 0xca) blank++;
+		}
+		CHECK(!wide && !blank && !out, "face %d: %d of other widths, %d blank, %d pixels off the line", face, wide, blank, out);
+	}
+
+	/* Plain text is in Mono */
+	static const char plain[] = "plain text\nin two lines\n";
+	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20, NULL);
+	it = item_with(&d, "plain text");
+	CHECK(d.kind == 2 && it && it->style & WS_MONO && it->style & WS_PRE, "plain text in Mono: kind %d", d.kind);
+	web_doc_free(&d);
+
+	if (shots) {
+		surface_init(&surf, pix, W, H, SW);
+		web_init(&web, 2 << 20);
+		web_resize(&web, W, H);
+		web_open(&web, "http://example.test/fonts.html");
+		web_page(&web, "http://example.test/fonts.html", "text/html", body, n, 0);
+		web_draw(&web, &surf);
+		shot("20-fonts");
+		web.sy = web.lay.height - (H - WEB_TOOLBAR_H - WEB_STATUS_H);
+		web_draw(&web, &surf);
+		shot("21-fonts-end");
+		body = NULL;
+		web_close(&web);
+	}
+	free(body);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -2729,6 +2858,7 @@ int main(int argc, char **argv)
 	test_files_edges();
 	test_together(argv[2]);
 	test_start_order();
+	test_fonts(argv[1]);
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

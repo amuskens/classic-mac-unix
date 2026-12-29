@@ -295,7 +295,7 @@ not a blocker of advertising.
 | | |
 |---|---|
 | Pages | HTML in UTF-8, Latin-1 or Windows-1252, and plain text. Characters outside MacRoman become their nearest ASCII form or `?`. |
-| Text | Headings, paragraphs, bold, italic (slanted from the plain font), underline, strike-through, lists, block quotes, rules and preformatted text. One font in two sizes. |
+| Text | Headings, paragraphs, bold, italic (slanted from the upright face), underline, strike-through, lists, block quotes, rules and preformatted text. Three families in two sizes, regular and bold: see [Fonts](#fonts). |
 | Style sheets | See below. |
 | Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. Command-I turns pictures off; counting pixels are never fetched (see Reading). |
@@ -305,7 +305,7 @@ not a blocker of advertising.
 | Local files | `file:///path` or a path in the address field, or a bookmark, for files in `~/Downloads/Expedition` and `/usr/share/doc`; a double-click in Finder or `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
 | Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
-| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
+| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), fonts that pages download (`@font-face`: pages get the bundled faces instead, see [Fonts](#fonts)), frames, video and sound, large downloads, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
@@ -314,6 +314,44 @@ answered Expedition's requests with a test for robots that needs scripts.
 `WEB_SEARCH` in `desktop/src/web.h` names the service. FrogFind's results
 lead to its own reader, not to the sites: what Reading says of that reader
 holds for them too.
+
+## Fonts
+
+Pages are drawn in three families, each regular and bold, at a body size
+and at a big size (headings, and text at 150% or more):
+
+| family | body | big | for |
+|---|---|---|---|
+| Sans | the desktop's font: Geneva 9 from the Quadra ROM, or Desk Sans | Expedition Sans, 24 pixels | Arial, Helvetica, Verdana, Tahoma, `system-ui`, `sans-serif`, and pages that name no family |
+| Serif | Expedition Serif, 13 pixels | Expedition Serif, 24 pixels | Times, Times New Roman, Georgia, Garamond, Palatino, Book Antiqua, Cambria, `serif` |
+| Mono | Expedition Mono, 12 pixels (7 wide) | Expedition Mono, 24 pixels | Courier, Courier New, Consolas, Menlo, Monaco, Lucida Console, `monospace`, `ui-monospace` |
+
+The Expedition faces are one-bit glyphs made from the Liberation fonts
+2.1.5, which have the widths of Arial, Times New Roman and Courier New, by
+[mkwebfont.py](../desktop/tools/mkwebfont.py) and kept in `desk`
+(`desktop/src/web_font_data.h`; [licence](../rootfs/usr/share/licenses/web-fonts.txt)).
+They cover MacRoman 32 to 255 and take 63 KB of the program: `desk` grows by 64 KB, about 4%, and the pages are shared by every desktop client like the rest of its text.
+Nothing is rendered from outlines on the Mac. Italic is the upright face
+slanted, as before.
+
+A family comes from `font-family`, the `font` shorthand and `<font
+face>`: the first name in the list that Expedition knows wins, and a name
+not in its list goes by what it says of itself (Fira Code is Mono, Noto
+Serif is Serif, Source Sans Pro is Sans). A list with no name it knows
+changes nothing. `<pre>`, `<code>`, `<kbd>`, `<samp>`, `<tt>`,
+`<listing>`, `<xmp>`, `<plaintext>`, plain-text pages and page sources are
+in Mono; `<var>` stays slanted.
+
+Body text in Sans stays in the desktop's font: Geneva 9 from the ROM is
+drawn for that size and is crisper than any reduction of an outline font.
+Big Sans text was the desktop's font drawn twice as large, in blocks of
+four pixels; Expedition Sans at 24 pixels reads better and matches the
+big Serif and Mono, so headings use it. Every face has whole-pixel
+advances, read into a table for each face once per layout, so a line is
+measured and drawn with the same widths. Text kept as written
+(`white-space: pre`) is set in its own family and cut at the window's edge
+character by character; `<pre>` lines up in columns because Mono is of
+one width.
 
 ## Cookies
 
@@ -379,7 +417,7 @@ What it takes from them:
 | | |
 |---|---|
 | Hiding | `display: none`, `visibility: hidden`, and the ways pages hide text for screen readers: absolute positions far off the page, 1-pixel boxes with `clip`, `overflow: hidden` at height 0, `text-indent` of -999px or more, and `font-size: 0`. |
-| Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
+| Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `font-family` (see [Fonts](#fonts)), the `font` shorthand's style, weight, size and family, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
 | Selectors | Types, classes, ids, `*`, attributes with every operator, descendant, child and both sibling combinators, `:not()`, `:is()` and `:where()` with simple selectors in them, `:first-child`, `:nth-child()`, `:link`, `:root`. A selector that needs what comes later in the page (`:last-child`, `:empty`) or a state Expedition does not have (`:hover`, `:focus`, `::before`) does not match. |
 | Rules | Specificity, order and `!important`. `@media` by width and type; when the window's width crosses a width the page's sheets or `media` attributes name, the page is read again, keeping what was typed and the pictures that came; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
 
@@ -439,6 +477,7 @@ almost all of its memory with it.
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
 | `desktop/src/web_reader.c` | The tables the reader view and lean fetching go by: the names that mark furniture, the words of a page that asks for scripts, the addresses of counting pictures, which hosts are one site, FrogFind's reader. |
 | `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
+| `desktop/src/web_font.c`, `web_font_data.h` | The bundled faces ([Fonts](#fonts)): their advances and drawing their glyphs. `desktop/tools/mkwebfont.py` makes the header from the Liberation fonts. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
 | `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking; the window and its event loop. |
 | `desktop/src/web_confine.c`, `web_policy.h`, `web_local.h` | What `deskweb` and its starter give up, the starter itself, and the self-test. The list of system calls the helper needs and the addresses it does not connect to, shared with the helper. |
@@ -959,8 +998,14 @@ pictures off through another width. Then the order the application
 starts in: the home page is made with the window, before the bookmarks
 are read and before a failed confinement is known, and must be made
 again with both (in its place in history, and not while a page named on
-the command line is on its way). It writes pictures of the window to
-`desktop/obj/shots`.
+the command line is on its way). Last, the faces on `fonts.html`: font
+lists as `font-family`, the `font` shorthand and `<font face>` give them,
+the elements in Mono, plain text in Mono, every fragment as wide as its
+characters' advances and drawing it moving the pen as far, `<pre>` in
+columns, and each bundled face of one width where it is Mono, with ink
+for every character but the blanks and inside its line. It writes
+pictures of the window to `desktop/obj/shots` (`web-20-fonts`,
+`web-21-fonts-end` for the faces).
 
 The redirect rule of the helper is not in these tests: the helper needs
 libcurl. It was tried on the build host (libcurl 8.7.1) against a local
