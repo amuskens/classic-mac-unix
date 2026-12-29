@@ -55,7 +55,7 @@ soak_period=$(num "$(cget soak_period 300)" 300)
 reboot_cycles=$(num "$(cget reboot_cycles 0)" 0)
 soak_cycles=$(num "$(cget soak_cycles 0)" 0)
 reboot_duo=$(cget reboot_duo no)
-tests=$(cget tests identity,boot,desk,ssh,apps,idle,sound,wifi,soak)
+tests=$(cget tests identity,boot,desk,ssh,apps,pair,idle,sound,wifi,soak)
 app=$(cget app SimpleText)
 # Macs on a Mac without an FPU (the Duo 230, docked in a MiniDock or not):
 # auto = only with a MacBox that hides the FPU from Mac OS when the host
@@ -294,7 +294,18 @@ case $appram in ''|*[!0-9]*) appram=6;; esac
 case $cap in ''|*[!0-9]*) ;; *) [ "$appram" -gt "$cap" ] && appram=$cap;; esac
 # 0: no console Mac on this machine (S05machine)
 ccap=$(awk -F= '$1 == "COPLAND_CONSOLE_RAM" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
-mem_ok() { [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge $((appram * 1024 + 1536)) ]; }
+# The launchers' own rule (macbox-mem.sh, docs/low-ram.md): the Macs this
+# machine may run at once, and MemAvailable (plus half the free swap) for
+# a Mac of appram MB, cold (default) or a clone of its snapshot, with the
+# tier's reserve for the desktop left over. Without the shared file (an
+# older image), the old rule: profile RAM + 1.5 MB.
+if [ -r /usr/share/copland/macbox-mem.sh ]; then
+    . /usr/share/copland/macbox-mem.sh
+    mem_ok() { mem_why=$(mac_admit "$appram" "${1:-cold}"); }
+else
+    mem_ok() { mem_why="MemAvailable below ${appram} MB + 1.5 MB"
+        [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge $((appram * 1024 + 1536)) ]; }
+fi
 wait_log() { # pattern seconds count: until the log has count matching lines
     j=0
     while [ $j -lt "$2" ]; do
@@ -336,8 +347,60 @@ apps_possible() {
     [ -n "$user" ] && [ "$user" != root ] || { echo "no session user"; return 1; }
     [ -f /etc/macbox/ROM ] || { echo "no Mac ROM on this card"; return 1; }
     [ -f "/etc/macbox/apps/$app" ] || { echo "no profile $app"; return 1; }
-    mem_ok || { echo "MemAvailable below ${appram} MB + 1.5 MB"; return 1; }
+    mem_ok "${1:-cold}" || { echo "not enough memory for a ${appram} MB Mac: ${mem_why#memory: }"; return 1; }
     return 0
+}
+
+# T4b: two app Macs at once (docs/low-ram.md), with the first one still
+# running from app_warm. Skipped where only one may run (COPLAND_MACS_MAX
+# 1) or memory is short; a refusal by macbox-app is a SKIP too. PASS when
+# the second reaches its idle point, both still run 60 s later, and the
+# OOM killer ended nothing and desk and dropbear kept their pids.
+app_pair() {
+    want pair || return 0
+    mm=$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+    if [ "$mm" = 1 ]; then step app_pair SKIP "this machine runs one Mac at a time"; return 0; fi
+    log2=/var/log/macbox-app-$user-$app-2.log
+    # macbox-app runs one launch of a profile at a time unless
+    # /etc/macbox/allow-duplicates exists: made for this launch only (and
+    # removed again unless the owner had made it), so the second Mac is a
+    # second clone of the same snapshot
+    if ! grep -q 'restore: first idle' "$applog" 2>/dev/null; then step app_pair SKIP "no first Mac running"; return 0; fi
+    mem_ok clone || { step app_pair SKIP "not enough memory for a second Mac: ${mem_why#memory: }"; return 0; }
+    k0=$(awk '/^oom_kill / { print $2 }' /proc/vmstat); dp0=$(desk_pid); sp0=$(pidof dropbear | tr ' ' '\n' | sort -n | head -1)
+    rm -f "$log2"
+    t0=$(ucs)
+    # macbox-app itself, as desk-app runs it: desk-app brings a running
+    # launch to the front instead of starting another
+    dup=
+    [ -e /etc/macbox/allow-duplicates ] || { : > /etc/macbox/allow-duplicates && dup=1; }
+    as_user "doas -n /usr/sbin/macbox-app $app" > pair-launch.txt 2>&1 < /dev/null
+    [ -z "$dup" ] || rm -f /etc/macbox/allow-duplicates
+    j=0
+    while [ $j -lt 900 ] && ! grep -q -E 'restore: first idle|ended after' "$log2" 2>/dev/null; do
+        grep -q -E 'at a time|not enough free memory|already running' pair-launch.txt 2>/dev/null && break
+        sleep 2; j=$((j + 2))
+    done
+    t1=$(ucs)
+    cp "$log2" app-pair.log 2>/dev/null
+    if grep -q -E 'at a time|not enough free memory|already running' pair-launch.txt 2>/dev/null; then
+        step app_pair SKIP "refused: $(grep -o -E '[^:]*(at a time|not enough free memory|already running).*' pair-launch.txt | head -1)"
+        return 0
+    fi
+    if ! grep -q 'restore: first idle' "$log2" 2>/dev/null; then
+        step app_pair FAIL "the second Mac reached no idle point in $(( (t1 - t0) / 100 )) s (app-pair.log)"
+        return 0
+    fi
+    sleep 60
+    n=$(ls /run/macbox/app*-"$app"-[0-9].pid 2>/dev/null | wc -l)
+    k1=$(awk '/^oom_kill / { print $2 }' /proc/vmstat); dp1=$(desk_pid); sp1=$(pidof dropbear | tr ' ' '\n' | sort -n | head -1)
+    avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo); swap=$(awk '/^SwapTotal:/ { t = $2 } /^SwapFree:/ { f = $2 } END { print t - f }' /proc/meminfo)
+    what="second idle after $(( (t1 - t0) / 100 )) s; $n running; MemAvailable $avail KB, swap used $swap KB"
+    if [ "$n" -lt 2 ]; then step app_pair FAIL "only $n Mac(s) still running 60 s later; $what"
+    elif [ "${k1:-0}" != "${k0:-0}" ]; then step app_pair FAIL "$(( ${k1:-0} - ${k0:-0} )) OOM kill(s); $what"
+    elif [ "$dp1" != "$dp0" ] || [ "$sp1" != "$sp0" ]; then step app_pair FAIL "desk $dp0 -> $dp1, dropbear $sp0 -> $sp1; $what"
+    else step app_pair PASS "$what"
+    fi
 }
 
 macs_ran=
@@ -364,6 +427,7 @@ if want apps; then
                 cp "$applog" app-warm.log 2>/dev/null
                 step app_warm FAIL "no 'restore: first idle' within 600 s"
             fi
+            app_pair
             app_stop
         else
             cp "$applog" app-cold.log 2>/dev/null
@@ -521,7 +585,7 @@ if want soak; then
     while ! stopping; do
         cycle=$((cycle + 1)); t_start=$(upi); note=
         res=SKIP ms=-
-        if why=$(apps_possible); then
+        if why=$(apps_possible clone); then
             soak_macs=1
             t0=$(ucs); app_launch
             if wait_idle 900; then

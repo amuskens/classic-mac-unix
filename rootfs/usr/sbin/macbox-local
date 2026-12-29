@@ -118,6 +118,20 @@ unset MACBOX_TT_LOW
 case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
 ram=${settings% *}
 export MACBOX_DESKTOP_DEPTH=${settings#* }
+# Small machines (S05machine, docs/low-ram.md): as many Macs as
+# COPLAND_MACS_MAX allows, and only while there is memory for this one.
+# A private Mac boots the whole System with the Finder: a cold boot. The
+# hidden boot after a session (--warm) has its own check, and runs only
+# on machines with 64 MB or more.
+. /usr/share/copland/macbox-mem.sh
+if [ -z "$warmrun" ] && [ -n "$(mem_env COPLAND_MACS_MAX)" ]; then
+    if ! why=$(mac_admit "$ram" cold); then
+        case $why in
+            "too many") fail "this Mac has RAM for $(macs_max_words) at a time; quit one first";;
+            *) fail "not enough free memory for a $ram MB Mac (${why#memory: })";;
+        esac
+    fi
+fi
 # System 7 may lack the CD extension. Present classic HFS volumes and
 # Apple partition maps as disks so the built-in driver can mount them.
 hfs_medium() {
@@ -288,8 +302,9 @@ cd /
 ulimit -s 512
 set -o pipefail
 launch() {
-    /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
-        --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
+    # (mac_oom_first: the Mac, not desk, is the OOM killer's choice)
+    ( mac_oom_first; exec /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
+        --overlay "$dir/disk/system.delta" ) 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
 }
 restore=${1:-}
 case "$restore" in --restore-*) ;; *) restore=; discard_warm;; esac
