@@ -6,6 +6,13 @@
 #   nubus-report --full [-o F]    report + everything to send back (dmesg,
 #                                 /proc/bus/nubus dumps, fb and net state)
 #   nubus-report --boot           short form for the boot console (S10cards)
+#   nubus-report --rom DIR        as root: copy each card's declaration ROM
+#                                 (/sys/bus/nubus/devices/slot.N/rom, kernel
+#                                 patch 0221) and the Mac's PRAM (/dev/nvram,
+#                                 which holds each slot's PRAM) into DIR, for
+#                                 tools/cards/rom-scan.py on another computer.
+#                                 Card ROMs are the maker's copyrighted code:
+#                                 keep them to yourself, never commit them.
 #
 # Reads /proc/nubus, /proc/bus/nubus/devices, /proc/fb, /sys/bus/nubus and
 # dmesg. Boot with nubus.populate_procfs=1 to also get the cards' names,
@@ -21,8 +28,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --full) mode=full;;
         --boot) mode=boot;;
+        --rom) mode=rom; romdir=${2:-}; [ $# -ge 2 ] && shift;;
         -o) out=$2; shift;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0;;
         *) echo "nubus-report: unknown option $1" >&2; exit 2;;
     esac
     shift
@@ -36,6 +44,41 @@ R=${NUBUS_REPORT_ROOT:-}
 P=$R/proc/bus/nubus
 S=$R/sys/bus/nubus/devices
 kdmesg() { if [ -n "${NUBUS_REPORT_DMESG:-}" ]; then cat "$NUBUS_REPORT_DMESG"; else dmesg 2>/dev/null; fi; }
+
+if [ "$mode" = rom ]; then
+    [ -n "$romdir" ] || { echo "nubus-report: --rom needs a folder" >&2; exit 2; }
+    mkdir -p "$romdir" || exit 1
+    n=0
+    for d in "$S"/slot.*; do
+        [ -e "$d" ] || continue
+        sl=${d##*.}
+        if [ ! -e "$d/rom" ]; then
+            echo "slot $sl: no rom file (a kernel without patch 0221, or a ROM whose format block gives no length; see dmesg)"
+            continue
+        fi
+        if ! cat "$d/rom" > "$romdir/slot-$sl.rom" 2>/dev/null; then
+            echo "slot $sl: cannot read $d/rom (run as root)"
+            rm -f "$romdir/slot-$sl.rom"
+            continue
+        fi
+        sz=$(wc -c < "$romdir/slot-$sl.rom")
+        sum=$(sha1sum "$romdir/slot-$sl.rom" 2>/dev/null | cut -d' ' -f1)
+        echo "slot $sl: $(sed -n "s/^Slot $sl: //p" $R/proc/nubus 2>/dev/null): $sz bytes -> $romdir/slot-$sl.rom${sum:+ (sha1 $sum)}"
+        n=$((n + 1))
+    done
+    if [ -r $R/dev/nvram ] && cat $R/dev/nvram > "$romdir/xpram.bin" 2>/dev/null; then
+        echo "PRAM: $(wc -c < "$romdir/xpram.bin") bytes -> $romdir/xpram.bin (slot PRAM, startup disk, Monitors' choice; no passwords)"
+    else
+        echo "PRAM: /dev/nvram not readable (run as root; CONFIG_NVRAM)"
+    fi
+    for f in name bits_per_pixel virtual_size stride; do
+        echo "$f: $(cat $R/sys/class/graphics/fb0/$f 2>/dev/null)"
+    done > "$romdir/fb0.txt"
+    kdmesg | grep -iE "macfb|nubus|slot [9a-e]" > "$romdir/dmesg-video.txt"
+    echo "$n ROM(s). On the computer with the repository: python3 tools/cards/rom-scan.py DIR/slot-B.rom --out DIR/code"
+    echo "These are the card maker's copyrighted ROMs: keep them under out/ (ignored by git) and do not share them."
+    exit 0
+fi
 model=$(sed -n 's/^Model:[[:space:]]*//p' $R/proc/hardware 2>/dev/null)
 fbid=$(sed -n 's/^0 //p' $R/proc/fb 2>/dev/null)
 fbbpp=$(cat $R/sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
@@ -206,7 +249,7 @@ report_slot() { # SLOT ("9".."e" as /proc prints it)
                 if [ "$dhw" = 0001 ] && [ "${bname#Samsung 768}" != "$bname" ]; then
                     name="Cornerstone/Samsung 768x1006 (reuses Toby's DrHW)"
                 fi
-                case "$dhw" in 0001|0019|0029) pal="Linux palette driver: yes";; *) pal="no Linux palette driver";; esac
+                case "$dhw" in 0001|0019|0029|013b) pal="Linux palette driver: yes";; *) pal="no Linux palette driver";; esac
                 [ "$name" = "Cornerstone/Samsung 768x1006 (reuses Toby's DrHW)" ] && pal="no Linux palette driver"
                 if [ "$S_" = "$fbslot" ]; then
                     use="main screen: Linux fb0 (macfb \"$fbid\", ${fbsize:-?} at ${fbbpp:-?} bpp) and the macbox desktop"

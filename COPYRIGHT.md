@@ -37,6 +37,12 @@ this repository.
 The build downloads Linux, BusyBox and other programs. They keep their
 own licences.
 
+Some hardware facts come from other projects' source and are written
+down in our own words, with no code taken: the RasterOps ColorBoard 264
+register addresses in kernel patch 0220 come from MAME's
+`src/devices/bus/nubus/nubus_cb264.cpp` (BSD-3-Clause, R. Belmont), as
+the patch says.
+
 ## Contributions
 
 Contributions are accepted under the
