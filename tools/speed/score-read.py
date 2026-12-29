@@ -9,6 +9,8 @@ teach it with --learn FILE.png VALUE.
 
     score-read.py SHOT.png [...]          print the CPU score of each
     score-read.py --learn SHOT.png 0.780  add that shot's glyphs
+    score-read.py --ticks SHOT.png        which tests the Performance
+                                          Rating dialog has ticked
 """
 import struct
 import sys
@@ -73,7 +75,26 @@ def table():
     return t
 
 
+# Performance Rating dialog (Cmd-R) at its usual place: the inside of
+# each test's check box (x0, y0, x1, y1), in the order of the dialog
+TICKS = (("cpu", 146), ("graphics", 167), ("disk", 188), ("math", 209))
+
+
+def ticks(path):
+    w, h, rows = load(path)
+    out = []
+    for name, y in TICKS:
+        dark = sum(sum(rows[yy][x * 3:x * 3 + 3]) < 200
+                   for yy in range(y - 3, y + 4) for x in range(254, 262))
+        if dark > 6:
+            out.append(name)
+    return out
+
+
 def main(argv):
+    if argv[:1] == ["--ticks"]:
+        print(" ".join(ticks(argv[1])))
+        return
     if argv[:1] == ["--learn"]:
         shot, value = argv[1], argv[2]
         g = glyphs(shot)
