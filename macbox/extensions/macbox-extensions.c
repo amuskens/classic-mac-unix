@@ -404,7 +404,18 @@ static int linux_info(int dir, const char *name, uint8_t info[32])
 	return ok && extension_type(info) ? 0 : -1;
 }
 
-static void list_linux(void)
+/* NAME is in Extensions or Extensions (Disabled): apply refuses to add it */
+static int on_disk(hfsvol *vol, const char *name)
+{
+	char path[300];
+	hfsdirent e;
+	snprintf(path, sizeof path, ":%s:%s", ON, name);
+	if (!hfs_stat(vol, path, &e)) return 1;
+	snprintf(path, sizeof path, ":%s:%s", OFF, name);
+	return !hfs_stat(vol, path, &e);
+}
+
+static void list_linux(hfsvol *vol)
 {
 	int dir = user_folder();
 	if (dir < 0) return;
@@ -418,7 +429,7 @@ static void list_linux(void)
 		if (e->d_name[0] == '.' || len > 255 || linux_info(dir, e->d_name, info)) continue;
 		size_t n = rtb_utf8_to_mac((const uint8_t *)e->d_name, len, mac);
 		mac[n] = 0;
-		if (!mac_name_ok((char *)mac)) continue;
+		if (!mac_name_ok((char *)mac) || on_disk(vol, (char *)mac)) continue;
 		printf("new ");
 		hex(e->d_name, len);
 		putchar(' ');
@@ -562,8 +573,8 @@ int main(int argc, char **argv)
 		hfsvol *vol = mount(HFS_MODE_RDONLY);
 		list_folder(vol, ON, "on");
 		list_folder(vol, OFF, "off");
+		list_linux(vol);
 		hfs_umount(vol);
-		list_linux();
 		return fflush(stdout) ? 4 : 0;
 	}
 	hfsvol *vol = mount(HFS_MODE_RDWR);
