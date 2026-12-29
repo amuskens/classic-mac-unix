@@ -3026,6 +3026,15 @@ int main(int argc, char **argv)
 	CHECK(!mac->next_poll || (int32_t)(mac->next_poll - t) <= 17, "pointer motion overrides a quiet poll");
 	wm_tick(t += 20);
 	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "recent input polls at the usual rate");
+	/* the key that starts a computation: quiet again 0.7 s after it */
+	mac->last_input = t - 400;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front, "half a second after input keeps the usual polls");
+	mac->last_input = t - 800;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "a busy Mac is polled quietly 0.7 s after the key that started it");
 	/* animation: two polls in a row that change much of the window */
 	mac->last_input = t - 3000;
 	for (int i = 0; i < 3; i++) {

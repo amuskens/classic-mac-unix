@@ -33,6 +33,14 @@ Record the guest RAM, display depth, Space or integrated mode, CPU clock
 and kernel build. See [MacBench](macbench4.md) for running one release at
 a time. Avoid reading the framebuffer during timed tests.
 
+**Never stop `bluescsi-wifi` from a remote session.** It is the Quadra's
+only network path (the DaynaPORT over the BlueSCSI's Wi-Fi), so
+`kill -STOP` on it from SSH drops the connection before a `kill -CONT`
+can follow, and the machine stays off the network until someone is at
+it (29 December 2026). To measure without it, run the stop, the test and
+the continue as one job on the Quadra that resumes it on its own:
+`nohup doas sh -c 'p=$(pgrep -x bluescsi-wifi); kill -STOP $p; sleep 300; kill -CONT $p' >/dev/null 2>&1 &`.
+
 On the new kernel, `grep '^MacBox' /proc/$pid/status` gives two lines for
 the main MacBox thread with personality statistics enabled. Subtract two
 readings for the same thread, modulo 2³².

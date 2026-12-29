@@ -528,6 +528,14 @@ static void force_draw(Surface *s);
  * accesses VRAM, so switching away, locking and remote viewing still work. */
 int wm_direct_fb;
 int wm_quiet_front = 1;
+/* How long after the last input a busy front Mac may be polled quietly.
+ * It was 2 s; the key or click that starts a computation is input too,
+ * so a 6 s Speedometer CPU test spent its first third under interactive
+ * polls, and a visible window scored 5% below a minimised one on the
+ * Quadra 610 (docs/quadra-speed.md). The Mac only counts as busy after
+ * half a second without an idle point, typing in an application that
+ * idles never makes it busy, and any input still polls at once. */
+#define QUIET_FRONT_AFTER_INPUT 700
 int wm_display_share = WM_DISPLAY_SHARE;
 int wm_write_only = 1;
 static Win *fullscreen;
@@ -5094,14 +5102,15 @@ static int poll_interval(Win *w, uint32_t now)
 	}
 	uint32_t idle = now - w->last_input;
 	/* Quiet front Mac: Mac OS has not reached an idle point for half a
-	 * second (DESK_BUSY) and nobody has touched the window for 2 s, so
-	 * the Mac computes and its window changes little. On a slow machine
-	 * a poll costs as much CPU time as the budget below gives it, so desk
-	 * took a fixed fifth of an SE/30 (docs/desktop.md). Poll once or
-	 * twice a second, then, at about 4% of the time; input, the Mac's
-	 * next idle point and a large change end it at once. */
-	w->quiet_front = wm_quiet_front && w->mac_busy && idle >= 2000 && !w->button_down &&
-	                 w->big_changes < 2;
+	 * second (DESK_BUSY) and nobody has touched the window for
+	 * QUIET_FRONT_AFTER_INPUT, so the Mac computes and its window changes
+	 * little. On a slow machine a poll costs as much CPU time as the
+	 * budget below gives it, so desk took a fixed fifth of an SE/30
+	 * (docs/desktop.md). Poll once or twice a second, then, at about 4%
+	 * of the time; input, the Mac's next idle point and a large change
+	 * end it at once. */
+	w->quiet_front = wm_quiet_front && w->mac_busy && idle >= QUIET_FRONT_AFTER_INPUT &&
+	                 !w->button_down && w->big_changes < 2;
 	if (w->quiet_front) {
 		int t = 25 * w->poll_cost;
 		return t < 1000 ? 1000 : t > 2000 ? 2000 : t;
