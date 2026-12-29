@@ -1663,10 +1663,17 @@ void DeskLaunchProgress(int stage, uint32 done, uint32 total)
 	m.done = done;
 	m.total = total;
 	if (send(desk_fd, &m, DESK_LAUNCH_SHORT, MSG_DONTWAIT | MSG_NOSIGNAL) == DESK_LAUNCH_SHORT) {
+		// (the milestones' times, for tuning the bar: at most four lines)
+		static struct timespec first;
+		if (!first.tv_sec) first = now;
+		if (stage == DESK_LS_BOOT)
+			printf("macbox: launch progress: boot milestone %u of %u, %.1f s after the first\n", done, total,
+			       (now.tv_sec - first.tv_sec) + (now.tv_nsec - first.tv_nsec) / 1e9);
 		last_stage = stage;
 		last_done = done;
 		last = now;
-	}
+	} else if (stage == DESK_LS_BOOT)
+		printf("macbox: launch progress: boot milestone %u not sent: %s\n", done, strerror(errno));
 }
 
 void DeskVideoExit(void)

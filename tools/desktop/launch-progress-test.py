@@ -18,7 +18,7 @@ SimpleText profile first in the Dock and restarts the Finder, then:
 
 QEMU timings are not a real Mac's. Screenshots and report.txt go to --out.
 """
-import argparse, os, sys, time
+import argparse, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "appmacs"))
 from deskqemu import Desk  # noqa: E402
@@ -52,6 +52,16 @@ def dialog(img):
             and px(img, LX + 1, LY + 1) == b"\xff\xff\xff" and px(img, LX + 2, LY + 40) == b"\xff\xff\xff")
 
 
+def save(img, name):
+    """the screenshot already taken, as OUT/NAME.png"""
+    w, h, p = img
+    ppm = f"{d.out}/{name}.ppm"
+    with open(ppm, "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (w, h) + p)
+    subprocess.run(["sips", "-s", "format", "png", ppm, "--out", f"{d.out}/{name}.png"], capture_output=True)
+    os.unlink(ppm)
+
+
 def region(img):
     w, h, p = img
     return b"".join(p[3 * (y * w + LX):3 * (y * w + LX + 320)] for y in range(LY, LY + 78))
@@ -63,6 +73,8 @@ try:
     d.step_done.wait(600)
     time.sleep(20)
     # SimpleText first in the Dock: the Finder reads ~/.dock-pins when it starts
+    # (the test's profile: SimpleText's, with the base disk on sdb, as desktop-test.py)
+    d.sh("sed 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText > /tmp/p && cat /tmp/p > /etc/macbox/apps/SimpleText")
     d.sh("printf '/etc/macbox/apps/SimpleText\\n' > /home/mac/.dock-pins; chown mac /home/mac/.dock-pins; "
          "kill $(pidof deskfinder); sleep 2; "
          "su mac -c 'cd; setsid deskfinder </dev/null >/tmp/finder.log 2>&1 &'; sleep 15; pidof deskfinder")
@@ -73,9 +85,16 @@ try:
     tile = (x0 + 5 + 42 * 4 + 21, H - 23)
     d.note(f"Dock from x {x0}; SimpleText's tile at {tile}")
 
+    def dock_click():
+        """reveal the Dock (a window hides it), click the tile, move away"""
+        d.ptr_to(tile[0], H - 1)
+        time.sleep(1.5)
+        d.click(*tile)
+        d.ptr_to(W // 2, H // 3)
+
     def launch(tag, until_s=300):
         """Click the tile; screenshot every picture of the dialog until it goes."""
-        d.click(*tile)
+        dock_click()
         t0 = time.time()
         seen, last, n = [], None, 0
         while time.time() - t0 < until_s:
@@ -90,7 +109,7 @@ try:
             if r != last:
                 n += 1
                 name = f"{tag}-{n:02d}"
-                d.screen(name)
+                save(img, name)
                 seen.append((round(time.time() - t0, 1), name))
                 last = r
             time.sleep(1)
@@ -113,16 +132,34 @@ try:
     time.sleep(5)
     d.screen("2-again-window")
 
-    # opening it while it runs: no dialog
-    d.click(*tile)
+    # opening it while it runs, from the Dock: its tile selects the window
+    dock_click()
     shots = []
-    for k in range(4):
-        img = d.screen(f"3-running-{k}")
+    for k in range(3):
+        img = d.screen(f"3-running-dock-{k}")
         shots.append(dialog(img))
         time.sleep(1)
-    d.step("opening a running application shows no dialog", not any(shots))
+    d.step("the Dock: opening a running application shows no dialog", not any(shots))
     d.step("and SimpleText is in front", d.front() == "SimpleText")
+    # ...and from the Finder (Go > Applications, select it, File > Open):
+    # the Finder announces it, desk brings the window forward, no dialog
+    d.click(W - 200, H // 2)		# the desktop: the Finder in front
+    time.sleep(2)
+    d.key("meta_l-shift-a", 3)
+    d.type("SimpleText")
+    time.sleep(1)
+    d.screen("3-finder-applications")
+    d.key("meta_l-o", 0.2)
+    shots = []
+    for k in range(3):
+        img = d.screen(f"3-running-finder-{k}")
+        shots.append(dialog(img))
+        time.sleep(1)
+    d.step("the Finder: opening a running application shows no dialog", not any(shots))
+    d.step("and brings SimpleText to the front", d.front() == "SimpleText")
 
+    open(f"{d.out}/macbox-app.log", "w").write(
+        d.sh("cat /var/log/macbox-app-mac-SimpleText-*.log | grep -E 'macbox(-app)?: ' | cut -c1-200", timeout=60))
     log = d.desk_log()
     open(f"{d.out}/desk.log", "w").write(log)
     bad = [l for l in log.splitlines() if "launch" in l.lower() and ("refused" in l or "error" in l.lower())]

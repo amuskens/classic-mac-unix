@@ -1639,7 +1639,14 @@ static void launch_announce(pid_t pid)
 	m.pid = pid > 0 ? (uint32_t)pid : 0;
 	m.stage = DESK_LS_BEGIN;
 	snprintf(m.title, sizeof m.title, "%s", launching_title);
-	struct MacIcon *ic = launching ? stock_icon(launching) : NULL;
+	/* It is an application, whatever was looked up for it so far (a Dock
+	 * pin's item has no application flag): its icon, else the stock one */
+	Item app;
+	if (launching) {
+		app = *launching;
+		if (!app.mac.icon && !app.app) app.app = 1;
+	}
+	struct MacIcon *ic = launching ? stock_icon(&app) : NULL;
 	if (ic) {
 		memcpy(m.pixels, ic->image, sizeof m.pixels);
 		memcpy(m.mask, ic->mask, sizeof m.mask);
@@ -1648,7 +1655,7 @@ static void launch_announce(pid_t pid)
 		Surface s;
 		surface_init(&s, m.pixels, 32, 32, 32);
 		memset(m.pixels, 254, sizeof m.pixels);
-		paint_icon(&s, launching, 0, 0, 0);
+		paint_icon(&s, &app, 0, 0, 0);
 		for (int k = 0; k < 32*32; k++)
 			if (m.pixels[k] != 254) m.mask[k/8] |= 128 >> (k%8);
 		m.flags = DESK_LF_ICON;

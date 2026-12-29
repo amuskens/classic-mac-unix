@@ -273,29 +273,39 @@ static inline const char *lp_stage_text(const Launch *l, char *buf, size_t size)
 	return "Getting ready...";
 }
 
-/* The bar: pixels filled out of width, or -1 for a barber pole. */
+/* The bar: pixels filled out of width, or -1 for a barber pole. A first
+ * launch gives its boot the first four fifths and the snapshot's pages the
+ * rest; its boot has one step more, the wait for the application's idle
+ * point after DESK_BOOT_RUNNING, so that the bar is not full while the
+ * snapshot is still to be written. */
+static inline uint32_t lp_boot_steps(const Launch *l) { return l->total + (l->first ? 1 : 0); }
+
 static inline int lp_fill(const Launch *l, uint32_t now, int width)
 {
 	if (l->stage == DESK_LS_READY) return width;
 	if (!l->total) return -1;
+	int bw = l->first ? width * 4 / 5 : width;
+	if (l->stage == DESK_LS_SNAPSHOT && l->first)
+		return bw + (int)((uint64_t)(width - bw) * l->done / l->total);
 	if (l->stage != DESK_LS_BOOT)
 		return (int)((uint64_t)width * l->done / l->total);
-	if (l->done >= l->total) return width;
+	uint32_t total = lp_boot_steps(l);
+	if (l->done >= total) return bw;
 	/* Milestones are seconds apart on a 68030: creep towards the next,
 	 * never reaching it, so that a slow step still shows life. */
 	uint64_t t = now - l->t_stage;
 	if (t > 3600000) t = 3600000;
 	uint64_t num = (uint64_t)l->done * (t + LP_CREEP_T) + t;
-	uint64_t den = (uint64_t)l->total * (t + LP_CREEP_T);
-	int fill = (int)(width * num / den);
-	int cap = (int)((uint64_t)width * (l->done + 1) / l->total) - 1;
+	uint64_t den = (uint64_t)total * (t + LP_CREEP_T);
+	int fill = (int)(bw * num / den);
+	int cap = (int)((uint64_t)bw * (l->done + 1) / total) - 1;
 	return fill < cap ? fill : cap;
 }
 
 /* The milestone a creeping bar last moved at. A BOOT message restarts it. */
 static inline int lp_creeps(const Launch *l)
 {
-	return l->stage == DESK_LS_BOOT && l->total && l->done < l->total;
+	return l->stage == DESK_LS_BOOT && l->total && l->done < lp_boot_steps(l);
 }
 
 static inline int lp_pole(uint32_t now) { return (int)(now / LP_POLE_MS) % 4; }

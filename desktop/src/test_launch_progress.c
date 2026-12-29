@@ -126,7 +126,8 @@ int main(int argc, char **argv)
 	/* the milestones, and the bar creeping between them, never past the next */
 	m = msg(DESK_LS_BOOT, 0, DESK_BOOT_ROM, DESK_BOOT_STEPS);
 	CHECK(lp_message(&L, &m, 41, t));
-	int w = LP_BAR_W - 2, step = w / DESK_BOOT_STEPS;
+	/* a first launch: the boot has four fifths of the bar, in five steps */
+	int w = LP_BAR_W - 2, bw = w * 4 / 5, step = bw / (DESK_BOOT_STEPS + 1);
 	CHECK(filled(l, t) == step);
 	CHECK(lp_due(&L, t) == LP_CREEP_MS);
 	CHECK(filled(l, t + LP_CREEP_T) > step + step / 3 && filled(l, t + LP_CREEP_T) < 2 * step);
@@ -139,12 +140,13 @@ int main(int argc, char **argv)
 	CHECK(lp_message(&L, &m, 41, t) && filled(l, t) == 2 * step);
 	m.done = DESK_BOOT_RUNNING;
 	t += 5000;
-	CHECK(lp_message(&L, &m, 41, t) && filled(l, t) == w && lp_due(&L, t) < 0);
+	CHECK(lp_message(&L, &m, 41, t) && filled(l, t) == bw * DESK_BOOT_STEPS / (DESK_BOOT_STEPS + 1));
+	CHECK(lp_due(&L, t) == LP_CREEP_MS && filled(l, t + 3600000) == bw - 1);
 	CHECK(!strcmp(text(l), "Building snapshot: waiting for the application..."));
 	/* the snapshot's pages */
 	m = msg(DESK_LS_SNAPSHOT, 0, 512, 2048);
 	t += 2000;
-	CHECK(lp_message(&L, &m, 41, t) && filled(l, t) == w / 4);
+	CHECK(lp_message(&L, &m, 41, t) && filled(l, t) == bw + (w - bw) / 4);
 	CHECK(!strcmp(text(l), "Building snapshot: saving it for quicker launches..."));
 	shots(dir, "3-snapshot", l, t);
 	/* the snapshot Mac exits; the clone restores it */

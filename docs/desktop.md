@@ -640,7 +640,10 @@ the first process (`CurApName` set: the extensions have loaded), the
 startup application in front, and the application running (menu bar and
 an idle point). macbox checks them in its 1 Hz interrupt and stops after
 the last. Between two milestones the bar creeps towards the next, halfway
-in 6 s, and never reaches it. A restored Mac's milestones are ignored.
+in 6 s, and never reaches it. On a first launch the boot fills the first
+four fifths of the bar and has a fifth step, the wait for the
+application's idle point before the snapshot is written; the snapshot's
+pages fill the last fifth. A restored Mac's milestones are ignored.
 
 If the launch fails before the Mac starts, the dialog says why ("Could
 not open NAME." and the last line of `desk-import`'s log) and stays until
@@ -653,7 +656,9 @@ is painted again: four times a second for the barber pole, at most
 twice a second for a creeping bar and only when a pixel changes. A
 message repaints only what changed. Its code is `launch_progress.h`
 (state, text, drawing; no server state) and `wm.c`; the host test is
-`test_launch_progress.c`.
+`test_launch_progress.c`, and `tools/desktop/launch-progress-test.py`
+opens SimpleText from the Dock in QEMU (first launch, second launch, and
+opening it while it runs, from the Dock and from the Finder).
 
 **Protocol.** `DESK_LAUNCH` carries a `struct desk_launch`
 ([deskproto.h](../desktop/src/deskproto.h)). The Finder sends
