@@ -189,6 +189,12 @@ static void check_consistent(const char *what)
 	free(before);
 }
 
+/* A chosen menu item blinks before its command runs (General Controls,
+ * Menu blinking); run the blink out. */
+static void blink_out(uint32_t *t)
+{
+	for (int i = 0; i < 7 && wm_timeout(*t) <= 42; i++) wm_tick(*t += 42);
+}
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 /* Rows of the Apple menu > Control Panels submenu opened at (205, 60). */
 static int panel_y(const char *name) { return 60 + 16 * wm_panel_row(name); }
@@ -1041,6 +1047,7 @@ static void test_paged_menu(const char *dir, uint32_t *clock)
 	move_to(x, up + 16, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(wm_front() == windows[11],
 	      "held arrow advances exactly one page before release");
 	for (int escape = 0; escape < 2; escape++) {
@@ -1414,6 +1421,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	shot(dir, "08o-recent-documents");
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 0 << 8 | 1) == 1,
 	      "a recent document goes to the Finder by kind, index and generation");
 	move_to(13, 10, &t);
@@ -1423,6 +1431,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	move_to(245, 76, &t);
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 1 << 8 | 0) == 1, "a recent application");
 	/* Submenus off: the row below Control Panels is a separator. */
 	CHECK(!panels_set_pref(P_SUBMENUS, 0) && !desk_prefs.v[P_SUBMENUS], "turn submenus off");
@@ -2783,6 +2792,7 @@ int main(int argc, char **argv)
 	move_to(55, 60, &t);
 	shot(dir, "02a-native-quit");
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(closes == 1 && closed_win == clock, "File > Quit closes the native window");
 	wm_key(16, 1, 'q', DESK_MOD_META, ++t);
 	wm_key(16, 0, 0, DESK_MOD_META, ++t);
@@ -2802,6 +2812,7 @@ int main(int argc, char **argv)
 	clock->edit_mask = DESK_EDIT_ALL | DESK_EDIT_COPY | DESK_EDIT_PASTE;
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 76, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "native Edit > Copy follows the selection");
 	wm_key(47, 1, 'v', DESK_MOD_META, ++t);
 	CHECK(!count_ev(clock, DESK_EV_MENU, F_PASTE, -1), "empty text disables Paste");
@@ -2819,6 +2830,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "stale Copy rechecked at dispatch");
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 156, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
 	test_app_menus(dir, clock, &t);
 	have_text = ncommands = nev = 0;
@@ -2845,7 +2857,8 @@ int main(int argc, char **argv)
 	wm_button(0, 1, t += 16);
 	move_to(40, 20 + 8, &t);
 	shot(dir, "03-menu");
-	wm_effects = 1;
+	/* The chosen item blinks also with effects off (low-overhead Macs). */
+	CHECK(!wm_effects, "menu flash checked with effects off");
 	uint8_t selected = pix[27*W+5];
 	wm_button(0, 0, t += 16);
 	for (int k = 0; k < 4; k++) {
@@ -2853,7 +2866,6 @@ int main(int argc, char **argv)
 		CHECK(wm_timeout(t) <= 42, "menu repaint scheduled");
 		wm_tick(t += 42);
 	}
-	wm_effects = 0;
 	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
@@ -3094,6 +3106,7 @@ int main(int argc, char **argv)
 	move_to(scr.w - 60, 20 + k2 * 16 + 8, &t);
 	shot(dir, "07-windowmenu");
 	wm_button(0, 0, t += 16);
+	blink_out(&t);
 	CHECK(wm_front() == mac2, "window list brought \"second\" to the front");
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1, "the Mac that lost the front got the key-up");
 	CHECK(count_ev(mac3, DESK_EV_DEACTIVATE, -1, -1) == 1 && count_ev(mac2, DESK_EV_ACTIVATE, -1, -1) == 1,
@@ -3448,6 +3461,7 @@ int main(int argc, char **argv)
 			wm_redraw_all();
 		}
 		wm_button(0, 0, ++t);
+		blink_out(&t);
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
 	}
 	free(native_menu);
@@ -3457,6 +3471,7 @@ int main(int argc, char **argv)
 	move_to(205, 60, &t);
 	move_to(245, panel_y("Startup Disk"), &t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
 	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
@@ -3467,6 +3482,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Mission Control"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
@@ -3478,6 +3494,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Dock"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
