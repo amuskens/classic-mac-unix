@@ -65,6 +65,9 @@ The full story is in the blog post *Copland, thirty years late*.
 Copland OS runs on a real Quadra 610. It boots Linux, then the desktop,
 then System 7.5.3 in a MacBox, from a BlueSCSI. Photoshop 3 runs there from
 a prepared snapshot ([photoshop-quadra.md](docs/photoshop-quadra.md)).
+A Power Mac G4 Quicksilver runs an experimental lab CD with the desktop and
+Mac OS 9.2.1 in a virtual machine
+([PowerPC lab notes](platform/powerpc/classic/README.md)).
 Most other testing so far has been under emulation: QEMU `q800`, and Snow
 for the SE/30 and IIcx.
 
@@ -81,7 +84,8 @@ Not yet done:
   between boxes.
 - Two busy MacBoxes share one processor.
 - The 68030 machines have not yet run Copland OS on real hardware.
-- MacBox is 68k-only. The PowerPC build runs the native desktop only.
+- MacBox is 68k-only. The public PowerPC build runs the native desktop only.
+  Mac OS 9 on the G4 is a separate experiment in QEMU, on a private lab CD.
 
 What is built, the design decisions and the open items are in
 [docs/roadmap.md](docs/roadmap.md). Known problems are in
@@ -101,7 +105,7 @@ requirements and the full model list are in
 | Quadra 610 | 68040 25 MHz | 48 MB | BlueSCSI v2; DAFB onboard | primary development machine; same chip family as QEMU `q800` | **runs Copland OS**; Speedometer and Photoshop measurements |
 | Mac IIcx | 68030 16 MHz + 68882 | 20 MB | BlueSCSI v2; RasterOps TrueColor 24 NuBus card | the 68030 reference machine: NuBus, 5380 SCSI, a ROM that is not 32-bit clean | universal image ready; not yet booted on the machine ([iicx-test.md](docs/iicx-test.md)) |
 | PowerBook Duo 230 | 68030 33 MHz, no FPU | 12 MB | BlueSCSI v2; 640×400 grey LCD; Duo MiniDock | a laptop, the power manager, no FPU, little memory | experimental; studied from source only ([duo-230.md](docs/duo-230.md)) |
-| Power Mac G4 Quicksilver | PowerPC G4 800 MHz | | live CD | the PowerPC build of the desktop | live CD built and run in QEMU `mac99`; not yet booted on the machine ([powerpc.md](docs/powerpc.md)) |
+| Power Mac G4 Quicksilver | PowerPC G4 800 MHz | | live CD | the PowerPC build of the desktop | **private lab CD runs on the machine**: the desktop, and Mac OS 9.2.1 in a virtual machine ([lab CD](platform/powerpc/classic/README.md)). The public, desktop-only live CD has run only in QEMU `mac99` ([powerpc.md](docs/powerpc.md)) |
 | LC II | 68030 16 MHz, no FPU | 10 MB | onboard V8 video | optional: the memory floor and FPU emulation | may be dropped |
 | SE/30 | 68030 16 MHz + 68882 | | 1-bit built-in screen | the 1-bit desktop | next in line for real hardware; kernel boots in Snow ([se30-boot.md](docs/se30-boot.md)) |
 
