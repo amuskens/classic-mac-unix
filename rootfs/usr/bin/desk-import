@@ -83,6 +83,22 @@ run() {
         [ -f "$file" ] && [ ! -L "$file" ] || exit 1
         { read -r key; IFS= read -r path; } < "$file"
         [ -n "$path" ] || exit 1
+        if [ "$key" = main ]; then
+            # Installed in the Bluebox (desk-local, Install in Bluebox):
+            # start or select the Bluebox, then launch it there. Its Finder
+            # opens a document with the application of its creator.
+            case "$path" in :*|*:) exit 1;; *:*) ;; *) exit 1;; esac
+            id=$(printf '%s' "$path" | sha256sum | cut -c1-16)
+            [ "$(desk box-route "i-$id" bluebox)" = main ] || exit 1
+            if [ -n "$doc" ]; then
+                case "$doc" in "$HOME"/Mac/*) ;; *) echo "Move the document into the Mac folder."; exit 1;; esac
+                rel=${doc#"$HOME/Mac/"}
+                path=$(mactool utf8 "Unix:$(printf '%s' "$rel" | tr / :)")
+            fi
+            desk-main "$path"
+            desk launch-progress end 2>/dev/null || :
+            exit 0
+        fi
         desk-local "$key" "${path##*:}" "$path" installed 0:0 "$doc"
         ;;
     cd) desk-local 00000000000000cd "CD-ROM" "" cd;;
