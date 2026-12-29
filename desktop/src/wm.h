@@ -147,6 +147,7 @@ int wm_dock_mode(void);
 void wm_set_dock_mode(int mode);
 void wm_pin(const struct desk_dock_item *item);
 void dock_emblem(uint8_t *pixels);
+Rect startup_welcome(Surface *s, const char *name, int frame);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
 enum { MISSION_AUTO, MISSION_IMAGES, MISSION_BOXES, MISSION_INSTANT };
@@ -176,6 +177,8 @@ int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
 void wm_private_panel(void (*draw)(Surface *), Rect bounds);
 void wm_startup(Surface *screen, uint32_t now, int painted);
+void wm_welcome(const char *name);	/* before wm_startup: greet NAME, with a moving bar */
+void wm_wait_cursor(int on);	/* the pointer is a watch whose hand turns */
 Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	       uint8_t *buf, int stride, struct Client *cl, int kind);
 void wm_launch_space(Win *w); /* after replying to a verified DESK_WF_SPACE request */

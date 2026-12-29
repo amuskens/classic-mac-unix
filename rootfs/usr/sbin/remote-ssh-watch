@@ -75,8 +75,9 @@ desk_mode() {
     m=; { read -r m < $POLICY; } 2>/dev/null
     return 0
 }
-# desk's remote_init: SSH only for the mac session (uid 501). With no
-# session user desk does not start, and the watch serves mac's key.
+# desk's remote_init: SSH only for the session of uid 501 ("mac", or the
+# name chosen at the first start). With no session user desk does not
+# start, and the watch serves that account's key.
 # Builtins first; sed (as S49desktop reads the name) only for a line with
 # other characters in it.
 session_ok() {
@@ -84,9 +85,8 @@ session_ok() {
     case $u in
     *[!a-z0-9_-]*) u=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null);;
     esac
-    [ -z "$u" ] || [ "$u" = mac ] || return 1
     while IFS=: read -r n _ i _; do
-        [ "$n" = mac ] && [ "$i" = 501 ] && return 0
+        [ "$i" = 501 ] && { [ -z "$u" ] || [ "$u" = "$n" ]; } && return 0
     done < /etc/passwd
     return 1
 }

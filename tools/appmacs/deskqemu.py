@@ -250,6 +250,10 @@ class Desk:
                     self.note("first-password step: not seen on the screen")
                     return
                 time.sleep(1)
+                # The step asks for a user name first (keep "mac"), except
+                # on older disks and after an error: then no Tab.
+                if attempt % 2 == 0:
+                    self.key("tab", .3)
                 self.type(self.step_password)
                 self.key("ret", .3)
                 self.type(self.step_password)

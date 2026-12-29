@@ -1,0 +1,66 @@
+#!/bin/sh
+# nameuser OLD NEW < "NEW:PASSWORD": give the account the image ships
+# ("mac") its owner's name and first password (docs/accounts.md, "First
+# password, and doas"). desk runs it, as root, from the first-start step;
+# it is not a general rename: OLD must have no password yet.
+#
+# The uid, groups and files stay the same. What changes: the entries in
+# /etc/passwd, shadow and group, /etc/autologin, the home folder's name and
+# the user's folders in /var/lib/macbox. All new files are written first
+# and then renamed into place one after the other; an error undoes them.
+# The password line goes to chpasswd on standard input, never in argv.
+# Exit status: 3 NEW is taken, 1 any other error; chpasswd's otherwise.
+# COPLAND_ROOT: another root folder, and no password (test-nameuser.sh).
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+T=${COPLAND_ROOT:-}
+old=${1:-} new=${2:-}
+die() { echo "nameuser: $1" >&2; exit "${2:-1}"; }
+[ -n "$T" ] || [ "$(id -u)" = 0 ] || die "run it as root"
+for n in "$old" "$new"; do
+    case $n in ""|[!a-z_]*|*[!a-z0-9_-]*) die "bad name \"$n\"";; esac
+    [ ${#n} -le 31 ] || die "name too long"
+done
+. "$T/usr/share/copland/no-password.sh"
+cd "$T/etc" || die "no /etc"
+uid=$(awk -F: -v u="$old" '$1 == u { print $3; exit }' passwd)
+home=$(awk -F: -v u="$old" '$1 == u { print $6; exit }' passwd)
+[ -n "$uid" ] && [ "$uid" -ge 501 ] && [ "$uid" -lt 60000 ] || die "$old is not a person's account"
+[ "$home" = "/home/$old" ] && [ -d "$T$home" ] && [ ! -L "$T$home" ] || die "unexpected home folder $home"
+no_password "$old" "$T/etc/shadow" || die "$old has a password already"
+grep -q "^$new:" passwd shadow group && die "$new is taken" 3
+[ ! -e "$T/home/$new" ] && [ ! -L "$T/home/$new" ] || die "/home/$new exists" 3
+
+files="passwd shadow group autologin"
+clean() { for f in $files; do rm -f "$f.nameuser" "$f.before"; done; }
+fail() { clean; die "$1"; }
+umask 077
+for f in $files; do
+    # (cp -p first: the new file has the old one's owner and mode)
+    cp -p "$f" "$f.before" && cp -p "$f" "$f.nameuser" || fail "cannot write in /etc"
+done
+awk -F: -v OFS=: -v o="$old" -v n="$new" '$1 == o { $1 = n; $5 = n; $6 = "/home/" n } { print }' \
+    passwd.before > passwd.nameuser &&
+awk -F: -v OFS=: -v o="$old" -v n="$new" '$1 == o { $1 = n } { print }' shadow.before > shadow.nameuser &&
+awk -F: -v OFS=: -v o="$old" -v n="$new" '{
+        k = split($4, m, ","); $4 = ""
+        for (i = 1; i <= k; i++) $4 = $4 (i > 1 ? "," : "") (m[i] == o ? n : m[i])
+        print }' group.before > group.nameuser &&
+awk -v o="$old" -v n="$new" 'NR == 1 && $0 == o { $0 = n } { print }' autologin.before > autologin.nameuser ||
+    fail "cannot write in /etc"
+sync
+undo() {
+    for f in $files; do mv -f "$f.before" "$f"; done
+    [ -d "$T/home/$old" ] || mv "$T/home/$new" "$T/home/$old"
+    clean
+    die "$1"
+}
+mv "$T/home/$old" "$T/home/$new" || fail "cannot rename the home folder"
+for f in $files; do mv -f "$f.nameuser" "$f" || undo "cannot replace /etc/$f"; done
+clean
+for d in "$T"/var/lib/macbox/*/"$old"; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ ! -e "${d%/*}/$new" ] && mv "$d" "${d%/*}/$new"
+done
+sync
+[ -z "$T" ] || exit 0
+exec /bin/busybox chpasswd -c sha256

@@ -7,9 +7,10 @@ log in. Administrators use `doas` with their own password. The Mac desktop
 
 ## Finder sessions
 
-The first time the desktop starts for an account that has no password,
-it asks for one before anything else starts (below, "First password, and
-doas"). Later, open **Apple > Control Panels > Users** to change it.
+The first time the desktop starts it asks for a user name (`mac` unless
+you type another) and a password before anything else starts (below,
+"First password, and doas"). An account made later without a password is
+asked for the password only. Later, open **Apple > Control Panels > Users** to change it.
 Choose 8 to 64 characters using the US keyboard layout.
 
 Administrators can create standard or administrator accounts, reset a
@@ -168,14 +169,23 @@ machine:
 1. **The desktop asks first.** `desk` (root) does not start any program as
    a user whose password field is empty. On the boot that starts the
    desktop for such a user, and when someone logs in or switches to such
-   an account, it shows a full-screen step instead, "Choose a Password":
-   the new password twice, 8 to 64 characters, and one line on why (the
+   an account, it shows a full-screen step instead,
+   "Choose a Password" ("Welcome to Copland OS" when it also asks for the
+   user name, below): the new password twice, 8 to 64 characters, and one line on why (the
    account is an administrator, so the password guards the system). An
    empty password, a mismatch, a short one or a 65th character are refused
    with a message. Restart and Shut Down are the only other buttons; there
    is no menu bar, no Dock, no Finder, no Terminal, and Escape does nothing.
-   When `chpasswd` has set the password, desk starts again with the same
-   command line and the session begins. A password set some other way
+   While the password is being set, which takes longer on a slower Mac, the
+   step says so and the pointer is a watch whose hand turns; the work runs
+   in a child of desk, so the pointer still moves. When `chpasswd` has set
+   the password, desk starts again with the same command line, shows the
+   startup picture with "Welcome, NAME" and a moving bar until the Finder
+   is ready, and the session begins. A button is drawn pressed while the
+   mouse is down and acts when it is released on it. Restart and Shut Down
+   say "Restarting..." or "Shutting down..." with the watch until init
+   stops desk; if that has not happened after 90 seconds, the step takes
+   input again. A password set some other way
    meanwhile (by root, for example from a root shell on the serial port)
    also ends the step within a second; `passwd` on tty1 cannot, as the
    console login there waits. If `chpasswd` fails, the step says so, and
@@ -229,6 +239,23 @@ machine:
    Apple menu > Control Panels > Users), or run passwd at the text console
    on the screen (tty1). Changing a password later works anywhere.
    ```
+
+**The user name.** On the first start the step also has a "User name" field
+with `mac` in it, selected. Leave it, or type another name: 1 to 31 of a-z,
+0-9, `-` and `_`, a letter (or `_`) first; capitals become lower case. The
+uid (501), the groups and the files stay the same.
+`/usr/sbin/nameuser` (root's, run by desk) puts the new name into
+`/etc/passwd`, `shadow`, `group` and `autologin`, renames `/home/mac` and the
+user's folders in `/var/lib/macbox`, and then gives the password to
+`chpasswd` on standard input. It refuses a name that an account, a group or
+a home folder has, and an account that has a password. It prepares every
+file before it replaces the first, and undoes the renames after an error; a
+power failure in the instant between them is not covered. The field
+appears only for the automatic login account with uid 501 whose home folder
+has no dot files, that is, before its first session. The text console's
+fallback and `passwd` do not ask for a name. The rest of this page says
+`mac` for this account. Remote Access follows uid 501, so log in with
+`ssh NAME@HOST`.
 
 Why the console check holds, case by case:
 
@@ -472,6 +499,11 @@ Linux Terminal) cannot ptrace it or read `/proc/PID/mem`. `mbpeek`, and
 (the sampler) still works for the user, and `/proc/PID/status` is readable.
 
 ## Tests
+
+**First start** (`python3 tools/accounts/first-name-test.py`, three boots at
+once in QEMU): another user name, the watch and the welcome picture, and the
+step's Restart and Shut Down buttons. `tools/accounts/test-nameuser.sh`
+tests the rename on the host.
 
 **First password** (`python3 tools/accounts/first-password-test.py`, two
 QEMU boots of the image as built): the step on the desktop boot, that no
