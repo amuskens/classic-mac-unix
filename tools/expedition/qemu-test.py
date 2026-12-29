@@ -517,8 +517,10 @@ try:
     go(f"10.0.2.2:{plain}/attach?1")
     got = d.wait_for(lambda: "Report 1.html" in listing(), 30, 2)
     d.step("a page sent as an attachment is kept under the name the server gives", bool(got), listing()[-400:])
-    go(f"10.0.2.2:{plain}/slow.bin")
-    time.sleep(4)
+    # (http:// typed: an address without one is tried over https first,
+    # which takes a while against this plain server on a busy host)
+    go(f"http://10.0.2.2:{plain}/slow.bin")
+    d.wait_for(lambda: "slow.bin.part" in listing(), 30, 1)
     part = listing()
     d.screen("10d-downloading")
     d.key("meta_l-dot")
@@ -526,8 +528,8 @@ try:
     after = listing()
     d.step("a download under way is written to a part file", "slow.bin.part" in part, part[-300:])
     d.step("Command-. stops it and removes the part", "slow.bin" not in after, after[-300:])
-    go(f"10.0.2.2:{plain}/slow.bin?2")
-    time.sleep(3)
+    go(f"http://10.0.2.2:{plain}/slow.bin?2")
+    d.wait_for(lambda: "slow.bin.part" in listing(), 30, 1)
     d.step("a page opens while a download goes on", opens(f"10.0.2.2:{plain}/during.html", "during.html", 6) and
            "slow.bin.part" in listing(), listing()[-400:])
     got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow.bin 2>/dev/null"), 90, 3)
