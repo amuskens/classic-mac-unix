@@ -2984,6 +2984,20 @@ static void test_ftp(void)
 	web_open(&web, "http://typo.test/");
 	flags = web_failed(&web, web.req.url, WEB_NO_SERVER "typo.test could be found.");
 	CHECK(!(flags & WEB_GO), "nor one typed with its scheme");
+
+	/* A server that hung up in the TLS handshake (Cloudflare's, after
+	 * about 15 s): its page can still be read through FrogFind. */
+	web_open(&web, "https://www.example.com/news/today");
+	web_failed(&web, web.req.url, WEB_HUNG_UP " (www.example.com). Some servers give a computer about 15 seconds.");
+	const char *reader = "https" WEB_FROGFIND_READ "https%3A%2F%2Fwww.example.com%2Fnews%2Ftoday";
+	CHECK(link_named(reader) >= 0, "a server that hung up in the handshake: FrogFind's reader is offered: %s", all_text(&web.doc));
+	CHECK(!web.loading, "and only offered: nothing is sent to FrogFind unasked");
+	web_open(&web, "https://www.example.com/");
+	web_failed(&web, web.req.url, "A secure connection to www.example.com could not be made (x).");
+	CHECK(link_named("https" WEB_FROGFIND_READ "https%3A%2F%2Fwww.example.com%2F") < 0, "not for another failure");
+	web_open(&web, "https://printer.local/");
+	web_failed(&web, web.req.url, WEB_HUNG_UP " (printer.local).");
+	CHECK(!strstr(all_text(&web.doc), "FrogFind"), "nor for a server of the local network");
 }
 
 /* Signing in (web.c, web_fetch.c): a server that asks for a name and a

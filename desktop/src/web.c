@@ -715,13 +715,22 @@ static int about(Web *w, const char *url)
 /* A page of Expedition's own, for an address that could not be opened. */
 static int show_failure(Web *w, const char *url, const char *why)
 {
-	char u[WEB_URL_MAX * 2], y[1200], *page = malloc(sizeof u + sizeof y + 300);
-	if (!page) return 0;
+	char u[WEB_URL_MAX * 2], y[1200], to[WEB_URL_MAX], t[WEB_URL_MAX * 2], *page;
+	size_t size = sizeof u + sizeof y + sizeof t + 400;
+	if (!(page = malloc(size))) return 0;
 	html_text(u, sizeof u, url);
 	html_text(y, sizeof y, why);
-	int n = snprintf(page, sizeof u + sizeof y + 300,
+	/* A server that hung up in the handshake: FrogFind, on a fast
+	 * computer, can still fetch the page. Only when it is clicked. */
+	t[0] = 0;
+	if (!strncmp(why, WEB_HUNG_UP, strlen(WEB_HUNG_UP)) && !web_frogfind(url, to, sizeof to))
+		html_text(t, sizeof t, to);
+	int n = snprintf(page, size,
 			 "<title>Page not opened</title><h2>Expedition could not open the page</h2>"
-			 "<p>%s</p><p>%s</p><p><a href=\"about:home\">Home</a></p>", u, y);
+			 "<p>%s</p><p>%s</p>%s%s%s<p><a href=\"about:home\">Home</a></p>", u, y,
+			 t[0] ? "<p><a href=\"" : "", t,
+			 t[0] ? "\">Read it through FrogFind</a>: FrogFind fetches the page and sends its text. "
+				"It learns the address.</p>" : "");
 	return show(w, url, "text/html", page, (size_t)n, 0);
 }
 
