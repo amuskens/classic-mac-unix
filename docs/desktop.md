@@ -1282,6 +1282,50 @@ for a first password); macbox also retries for 20 s. `/etc/desk/session`
 lists the programs the desktop starts, after the first password if the
 user has none.
 
+### No monitor
+
+Mac OS looks for a display only when it starts. Started with no monitor
+(or with the monitor off, or switched away on a KVM), it keeps a tiny
+screen in main RAM, 32x32 at 1 bit on the Quadra 610, and Penguin passes
+that on. Patch 0218 makes the kernel refuse such a screen when it lies
+inside the kernel, so there is no `/dev/fb0`; one elsewhere in RAM still
+reaches Linux.
+
+desk does not exit then. When it finds no monitor (no `/dev/fb0`, or a
+screen smaller than 512x342) it runs on a 640x480 8-bit screen in
+ordinary memory, pseudocolour like the Quadra's built-in video, and logs
+one line in `/run/desk/desk.log`:
+
+    no usable screen (cannot open /dev/fb0: No such file or directory): running on a 640x480 screen in memory; use Remote Access to see it
+
+Everything else runs as usual: the session, the Finder, Macs in windows
+and [Remote Access](remote-access.md), which is the only way to see the
+desktop (Connect there, with SSH and screen sharing on). Nothing on the
+memory screen touches a device: no colour table, no blanking, no change
+of depth (Displays says "No monitor"), no direct drawing, and the text
+console stays as it is. The screen costs 300 KB of RAM.
+
+A real screen that desk cannot use (an ioctl or the mapping fails, or a
+depth or layout it cannot draw on) is not "no monitor": desk exits as
+before, and S49desktop hands the monitor, keyboard and mouse to the text
+console, where someone can see them.
+
+Plugging a monitor in later shows nothing: restart, so that Mac OS finds
+it when it starts and Linux gets its screen. A first start with a user
+who has no password cannot go on headless: the first-password step
+keeps Remote Access off until it is done, so it needs a monitor.
+
+| setting | effect |
+|---|---|
+| `DESK_HEADLESS=0` | exit with status 1 with no monitor, as before, and use any screen, however small |
+| `DESK_HEADLESS=1` or `desk -f none` | the screen in memory even when there is a frame buffer (for tests) |
+| `DESK_HEADLESS_SIZE=WxH` | another size, 512x342 to 2048x2048 |
+
+The boot splash (`desk -B`) does not fall back: it exits 1 and the
+desktop paints its own when it starts. `tools/desktop/headless-screen-test.py`
+runs desk with no frame buffer in the `apple-linux-build` container (built
+for the container's CPU, not m68k) and reads the desktop over RFB.
+
 ### Linux Finder
 
 The desktop session starts `deskfinder` under the login account. It owns
