@@ -1,0 +1,84 @@
+Subject: [PATCH] mm/slub: keep empty slabs on the partial list with SLUB_TINY
+
+SLUB_TINY sets MIN_PARTIAL to 0, so a slab that becomes empty goes back
+to the page allocator at once.  A cache whose objects are allocated and
+freed one at a time then takes a new page for every allocation, builds
+that page's whole freelist again in new_slab(), and frees the page
+again with the object.
+
+Every signal that is not preallocated does this with its sigqueue:
+kill(), tgkill(), and the SIGILL, SIGSEGV or SIGBUS of a fault.  On a
+Macintosh IIcx (68030 at 16 MHz, no external cache, about 7 clocks per
+kernel instruction) each such signal took 2.0 to 2.3 ms.
+
+slab_tiny_min_partial, default 2, is the number of slabs a node's
+partial list must already hold before an empty slab is given back.
+2 is the smallest value that keeps the slab of a cache that has only
+one, because that slab is on the partial list while it has a free
+object.  A cache keeps at most two empty slabs.  The boot parameter
+slab_tiny_min_partial=0 restores the old behaviour, so one kernel can
+be measured both ways.
+
+Instructions per signal in QEMU q800 (-icount, 200 signals, user and
+kernel), with this patch and the parameter at 0 and at 2:
+
+                         =0      =2
+  kill() with a handler  5,605   3,879  (-31%)
+  SIGILL from an A-line  5,356   3,646  (-32%)
+
+new_slab() (19% before) and the page allocator's allocation and free
+no longer appear in the profile.  Page faults are unchanged.
+With the full initramfs at a 32 MB shell prompt, Slab is 2,104 kB
+instead of 2,080 kB.
+
+---
+---
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -296,8 +296,18 @@
+  */
+ #define MAX_PARTIAL 10
+ #else
+-#define MIN_PARTIAL 0
+-#define MAX_PARTIAL 0
++/*
++ * SLUB_TINY has no per-CPU slabs, so every allocation and free takes the
++ * node's partial list.  With no empty slab kept there, a cache whose last
++ * object is freed gives its page back to the page allocator at once, and
++ * the next allocation takes a new page and builds its whole freelist
++ * again (new_slab).  A cache with one object allocated and freed in turn,
++ * such as the sigqueue of every signal sent by kill(), tgkill() or a
++ * fault, pays that each time.  slab_tiny_min_partial (below) keeps empty
++ * slabs on the partial list instead.
++ */
++#define MIN_PARTIAL slab_tiny_min_partial
++#define MAX_PARTIAL slab_tiny_min_partial
+ #endif
+ 
+ #define DEBUG_DEFAULT_FLAGS (SLAB_CONSISTENCY_CHECKS | SLAB_RED_ZONE | \
+@@ -8279,6 +8289,25 @@
+ __setup("slab_min_objects=", setup_slub_min_objects);
+ __setup_param("slub_min_objects=", slub_min_objects, setup_slub_min_objects, 0);
+ 
++#ifdef CONFIG_SLUB_TINY
++/*
++ * A slab that becomes empty is given back only when the node's partial
++ * list already holds this many slabs (the slab itself included, if it
++ * is on it).  2 keeps the slab of a cache that has only one: that slab
++ * is on the partial list while it has a free object, so with 1 it would
++ * still be given back.  That keeps at most two empty slabs per cache;
++ * slab_tiny_min_partial=0 restores the upstream SLUB_TINY behaviour.
++ */
++static unsigned long slab_tiny_min_partial __ro_after_init = 2;
++
++static int __init setup_slab_tiny_min_partial(char *str)
++{
++	return kstrtoul(str, 0, &slab_tiny_min_partial) == 0;
++}
++
++__setup("slab_tiny_min_partial=", setup_slab_tiny_min_partial);
++#endif
++
+ #ifdef CONFIG_NUMA
+ static int __init setup_slab_strict_numa(char *str)
+ {
