@@ -83,6 +83,7 @@ printf 'new data' > "$X/New Ext"; printf 'new rsrc' > "$X/.rsrc/New Ext"
 printf 'INITnewx\001\000' > "$X/.finf/New Ext"; head -c 22 /dev/zero >> "$X/.finf/New Ext"
 printf 'app' > "$X/Some App"; printf 'r' > "$X/.rsrc/Some App"
 printf 'APPLnewx' > "$X/.finf/Some App"; head -c 24 /dev/zero >> "$X/.finf/Some App"
+printf 'g' > "$X/Gamma"; printf 'INITtest' > "$X/.finf/Gamma"; head -c 24 /dev/zero >> "$X/.finf/Gamma"
 ln -s "/t/base.dsk" "$X/Linked"
 chown -R mac /home/mac/Mac
 fails=0
@@ -99,6 +100,7 @@ check "list: off Gamma" "grep -qx 'off $(hexof Gamma) $(hexof INIT) $(hexof test
 check "list: off Café (MacRoman)" "grep -q '^off 4361668e ' /t/list"
 check "list: new New Ext" "grep -qx 'new $(hexof 'New Ext') $(hexof INIT) $(hexof newx) $(hexof 'New Ext')' /t/list"
 check "list: no application, no link" "! grep -q '$(hexof 'Some App')\|$(hexof Linked)' /t/list"
+check "list: not a name already on the disk" "! grep -q '^new $(hexof Gamma) ' /t/list"
 check "list: five lines" '[ $(wc -l < /t/list) = 5 ]'
 check "list writes nothing" 'cmp -s $D/system.delta /t/before.delta'
 cmp -s $base /t/base.dsk; check "base untouched" '[ $? = 0 ]'

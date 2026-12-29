@@ -580,6 +580,51 @@ static int size_value(const char *v, int16_t *out)
 	return 0;
 }
 
+/* The families pages ask for most, by the three that Expedition has.
+ * Names not listed go by what they say of themselves (Fira Code, Noto
+ * Serif, Source Sans Pro). */
+static const struct { const char *name; uint8_t fam; } families[] = {
+	{ "serif", FAM_SERIF }, { "ui-serif", FAM_SERIF }, { "times", FAM_SERIF }, { "times new roman", FAM_SERIF },
+	{ "georgia", FAM_SERIF }, { "garamond", FAM_SERIF }, { "palatino", FAM_SERIF }, { "palatino linotype", FAM_SERIF },
+	{ "book antiqua", FAM_SERIF }, { "cambria", FAM_SERIF }, { "baskerville", FAM_SERIF }, { "new york", FAM_SERIF },
+	{ "charter", FAM_SERIF }, { "constantia", FAM_SERIF }, { "didot", FAM_SERIF }, { "bodoni", FAM_SERIF },
+	{ "tinos", FAM_SERIF }, { "merriweather", FAM_SERIF }, { "lora", FAM_SERIF },
+	{ "monospace", FAM_MONO }, { "ui-monospace", FAM_MONO }, { "courier", FAM_MONO }, { "courier new", FAM_MONO },
+	{ "consolas", FAM_MONO }, { "menlo", FAM_MONO }, { "monaco", FAM_MONO }, { "lucida console", FAM_MONO },
+	{ "andale mono", FAM_MONO }, { "sfmono-regular", FAM_MONO }, { "cousine", FAM_MONO }, { "inconsolata", FAM_MONO },
+	{ "sans-serif", FAM_SANS }, { "ui-sans-serif", FAM_SANS }, { "system-ui", FAM_SANS }, { "-apple-system", FAM_SANS },
+	{ "blinkmacsystemfont", FAM_SANS }, { "arial", FAM_SANS }, { "helvetica", FAM_SANS }, { "helvetica neue", FAM_SANS },
+	{ "verdana", FAM_SANS }, { "tahoma", FAM_SANS }, { "geneva", FAM_SANS }, { "chicago", FAM_SANS },
+	{ "lucida grande", FAM_SANS }, { "segoe ui", FAM_SANS }, { "roboto", FAM_SANS }, { "calibri", FAM_SANS },
+	{ "trebuchet ms", FAM_SANS }, { "arimo", FAM_SANS }, { "inter", FAM_SANS }, { "lato", FAM_SANS },
+	{ "futura", FAM_SANS }, { "frutiger", FAM_SANS }, { "ubuntu", FAM_SANS }, { "cantarell", FAM_SANS },
+};
+
+int css_family(const char *list)
+{
+	const char *p = list;
+	while (*p) {
+		char name[48];
+		int n = 0;
+		while (*p == ' ' || *p == '"' || *p == '\'') p++;
+		while (*p && *p != ',') {
+			if (*p != '"' && *p != '\'' && n < (int)sizeof name - 1) name[n++] = (char)tolower((unsigned char)*p);
+			p++;
+		}
+		while (n && name[n - 1] == ' ') n--;
+		name[n] = 0;
+		if (*p == ',') p++;
+		if (!n) continue;
+		for (unsigned i = 0; i < sizeof families / sizeof families[0]; i++)
+			if (!strcmp(name, families[i].name)) return families[i].fam;
+		if (strstr(name, "mono") || strstr(name, "code") || strstr(name, "courier") || strstr(name, "typewriter"))
+			return FAM_MONO;
+		if (strstr(name, "sans")) return FAM_SANS;
+		if (strstr(name, "serif")) return FAM_SERIF;
+	}
+	return -1;
+}
+
 static int display_value(const char *v, int16_t *out)
 {
 	char w[24];
@@ -627,6 +672,10 @@ static int single(int prop, const char *v, int16_t *out)
 		else return 0;
 		return 1;
 	case CP_SIZE: return size_value(v, out);
+	case CP_FAMILY:
+		if ((c = css_family(v)) < 0) return 0;
+		*out = (int16_t)c;
+		return 1;
 	case CP_ALIGN:
 		if (word_is(v, "center") || word_is(v, "-webkit-center") || word_is(v, "-moz-center")) *out = A_CENTER;
 		else if (word_is(v, "right") || word_is(v, "end") || word_is(v, "-webkit-right")) *out = A_RIGHT;
@@ -736,7 +785,7 @@ static int resolve(const CssCascade *c, const char *in, char *out, size_t size);
 
 static const struct { const char *name; uint8_t prop; } props[] = {
 	{ "clip", CP_CLIP }, { "clip-path", CP_CLIP }, { "color", CP_COLOR }, { "display", CP_DISPLAY },
-	{ "font-size", CP_SIZE }, { "font-style", CP_SLANT }, { "font-weight", CP_WEIGHT }, { "height", CP_TINY_H },
+	{ "font-family", CP_FAMILY }, { "font-size", CP_SIZE }, { "font-style", CP_SLANT }, { "font-weight", CP_WEIGHT }, { "height", CP_TINY_H },
 	{ "left", CP_OFF }, { "list-style-type", CP_LIST }, { "margin-inline-start", CP_MARGIN },
 	{ "margin-left", CP_MARGIN }, { "max-height", CP_TINY_H }, { "overflow", CP_OVERFLOW },
 	{ "overflow-y", CP_OVERFLOW }, { "padding-inline-start", CP_PADDING }, { "padding-left", CP_PADDING },
@@ -796,8 +845,8 @@ static void declaration(Rd *R, const char *name, char *v, int imp, Decls *D)
 	if (!strcmp(name, "font")) {
 		snprintf(buf, sizeof buf, "%s", v);
 		n = words(buf, w, 12);
-		int weight = 0, slant = 0, sized = 0;
-		for (int i = 0; i < n && !sized; i++) {
+		int weight = 0, slant = 0, sized = 0, i;
+		for (i = 0; i < n && !sized; i++) {
 			char *slash = strchr(w[i], '/');
 			if (slash) *slash = 0;
 			if (word_is(w[i], "italic") || word_is(w[i], "oblique")) slant = 1;
@@ -809,6 +858,14 @@ static void declaration(Rd *R, const char *name, char *v, int imp, Decls *D)
 		add_decl(D, CP_SIZE, x, flags);
 		add_decl(D, CP_WEIGHT, (int16_t)weight, flags);
 		add_decl(D, CP_SLANT, (int16_t)slant, flags);
+		/* The families come last, after the size and its line height
+		 * (12px/1.5, 12px /1.5, 12px / 1.5), at the same place in v as
+		 * in buf. One that Expedition does not know is its own font. */
+		if (i < n && w[i][0] == '/') i += w[i][1] ? 1 : 2;
+		if (i < n) {
+			int fam = css_family(v + (w[i] - buf));
+			add_decl(D, CP_FAMILY, (int16_t)(fam < 0 ? FAM_SANS : fam), flags);
+		}
 		return;
 	}
 	if (!strcmp(name, "margin") || !strcmp(name, "padding") || !strcmp(name, "margin-inline") || !strcmp(name, "padding-inline")) {

@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "rom_note.h"
 #include "launch_progress.h"
+#include "power_screen.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -1955,11 +1956,12 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	wm_button(0, 0, ++t);
 	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
 	move_to(20, 40, &t);
-	/* The globe: the equator in the grid colour, the sea beside the
-	 * middle meridian. The tile rests seven pixels above the edge. */
+	/* The compass: a red north needle, white tail and blue dial.
+	 * The tile rests seven pixels above the edge. */
 	int top = H - 7 - 32, x0 = web_x - 16;
-	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
-	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	CHECK(pix[(top+13)*W + x0+20] == C_RED && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+19)*W + x0+20] == C_BLUE && pix[(top+16)*W + x0] == C_GRAY2,
+	      "Expedition compass in colour");
 	int saved_bits = gfx_screen_bits;
 	gfx_screen_bits = 1;
 	wm_redraw_all();
@@ -1967,8 +1969,8 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	for (int y = top; y < top+32; y++)
 		for (int x = x0; x < x0+32; x++)
 			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
-	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
-	      "Expedition globe in black and white");
+	CHECK(only_bw && pix[(top+13)*W + x0+20] == C_BLACK && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+7)*W + x0+16] == C_BLACK, "Expedition compass in black and white");
 	shot(dir, "12b-dock-expedition-1bit");
 	gfx_screen_bits = saved_bits;
 	wm_redraw_all();
@@ -2661,6 +2663,65 @@ static void test_private_update(void)
 	wm_private_panel(NULL, (Rect){0});
 }
 
+/* Shut Down and Restart (power_screen.h): black and white on a 512x342
+ * 1-bit screen; the pole's step changes nothing outside the bar; as a
+ * full-screen private panel it covers everything, with no pattern. */
+static int power_restart, power_step;
+static void power_test_panel(Surface *s) { power_draw(s, power_restart, power_step); }
+static void test_power_screen(const char *dir)
+{
+	int bits = gfx_screen_bits;
+	gfx_screen_bits = 1;
+	enum { PW = 512, PH = 342 };
+	static uint8_t a[PW * PH], b[PW * PH], part[POWER_BAR_W * POWER_BAR_H];
+	Surface s;
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 0);
+	/* (the emblem's grays are the 1-bit display's dithers, as at startup) */
+	Rect emblem = rect_make((PW - 64) / 2, PH / 2 - 113, 66, 67);
+	int other = 0, black = 0;
+	for (int i = 0; i < PW * PH; i++) {
+		other += a[i] != C_WHITE && a[i] != C_BLACK && !rect_contains(emblem, i % PW, i / PW);
+		black += a[i] == C_BLACK;
+	}
+	CHECK(!other, "the shutdown screen is black and white outside the emblem (%d other pixels)", other);
+	CHECK(black > 500, "the shutdown screen shows its text and pole");
+	Rect bar = power_bar(PW, PH);
+	CHECK(bar.y1 < PH && bar.x0 >= 0, "the pole fits a 512x342 screen");
+	CHECK(gfx_text_width(power_text(0), 1) < PW && gfx_text_width(power_text(1), 1) < PW,
+	      "the shutdown text fits a 512x342 screen");
+	/* the next step drawn as wm_private_update does: the bar alone, in a
+	 * buffer of its size */
+	memcpy(b, a, sizeof b);
+	surface_init(&s, part - bar.y0 * POWER_BAR_W - bar.x0, PW, PH, POWER_BAR_W);
+	s.clip = bar;
+	power_draw(&s, 0, 1);
+	for (int y = 0; y < POWER_BAR_H; y++)
+		memcpy(b + (bar.y0 + y) * PW + bar.x0, part + y * POWER_BAR_W, POWER_BAR_W);
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 1);
+	CHECK(!memcmp(a, b, sizeof a), "a pole step repaints only the bar, and the same pixels");
+	power_draw(&s, 0, 2);
+	CHECK(memcmp(a, b, sizeof a), "the pole moves");
+	gfx_screen_bits = bits;
+
+	power_restart = 1;
+	power_step = 0;
+	wm_private_panel(power_test_panel, rect_make(0, 0, scr.w, scr.h));
+	static uint8_t want[800 * 600];
+	surface_init(&s, want, scr.w, scr.h, scr.w);
+	power_draw(&s, 1, 0);
+	/* (but for the pointer, drawn over it) */
+	Rect pointer = rect_make(wm_ptr_x - 20, wm_ptr_y - 20, 40, 40);
+	int wrong = 0;
+	for (int y = 0; y < scr.h; y++)
+		for (int x = 0; x < scr.w; x++)
+			wrong += scr.pix[y * scr.stride + x] != want[y * scr.w + x] && !rect_contains(pointer, x, y);
+	CHECK(!wrong && scr.w <= 800 && scr.h <= 600, "the restart screen covers the whole screen (%d pixels differ)", wrong);
+	shot(dir, "power_restart");
+	wm_private_panel(NULL, (Rect){0});
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2718,6 +2779,7 @@ int main(int argc, char **argv)
 		free(one);
 	}
 	test_private_update();
+	test_power_screen(dir);
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};

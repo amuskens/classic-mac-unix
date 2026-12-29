@@ -874,6 +874,45 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the emblem menu brings that one forward (or starts it), whatever the
   other Macs are called.
 
+### Input hint
+
+From the first key press or mouse movement until 2 s after the last one,
+desk keeps the file `/run/desk/input` beside its socket. It makes the
+file once per burst of input and removes it once, so a moving pointer
+costs no extra system calls (`desktop/src/input_hint.h`). Background
+work that the kernel cannot hold back reads the file:
+
+* `deskindex` reads no folders while it is there ([search](search.md)).
+* `bluescsi-wifi` reads an idle adapter at its quiet rate, at most once
+  a second, as under the quiet hint
+  ([networking](networking.md#idle-polling),
+  [Quadra speed](quadra-speed.md#quiet-host)). A frame for the Mac or a
+  frame sent still makes it read at once.
+
+This is for the 68030 Macs with an NCR 5380 (IIcx, SE/30, Duo). There
+every SCSI command, a disk read of the indexer or a Wi-Fi poll, is driven
+by the CPU in the kernel's SCSI worker at normal priority. The kernel has
+no preemption and no I/O scheduler. `SCHED_IDLE`, nice and the idle I/O
+class do not stop that work from delaying the pointer, and the server's
+page faults wait behind it. Kernel patch 0217 lets the SCSI worker give
+way to the server while it waits for the target. Use
+`/sys/module/mac_scsi/parameters/poll_yield` to switch that off for a
+comparison.
+
+`DESK_INPUT_HOLD_MS` (0 to 10000, default 2000) sets how long the file
+stays after the last event. `/etc/desk/no-input-hint` or
+`DESK_NO_INPUT_HINT` turns it off when desk starts. `deskstat -u` shows
+the number of bursts.
+
+`deskload [SECONDS]` (default 20) shows who used the CPU over the
+interval, kernel threads included. It also shows interrupts a second,
+major page faults per thread and, as root, desk's pointer delay. That
+delay runs from the kernel's time stamp on the input event to desk
+reading the event ("mouse queue": reports, how many waited 17 ms or
+more and 50 ms or more, and the longest wait since desk started). Run
+it once with the mouse still and once while moving the mouse the whole
+time.
+
 ### Clipboard
 
 The desktop keeps one clipboard for the session, like Mac OS X's general
@@ -1163,7 +1202,23 @@ merged, docs/accounts.md) does this much:
   clients and `desk` after macbox and before it remounts `/` read-only, so a
   disk root stays clean also after Shut Down from the desktop's menu.
   During shutdown, a marker in /run/desk keeps the display in graphics
-  mode. Wait while the Copland emblem is on screen. If the machine stays
+  mode. Wait while the Copland emblem is on screen.
+* **Shut Down and Restart.** Special > Shut Down or Restart, the Users
+  pages and the first-password step's buttons put up "Please wait while
+  Copland shuts down..." (or "restarts...") under the Copland emblem the
+  moment they are chosen, before desk runs `poweroff` or `reboot`. Before,
+  the screen changed only when init's shutdown script reached desk, after
+  the SSH watch, macbox and the print services had stopped: many seconds
+  on a 68030 with nothing to show for the click. The screen is white with
+  black text and a small barber pole, so it reads on a 512x342 1-bit
+  screen; it is a full-screen private panel, so no window, note or page
+  paints over it, and input does nothing. The pole moves 4 times a second
+  (only its bar is repainted) and stops when init stops desk, which leaves
+  the screen as it is. A shutdown started elsewhere (a shell) still gets
+  the same screen, without the pole, when init stops desk. If init has not
+  stopped desk after 90 seconds, the screen goes and the desktop or the
+  page comes back. Mac apps are asked to quit as before
+  (`power_screen.h`; drawing tested in `test_render`). If the machine stays
   on after the hardware power-off attempt, the kernel draws “It is now
   safe to turn off your computer.” Only then use the physical switch.
   Serial shutdown diagnostics remain available. The two QEMU cases are

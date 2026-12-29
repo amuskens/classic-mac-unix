@@ -22,8 +22,12 @@ page is saved in Expedition's own folder, a local file opens only where it
 may (also one named by its whole path, as Finder starts Expedition for a
 page that is double-clicked), an address on this computer is refused, the
 limits are set, descriptors it was handed are closed, the home page it
-starts with lists the bookmark, and that no system call was refused on the
-way. Then reading (docs/expedition.md, "Reading"
+starts with lists the bookmark, that an archive downloads whole, that an
+attachment is kept under the server's name, that Command-. stops a
+download and leaves no part behind, that a page opens while a download
+goes on, that a server asking for a name and a password gets them from
+the sign-in page (and that the password is in no program's arguments),
+and that no system call was refused on the way. Then reading (docs/expedition.md, "Reading"
 and "Cookies"), all of it in the confined browser: a page whose pictures
 and style sheet are sent on to the same host, to another host of its site
 and to another site, where the cookies of that other site must stay
@@ -46,6 +50,8 @@ from pathlib import Path
 import os
 import re
 import shutil
+import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -61,8 +67,12 @@ out.mkdir(parents=True, exist_ok=True)
 site = out / "site"
 site.mkdir(exist_ok=True)
 shutil.copy("desktop/tests/web/basic.html", site / "page.html")
+shutil.copy("desktop/tests/web/basic.html", site / "during.html")
 shutil.copy("desktop/tests/pics/smooth.rgb.png", site / "pic.png")
 (site / "index.html").write_text("<title>Secret</title><p>This page must not be shown.</p>")
+# Downloads: an archive, kept whole and checked by its digest.
+(site / "big.zip").write_bytes(os.urandom(600_000))
+SLOW_CHUNKS, SLOW_CHUNK = 40, 32 << 10     # 1.25 MB in about ten seconds
 
 seen = []
 cookies = []    # the Cookie header of each request
@@ -100,6 +110,48 @@ class Handler(SimpleHTTPRequestHandler):
         hops = {"/hop-same": "/pic.png?same", "/hop-site": f"http://{IMG}:{port}/pic.png?site",
                 "/hop-other": f"http://{WHARF}:{port}/pic.png?other", "/hop-chain": f"http://{WHARF}:{port}/hop-back",
                 "/hop-back": f"http://{QUAY}:{port}/pic.png?back", "/sheet-hop": f"http://{WHARF}:{port}/site.css?hop"}
+        if self.path.startswith("/private"):
+            # a page behind HTTP Basic sign-in (docs/expedition.md, "Signing in")
+            given = self.headers.get("Authorization", "")
+            signins.append(given)
+            if given != "Basic " + __import__("base64").b64encode(b"anders:s3cret").decode():
+                body = b"<title>No</title><p>Not without a name and a password.</p>"
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Test Area"')
+            else:
+                body = b"<title>Private</title><p>Inside the private page.</p>"
+                self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/attach"):
+            # a page, sent as an attachment under a name of its own
+            body = b"<p>kept, not shown</p>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Disposition", 'attachment; filename="Report 1.html"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/slow"):
+            # a download that takes a while: to stop, and to browse beside
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(SLOW_CHUNKS * SLOW_CHUNK))
+            self.end_headers()
+            try:
+                for _ in range(SLOW_CHUNKS):
+                    self.wfile.write(b"s" * SLOW_CHUNK)
+                    self.wfile.flush()
+                    # (the second, which pages are opened beside, slower:
+                    # about half a minute, so that it is still coming)
+                    time.sleep(0.75 if "-2" in self.path else 0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if self.path in hops:
             self.send_response(302)
             self.send_header("Location", hops[self.path])
@@ -123,7 +175,78 @@ def serve(tls):
     return server.server_port
 
 
+signins = []
 plain, secure = serve(False), serve(True)
+
+# An FTP server for the ftp:// steps, with only what libcurl asks of one in
+# passive mode: the standard library has none. ftp_root/pub holds a folder
+# with a blank in its name and an archive, checked by its digest.
+ftp_root = out / "ftp"
+(ftp_root / "pub" / "Mac Tools").mkdir(parents=True, exist_ok=True)
+(ftp_root / "pub" / "tool.sit").write_bytes(os.urandom(200_000))
+(ftp_root / "pub" / "README").write_text("Read me: this is an FTP server for the test.\n")
+ftp_logins = []
+
+
+class FTPHandler(socketserver.StreamRequestHandler):
+    def reply(self, text):
+        self.wfile.write((text + "\r\n").encode())
+
+    def data(self):
+        conn, _ = self.passive.accept()
+        self.passive.close()
+        return conn
+
+    def handle(self):
+        cwd, self.passive = Path("/"), None
+        self.reply("220 test server")
+        for raw in self.rfile:
+            line = raw.decode("latin-1").rstrip("\r\n")
+            cmd, _, arg = line.partition(" ")
+            cmd = cmd.upper()
+            here = ftp_root / str(cwd).lstrip("/")
+            if cmd == "USER": ftp_logins.append(arg); self.reply("331 password")
+            elif cmd == "PASS": self.reply("230 in")
+            elif cmd == "PWD": self.reply(f'257 "{cwd}"')
+            elif cmd in ("TYPE", "MODE", "STRU"): self.reply("200 ok")
+            elif cmd == "SYST": self.reply("215 UNIX Type: L8")
+            elif cmd == "CWD":
+                to = (cwd / arg) if not arg.startswith("/") else Path(arg)
+                if (ftp_root / str(to).lstrip("/")).is_dir(): cwd = Path(os.path.normpath(str(to))); self.reply("250 ok")
+                else: self.reply("550 no such folder")
+            elif cmd in ("EPSV", "PASV"):
+                self.passive = socket.socket()
+                self.passive.bind(("127.0.0.1", 0))
+                self.passive.listen(1)
+                port = self.passive.getsockname()[1]
+                if cmd == "EPSV": self.reply(f"229 passive (|||{port}|)")
+                else: self.reply(f"227 passive (127,0,0,1,{port >> 8},{port & 255})")
+            elif cmd == "SIZE":
+                f = here / arg
+                self.reply(f"213 {f.stat().st_size}" if f.is_file() else "550 not a file")
+            elif cmd == "RETR":
+                f = here / arg
+                if not f.is_file() or not self.passive: self.reply("550 not a file"); continue
+                self.reply("150 here it comes")
+                with self.data() as c: c.sendall(f.read_bytes())
+                self.reply("226 done")
+            elif cmd in ("LIST", "NLST"):
+                if not self.passive: self.reply("425 no data connection"); continue
+                self.reply("150 the list")
+                rows = []
+                for f in sorted(here.iterdir()):
+                    kind = "d" if f.is_dir() else "-"
+                    rows.append(f"{kind}rw-r--r--    1 ftp      ftp      {f.stat().st_size:8d} Jan 01  2020 {f.name}")
+                with self.data() as c: c.sendall(("\r\n".join(rows) + "\r\n").encode())
+                self.reply("226 done")
+            elif cmd == "QUIT": self.reply("221 bye"); return
+            else: self.reply("502 not here")
+
+
+ftp_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTPHandler)
+ftp_server.daemon_threads = True
+threading.Thread(target=ftp_server.serve_forever, daemon=True).start()
+ftp_port = ftp_server.server_address[1]
 
 # The pages for reading. Their words are enough for the reader view to keep.
 STORY = ("<p>The harbour was quiet when the ferry came in, and the men on the quay watched it without much interest. "
@@ -468,6 +591,87 @@ try:
     d.sh("(echo -e 'HTTP/1.0 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n<p>loopback</p>' | nc -l -p 8099 >/tmp/loopback.got 2>&1 &) ; sleep 1")
     d.step("an address on this computer does not open", not opens("http://127.0.0.1:8099/loop.html", "loop.html", 6))
     d.screen("10b-loopback-refused")
+
+    # Downloads (docs/expedition.md, "Downloads"), in the confined browser.
+    def go(address):
+        # (no '?' in these: the keys QEMU is sent cannot type it)
+        d.key("meta_l-l")
+        d.type(address)
+        d.key("ret")
+
+    def listing():
+        return d.sh(f"ls -l {saved}")
+
+    want = __import__("hashlib").md5((site / "big.zip").read_bytes()).hexdigest()
+    go(f"10.0.2.2:{plain}/big.zip")
+    got = d.wait_for(lambda: want in d.sh(f"md5sum {saved}/big.zip 2>/dev/null"), 90, 3)
+    d.screen("10c-downloaded")
+    d.step("a link to an archive downloads all of it into Downloads/Expedition", bool(got), listing()[-400:])
+    d.step("and leaves no part file behind", ".part" not in listing(), listing()[-400:])
+    go(f"10.0.2.2:{plain}/attach-1")
+    got = d.wait_for(lambda: "Report 1.html" in listing(), 30, 2)
+    d.step("a page sent as an attachment is kept under the name the server gives", bool(got), listing()[-400:])
+    # (http:// typed: an address without one is tried over https first,
+    # which takes a while against this plain server on a busy host)
+    go(f"http://10.0.2.2:{plain}/slow.bin")
+    d.wait_for(lambda: "slow.bin.part" in listing(), 30, 1)
+    part = listing()
+    d.screen("10d-downloading")
+    d.key("meta_l-dot")
+    time.sleep(3)
+    after = listing()
+    d.step("a download under way is written to a part file", "slow.bin.part" in part, part[-300:])
+    d.step("Command-. stops it and removes the part", "slow.bin" not in after, after[-300:])
+    go(f"http://10.0.2.2:{plain}/slow-2.bin")
+    d.wait_for(lambda: "slow-2.bin.part" in listing(), 30, 1)
+    d.step("a page opens while a download goes on", opens(f"10.0.2.2:{plain}/during.html", "during.html", 6) and
+           "slow-2.bin.part" in listing(), listing()[-400:])
+    got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow-2.bin 2>/dev/null"), 90, 3)
+    d.step("and the download still comes whole", bool(got), listing()[-400:])
+
+    # Signing in (docs/expedition.md, "Signing in"), in the confined browser.
+    go(f"http://10.0.2.2:{plain}/private.html")
+    d.wait_for(lambda: len(signins) >= 1, 20, 1)
+    time.sleep(3)
+    d.screen("10e-signin")
+    d.type("wrong")
+    d.key("tab")
+    d.type("guess")
+    d.key("ret")
+    d.wait_for(lambda: len(signins) >= 2, 20, 1)
+    time.sleep(3)
+    d.screen("10e-signin-again")
+    d.type("anders")
+    d.key("tab")
+    d.type("s3cret")
+    d.key("ret")
+    d.wait_for(lambda: len(signins) >= 3, 20, 1)
+    time.sleep(3)
+    d.key("meta_l-s")
+    time.sleep(2)
+    page = d.sh(f"cat {saved}/private.html 2>&1")
+    d.step("a server that asks for a name and a password gets them from the sign-in page, and the page comes",
+           "Inside the private page" in page and len(signins) == 3 and signins[0] == "" and signins[1].startswith("Basic ")
+           and signins[2].startswith("Basic "), f"{signins} {page[:200]}")
+    d.step("Basic goes with the first request: one request for each try", len(signins) == 3, str(signins))
+    procs = d.sh("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -c 's3[c]ret'")
+    d.step("the password is in no program's arguments", procs.strip().splitlines()[-1] == "0", procs)
+
+    # FTP (docs/expedition.md, "FTP"), in the confined browser.
+    ftp = f"ftp://10.0.2.2:{ftp_port}"
+    d.step("an FTP server's top folder opens as a page", opens(f"{ftp}/", "10.0.2.2.html", 8) and
+           'href="pub/"' in d.sh(f"cat {saved}/10.0.2.2.html"), d.sh(f"cat {saved}/10.0.2.2.html")[:400])
+    d.screen("10e-ftp-top")
+    d.step("a folder asked for without its / opens too", opens(f"{ftp}/pub", "pub.html", 8) and
+           "Mac%20Tools/" in d.sh(f"cat {saved}/pub.html"), d.sh(f"cat {saved}/pub.html")[:600])
+    d.screen("10f-ftp-pub")
+    want = __import__("hashlib").md5((ftp_root / "pub" / "tool.sit").read_bytes()).hexdigest()
+    go(f"{ftp}/pub/tool.sit")
+    got = d.wait_for(lambda: want in d.sh(f"md5sum {saved}/tool.sit 2>/dev/null"), 60, 3)
+    d.step("a file on the FTP server downloads whole", bool(got), listing()[-400:])
+    d.step("a text file on it is shown", opens(f"{ftp}/pub/README", "README", 8) and
+           "Read me" in d.sh(f"cat {saved}/README"))
+    d.step("Expedition signs in as anonymous", ftp_logins and all(u == "anonymous" for u in ftp_logins), str(ftp_logins))
     got = d.sh("cat /tmp/loopback.got")
     d.step("and nothing was sent to the program listening there", "GET" not in got, got.strip()[:200])
     # (the same address with the user's switch: the program was listening)

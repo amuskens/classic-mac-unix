@@ -7,6 +7,8 @@
  *
  *   make -C desktop test
  */
+static char scanner_root[256];
+#define SCANNER_ROOT scanner_root
 #include "boxsettings.c"
 #include <sys/stat.h>
 
@@ -128,7 +130,7 @@ int main(int argc, char **argv)
 	strcpy(req.key, "i-0123456789abcdef");
 	strcpy(req.name, "SimpleText");
 	box_open(501, &req, 0);
-	CHECK(panel && H == H0 + FINDER_ROW, "a private installation's panel opens with its System row");
+	CHECK(panel && H == H0 + SCANNER_ROW + FINDER_ROW, "a private installation's panel opens with its Scanner and System rows");
 	shot(dir, "box-01-settings");
 
 	/* A shared Mac has no private System Folder */
@@ -215,7 +217,42 @@ int main(int argc, char **argv)
 	n = controls(c);
 	int any = 0;
 	for (int i = 0; i < n; i++) any |= c[i].id == EXTENSIONS;
-	CHECK(!any && H == H0, "a profile has no extensions button");
+	CHECK(!any && H == H0 + SCANNER_ROW, "a profile has no extensions button");
+
+	/* The Scanner row lists what macbox would be given (test_scanners.c
+	 * checks the list itself): None, then the scanner */
+	char sys[1200];
+	snprintf(scanner_root, sizeof scanner_root, "%s/root", state);
+	snprintf(sys, sizeof sys,
+	         "set -e; d='%s/sys/class/scsi_generic'; t='%s/sys/devices/host0/target0:0:4/0:0:4:0'; "
+	         "mkdir -p \"$d/sg1\" \"$t\"; ln -s ../../../devices/host0/target0:0:4/0:0:4:0 \"$d/sg1/device\"; "
+	         "echo 6 > \"$t/type\"; echo 'EPSON   ' > \"$t/vendor\"; echo 'Perfection636   ' > \"$t/model\"",
+	         scanner_root, scanner_root);
+	CHECK(!system(sys), "a made-up /sys");
+	event(DESK_EV_ACTIVATE, 0, 0, 0);
+	n = controls(c);
+	int row = -1;
+	for (int i = 0; i < n; i++) if (c[i].id == SCANNER) row = i;
+	CHECK(row >= 0 && c[row].count == 2 && c[row].value == 0, "None and one scanner");
+	CHECK(row >= 0 && !strcmp(c[row].items[1], "EPSON Perfection636 (ID 4)"), "named: %s",
+	      row >= 0 ? c[row].items[1] : "");
+	scanner_choose(1);
+	CHECK(!strcmp(scanner_addr, "0:0:4:0") && scanner_value() == 1, "choosing it keeps its SCSI address");
+	draw();
+	shot(dir, "box-07-scanner");
+	/* Switched off: the choice stays, shown as not connected */
+	snprintf(sys, sizeof sys, "rm -rf '%s/sys'", scanner_root);
+	CHECK(!system(sys), "the scanner goes");
+	event(DESK_EV_ACTIVATE, 0, 0, 0);
+	n = controls(c);
+	CHECK(c[row].count == 2 && c[row].value == 1 && !strcmp(c[row].items[1], "SCSI ID 4 (not connected)"),
+	      "kept while off: %s", c[row].items[c[row].value]);
+	edit.shared = 1;
+	n = controls(c);
+	CHECK(c[row].flags & UI_DISABLED, "the main Mac's apps have no scanner of their own");
+	edit.shared = 0;
+	click(16 + 57, 223 + SCANNER_ROW + 12);	/* Use Defaults */
+	CHECK(!scanner_addr[0], "Use Defaults chooses None");
 	dismiss();
 	unlink(EXT_HELPER);
 	char cmd[600];

@@ -42,7 +42,8 @@ Select one and click **-** (or press Delete) to move it to Extensions
   (`~/Mac/Extensions`), shown as "NAME (Mac folder)". Copy one there from
   any Mac through its shared folder so that both forks and its Finder
   information come along. **+** copies it into the System Folder and
-  leaves the original in place.
+  leaves the original in place. A file whose name is already in
+  Extensions or Extensions (Disabled) is not offered; rename it first.
 
 Only startup code and the files that the Chooser and the Toolbox look for
 can be added this way. These types are accepted: `INIT`, `appe`, `thng`,
@@ -73,6 +74,23 @@ resumes on the changed disk.
 Test the helper with `macbox/extensions/test.sh` (Docker, a made-up
 volume) and the panel with `make -C desktop test` (`test_boxsettings`,
 with a stand-in for the helper).
+
+On 2026-12-29 the helper changed a copy of a full System 7.5.3 disk
+(disabled Color Picker and Apple CD-ROM, enabled QuickTime and Find
+File Extension, added Apple Photo Access from `~/Mac/Extensions` under
+another name), and the result was booted in Basilisk II with a Quadra
+ROM: the Finder listed the seven extensions the helper reported, and
+QuickTime's icon appeared at startup, as it did not on the unchanged
+disk. Not yet tried in MacBox itself or on a real Mac.
+
+## SCSI devices (scanners)
+
+An application's private MacBox can be given a SCSI scanner. Choose one
+from the **SCSI device** menu in File > MacBox Settings. The menu lists only
+devices MacBox may hand over: scanners, printers, processors (HP ScanJets
+report themselves as processors) and communications devices. It never
+lists disks, CD drives or the DaynaPort. The scanner's own Mac driver then
+finds it at its SCSI ID. See [scsi-passthrough.md](scsi-passthrough.md).
 
 ## CPU priority
 

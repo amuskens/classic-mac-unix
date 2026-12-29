@@ -310,8 +310,9 @@ The filter (`build_filter`) is installed after the drop to the user with
    - `prlimit64`: reading only (new limit NULL)
    - `ioctl`: 22 request numbers (frame buffer palette and info, `KDSETMODE`,
      `EVIOCGRAB`, pty window size/signal, `FIONREAD`/`FIONBIO`/`TCGETS`,
-     block size and eject, CD-ROM status): no `TIOCSTI`, no SCSI/block
-     passthrough, nothing else on the disk or the console
+     block size and eject, CD-ROM status), and `SG_IO` only on the SCSI
+     devices given with `scsiN` (2.9): no `TIOCSTI`, no SCSI passthrough on
+     disks, nothing else on the disk or the console
    - `socketcall`: glibc 2.41 on m68k still sends `socket()`, `send()` and
      `recv()` through it (the first NetTest runs had every frame refused:
      `SYS_SEND`, then `SYS_SOCKET`). Allowed: calls on existing sockets
@@ -700,6 +701,11 @@ Merged from main after the second review; what changed for the sandbox:
   `/dev/nubus-pt-SLOT`; the slot space is mapped before the filter. The
   card itself is outside every layer here: a bus-master card can reach all
   memory, as that document says.
+- **SCSI passthrough** ([scsi-passthrough.md](scsi-passthrough.md)). For each
+  `scsiN /dev/sgM` in the prefs, Landlock gets a rule for that node, and
+  `SCSIInit` opens it as root. It is refused unless INQUIRY reports a
+  scanner, printer, processor or communications device, and never the
+  DaynaPort. seccomp allows `SG_IO` only on the descriptors it opened.
 
 ### 2.10 Expedition, outside any Mac
 
