@@ -2179,9 +2179,22 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   private MacBox starts its application without the Finder. Check **Start
   with the Finder** for an application that needs the Finder (see
   [App Macs](app-macs.md#private-macs-without-the-finder)).
-* Installers named Install, Setup (including longer names containing those
-  words) and .sea files open as integrated windows on a private System 7
-  disk. The hidden Bluebox starts alongside Finder on systems with at
+* Opening an installer (a name containing Install or Setup, or a .sea
+  file) first asks where it installs. **Own MacBox**, the default (Return),
+  runs it as below. **Bluebox** runs it in the Bluebox, onto the Bluebox's
+  disk, as on a real Mac: its extensions and control panels load for
+  every application in the Bluebox, and an installer that asks to restart
+  restarts the Bluebox and quits the applications in it. Copland watches
+  the Bluebox's catalog while it installs and adds a launcher to
+  Go > Applications for each new application. These launchers always open
+  in the Bluebox; Open in Own MacBox and MacBox Settings say so. The
+  watch ends a minute after the last new application appears, when the
+  Bluebox restarts, or after 30 minutes. Remove such an application the
+  classic way, inside the Bluebox. CD-ROMs and disk images still install
+  in a MacBox of their own, and so does every installer on a machine
+  without a Bluebox (12 MB or less).
+* Installers in their own MacBox open as integrated windows on a private
+  System 7 disk. The hidden Bluebox starts alongside Finder on systems with at
   least 25 MiB visible to Linux. On a Mac with 64 MB or more (56 MiB
   visible) and enough free memory and space in /run, desktop login also
   prepares a temporary, per-user snapshot for small installers (1 MiB

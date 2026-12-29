@@ -228,8 +228,9 @@ Toolbox in Startup Items. To prepare a fresh copy, run
 Shared apps appear inside the Bluebox window and share RAM, extensions,
 files and crashes. Their private settings take effect again when switched
 back. Quit individual apps normally. Shut down the Bluebox to reclaim its
-memory. Installers and shortcuts to private disks need their own Mac:
-for those, **Bluebox** is dimmed. Copy the application's folder to Mac to
+memory. Shortcuts to private disks need their own Mac: for those,
+**Bluebox** is dimmed. An installer asks each time where it installs
+([Installing classic applications](desktop.md#installing-classic-applications)). Copy the application's folder to Mac to
 run it in the Bluebox. Direct `macbox-app` invocations always request a
 private launch.
 

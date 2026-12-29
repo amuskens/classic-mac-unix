@@ -12,7 +12,9 @@ until mactool ping >/dev/null 2>&1; do
     sleep 1
 done
 case "$target" in
-    Unix:*) ;;
+    # A full Mac path: a Unix file, or an application an installer put
+    # on the Bluebox's disk (its .macapp shortcut names the path).
+    *:*) ;;
     *)
         # Match an exact application name outside the System Folder.
         # Do not silently run an arbitrary copy when several match.
