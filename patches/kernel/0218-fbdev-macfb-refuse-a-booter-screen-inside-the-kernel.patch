@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Tue, 29 Dec 2026 04:00:00 +0100
+Subject: [PATCH] fbdev: macfb: refuse a booter screen inside the kernel
+
+Seen on the real Quadra 610 on 29 December 2026: restarted from Linux
+with its monitor off (or switched away on a KVM), Mac OS found no
+display and kept a small screen in main RAM, and Penguin passed it on:
+
+  Mac: frame buffer at 0x000076b0 is in RAM, 0x00007000-0x00007fff reserved
+  macfb: mode is 32x32x1, linelength=4
+
+0x76b0 lies inside the kernel's text. fbcon drew its console there, over
+kernel code, and every process that next called into that page oopsed
+(PC 0x000076c4 to 0x000076de, "Code:" showing the console's pixels,
+03ff fffc ...), starting with awk in the boot scripts. desk then ran on
+the 32x32 screen.
+
+Patch 0202 reserves such pages from the page allocator, which is right
+for the Classic II's real screen in RAM but cannot help when the pages
+are the kernel's own. Refuse a booter screen whose bytes overlap the
+kernel image [_stext, _end) before mapping anything, as 0210 does for a
+screen of zero size: the machine keeps its serial console and network,
+and the warning names the likely cause.
+
+Not tested on the Quadra yet: needs a boot with the monitor off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -38,6 +38,7 @@
+ #include <asm/macintosh.h>
+ #include <asm/io.h>
+ #include <asm/pgtable.h>
++#include <asm/sections.h>
+ 
+ /* Common DAC base address for the LC, RBV, Valkyrie, and IIvx */
+ #define DAC_BASE 0x50f24000
+@@ -954,6 +955,22 @@
+ 		return -ENODEV;
+ 	}
+ 
++	/*
++	 * With no monitor attached, Mac OS keeps a small screen in main RAM
++	 * and Penguin passes it on: a Quadra 610 restarted with its monitor
++	 * off reported 32x32 at 1 bit at 0x76b0, inside the kernel's own
++	 * text. The console then drew over kernel code and the next calls
++	 * into that page oopsed in every process. Refuse a screen that
++	 * overlaps the kernel image and leave the machine to the serial
++	 * console and the network.
++	 */
++	if (mac_bi_data.videoaddr < virt_to_phys(_end) &&
++	    mac_bi_data.videoaddr + rowbytes * yres > virt_to_phys(_stext)) {
++		pr_warn("macfb: the booter's screen (%ux%u at 0x%08lx) lies inside the kernel; no frame buffer. Was the monitor off when Mac OS started?\n",
++			xres, yres, mac_bi_data.videoaddr);
++		return -ENODEV;
++	}
++
+ 	macfb_defined.xres = xres;
+ 	macfb_defined.yres = yres;
+ 	macfb_defined.bits_per_pixel = depth;
