@@ -1821,10 +1821,9 @@ Dock whenever any window is open (a Finder folder included, so windows
 can use the bottom of the screen), keep it visible, turn it off, or keep
 the default. Save stores the choice for your account. With the any-window
 mode, a MacBox with no visible windows leaves the Dock visible on an
-empty desktop. With
-the Dock off, minimize animates to the Application menu, and the
-[Opening dialog](#the-opening-dialog) sits at the bottom of the screen
-instead of above the Dock.
+empty desktop. With the Dock off, minimize animates to the Application
+menu, and the [Opening dialog](#the-opening-dialog) sits at the bottom
+of the screen instead of above the Dock.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
 With effects on, a hidden Dock slides up over about 150 ms and slides
