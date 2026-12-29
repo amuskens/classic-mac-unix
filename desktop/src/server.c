@@ -58,6 +58,7 @@
 #include "clip.h"
 #include "filedialog.h"
 #include "grants.h"
+#include "screenmode.h"
 #include "route.h"
 #include "appreg.h"
 #include "restrict.h"
@@ -1005,19 +1006,250 @@ static void set_depth(unsigned override)
 		LOG("cannot publish desktop depth: %s", strerror(errno));
 }
 
+/* ------------------------------------------- the real screen's depth */
+
+/* Displays > Screen (docs/desktop.md, "Screen depth"): the depths the card
+ * can show and how each is reached. Live: the frame buffer driver changes
+ * depth (kernel patch 0222, the ColorBoard 264 at 1-8 bpp) and the desktop
+ * redraws at once. Next start: the mode byte in the card's slot PRAM,
+ * which the card's primary init reads before Mac OS starts. Found once,
+ * when Displays first opens, while the screen is still at the depth Mac
+ * OS left: the PRAM byte is recognised by holding that depth's mode. */
+static void power(int cmd);
+static struct {
+	int probed, slot;
+	int live[33];		/* by bpp */
+	CardModes card;
+	int pram_at;		/* PRAM offset of the mode byte, -1 if none */
+	int pram_mode;		/* what that byte holds now */
+	int boot_bpp, next_bpp;	/* next_bpp: saved for the next start */
+	const char *why;	/* why there is no choice */
+	int bpps[6], n;		/* the choices, in Monitors' order */
+	char labels[6][40];
+	const char *items[6];
+} scr = { .pram_at = -1 };
+
+static int screen_bpp(void) { return fb_bpp == 24 ? 32 : fb_bpp; }
+
+static int read_file(const char *path, uint8_t *buf, size_t max)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return -1;
+	size_t n = 0;
+	for (ssize_t r; n < max && (r = read(fd, buf + n, max - n)) != 0; ) {
+		if (r < 0 && errno == EINTR) continue;
+		if (r < 0) { close(fd); return -1; }
+		n += r;
+	}
+	close(fd);
+	return n;
+}
+
+static void screen_choices(void)
+{
+	static const int order[] = {1, 2, 4, 8, 16, 32};
+	scr.n = 0;
+	for (int i = 0; i < 6; i++) {
+		int b = order[i], cur = b == screen_bpp();
+		int live = scr.live[b] && fb_bpp <= 8;
+		int later = scr.pram_at >= 0 && screenmode_by_bpp(&scr.card, b);
+		if (!cur && !live && !later) continue;
+		snprintf(scr.labels[scr.n], sizeof scr.labels[0], "%s%s", screenmode_name(b),
+			 !cur && !live ? " (after restart)" : "");
+		scr.items[scr.n] = scr.labels[scr.n];
+		scr.bpps[scr.n++] = b;
+	}
+}
+
+static void screen_probe(void)
+{
+	if (scr.probed) { screen_choices(); return; }
+	scr.probed = 1;
+	scr.boot_bpp = screen_bpp();
+	scr.why = "Set in Mac OS (Monitors) before Linux starts.";
+	if (fb_fd < 0 || display.console || fb_offset) { screen_choices(); return; }
+	/* Live: ask the driver without changing anything (FB_ACTIVATE_TEST).
+	 * A driver that cannot change depth hands back its own. */
+	for (int b = 1; b <= 8 && fb_bpp <= 8; b <<= 1) {
+		struct fb_var_screeninfo v = fb_var;
+		v.bits_per_pixel = b;
+		v.activate = FB_ACTIVATE_TEST;
+		scr.live[b] = b == fb_bpp || (!ioctl(fb_fd, FBIOPUT_VSCREENINFO, &v) && v.bits_per_pixel == (unsigned)b);
+	}
+	/* Next start: the card's ROM modes and its byte in slot PRAM */
+	scr.slot = screenmode_slot(fb_fix.smem_start);
+	if (scr.slot) {
+		char path[64];
+		snprintf(path, sizeof path, "/sys/bus/nubus/devices/slot.%X/rom", scr.slot);
+		enum { ROM_MAX = 1 << 20 };
+		uint8_t *rom = malloc(ROM_MAX), pram[SCREENMODE_PRAM];
+		int n = rom ? read_file(path, rom, ROM_MAX) : -1;
+		const ScreenMode *cur = NULL;
+		if (n > 0 && !screenmode_parse_rom(rom, n, fb_var.xres, fb_var.yres, &scr.card))
+			cur = screenmode_by_bpp(&scr.card, screen_bpp());
+		free(rom);
+		if (!cur)
+			LOG("screen: slot %X: no ROM modes for %dx%d at %d bpp (%s, %d bytes read)", scr.slot, fb_var.xres,
+			    fb_var.yres, screen_bpp(), n < 0 ? strerror(errno) : "not in the ROM", n);
+		else if (read_file("/dev/nvram", pram, sizeof pram) != SCREENMODE_PRAM)
+			LOG("screen: cannot read /dev/nvram: %s", strerror(errno));
+		else if ((scr.pram_at = screenmode_find_pram(pram, scr.slot, scr.card.board_id, cur->id)) < 0)
+			LOG("screen: slot %X: no slot PRAM byte holds mode 0x%02x (board ID 0x%04x); the next start's depth stays Mac OS's",
+			    scr.slot, cur->id, scr.card.board_id);
+		else {
+			scr.pram_mode = cur->id;
+			LOG("screen: slot %X: mode 0x%02x (%d bpp) in PRAM at 0x%02x; %d modes in the ROM",
+			    scr.slot, cur->id, cur->bpp, scr.pram_at, scr.card.n);
+		}
+	}
+	int live = 0;
+	for (int b = 1; b <= 8; b <<= 1) live += scr.live[b] && b != fb_bpp;
+	LOG("screen: %d bpp; %d other depths now, %s at the next start", fb_bpp, live,
+	    scr.pram_at >= 0 ? "the ROM's modes" : "none");
+	screen_choices();
+}
+
+/* Write mode ID into the slot PRAM byte, after checking that the byte still
+ * holds what the panel last saw there; read all of PRAM back. */
+static int screen_pram(int id)
+{
+	if (scr.pram_at < 0) return -1;
+	if (id == scr.pram_mode) return 0;
+	uint8_t old[SCREENMODE_PRAM], check[SCREENMODE_PRAM];
+	int fd = open("/dev/nvram", O_RDWR | O_EXCL | O_CLOEXEC | O_NOFOLLOW), ok = 0;
+	if (fd < 0) { LOG("screen: /dev/nvram: %s", strerror(errno)); return -1; }
+	if (pread(fd, old, sizeof old, 0) == (ssize_t)sizeof old &&
+	    screenmode_find_pram(old, scr.slot, scr.card.board_id, scr.pram_mode) == scr.pram_at) {
+		uint8_t b = id;
+		ok = pwrite(fd, &b, 1, scr.pram_at) == 1 && pread(fd, check, sizeof check, 0) == (ssize_t)sizeof check;
+		old[scr.pram_at] = id;
+		if (ok && memcmp(old, check, sizeof old)) {
+			b = scr.pram_mode;
+			if (pwrite(fd, &b, 1, scr.pram_at) != 1) LOG("screen: could not put PRAM byte 0x%02x back", scr.pram_at);
+			ok = 0;
+		}
+	} else
+		LOG("screen: slot PRAM changed since Displays read it; not writing");
+	close(fd);
+	if (!ok) { LOG("screen: could not save mode 0x%02x in PRAM", id); return -1; }
+	LOG("screen: PRAM 0x%02x: mode 0x%02x -> 0x%02x", scr.pram_at, scr.pram_mode, id);
+	scr.pram_mode = id;
+	return 0;
+}
+
+/* Change the frame buffer's depth between indexed depths and redraw. The
+ * desktop draws in its 8-bit palette's numbers either way: on the frame
+ * buffer itself at 8-bit colour, in the shadow otherwise (fb_init). */
+static int screen_switch(int bpp)
+{
+	if (fb_bpp > 8 || bpp > 8 || !scr.live[bpp]) return -1;
+	int w = fb_var.xres, h = fb_var.yres, was_direct = !shadow;
+	uint8_t *keep = NULL;
+	if (was_direct && !(keep = malloc((size_t)w * h))) return -1;
+	wm_direct_stop();
+	if (keep)
+		for (int y = 0; y < h; y++)
+			memcpy(keep + (size_t)y * w, fb_pixels() + (size_t)y * fb_fix.line_length, w);
+	struct fb_var_screeninfo v = fb_var, nv;
+	struct fb_fix_screeninfo nf;
+	v.bits_per_pixel = bpp;
+	v.activate = FB_ACTIVATE_NOW;
+	if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &v) < 0 || ioctl(fb_fd, FBIOGET_VSCREENINFO, &nv) < 0 ||
+	    ioctl(fb_fd, FBIOGET_FSCREENINFO, &nf) < 0 || nv.bits_per_pixel != (unsigned)bpp ||
+	    nv.xres != fb_var.xres || nv.yres != fb_var.yres ||
+	    nf.line_length < (unsigned)(w * bpp + 7) / 8 ||
+	    (size_t)nf.line_length * h > fb_map_len - (fb_fix.smem_start & 4095) ||
+	    nf.smem_start != fb_fix.smem_start) {
+		LOG("screen: %d bpp refused (%s)", bpp, strerror(errno));
+		v = fb_var;
+		v.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+		ioctl(fb_fd, FBIOPUT_VSCREENINFO, &v);
+		free(keep);
+		wm_redraw_all();
+		return -1;
+	}
+	int old = fb_bpp;
+	fb_var = nv;
+	fb_fix = nf;
+	fb_bpp = gfx_screen_bits = bpp;
+	const char *gray = getenv("DESK_GRAYSCALE");
+	display_init(&display, bpp, nv.grayscale == 1 || (gray && !strcmp(gray, "1")), nf.visual == FB_VISUAL_MONO10);
+	int direct = bpp == 8 && !display.gray;
+	if (direct && shadow) {
+		uint8_t *pix = fb_pixels();
+		for (int y = 0; y < h; y++)
+			memcpy(pix + (size_t)y * fb_fix.line_length, shadow + (size_t)y * w, w);
+		free(shadow);
+		shadow = NULL;
+		surface_init(&screen, pix, w, h, fb_fix.line_length);
+		wm_direct_fb = 1;
+	} else if (!direct && !shadow) {
+		shadow = keep;
+		keep = NULL;
+		surface_init(&screen, shadow, w, h, w);
+		wm_direct_fb = 0;
+	}
+	free(keep);
+	set_palette(NULL);
+	/* box_screen_depth() follows gfx_screen_bits: new Macs, and the
+	 * launcher's choice of snapshot cache, see the new screen */
+	set_depth(depth_override);
+	wm_redraw_all();
+	LOG("screen: %d -> %d bpp, %u bytes/row, visual %u", old, bpp, fb_fix.line_length, fb_fix.visual);
+	return 0;
+}
+
+static void screen_choose(int bpp)
+{
+	if (!session_admin()) return;
+	const ScreenMode *m = screenmode_by_bpp(&scr.card, bpp);
+	if (bpp == screen_bpp()) {
+		/* back to the depth the screen has: nothing to do at restart */
+		if (scr.next_bpp && m && !screen_pram(m->id)) scr.next_bpp = 0;
+		return;
+	}
+	if (scr.live[bpp] && fb_bpp <= 8) {
+		if (screen_switch(bpp)) {
+			wm_note("Displays", "The screen could not change to this depth.", 300, 70, -1, -1);
+			return;
+		}
+		/* and the next start too, as Monitors does */
+		if (m && !screen_pram(m->id)) scr.next_bpp = 0;
+		return;
+	}
+	if (!m || screen_pram(m->id)) {
+		wm_note("Displays", "Cannot save the depth in the card's parameter RAM.", 300, 70, -1, -1);
+		return;
+	}
+	scr.next_bpp = bpp;
+}
+
+/* ------------------------------------------------------------ Displays */
+
 static Win *display_win;
 static UiState display_ui;
 static int collect_pages(Win *w, uint32_t *bits);
-static UiControl depths[5];
+enum { DISPLAY_W = 312, SCREEN_DY = 96, DISPLAY_H = 236 + SCREEN_DY, SCREEN_POPUP = 6, SCREEN_RESTART = 7 };
+static UiControl depths[7];
+static int ndepths;
 static void display_controls(void)
 {
 	static const char *labels[] = {"256 colors (8 bit)", "Thousands (16 bit)", "Millions (32 bit)", "Match desktop"};
-	int flags = session_admin() ? 0 : UI_DISABLED;
+	int flags = session_admin() ? 0 : UI_DISABLED, dy = SCREEN_DY;
 	for (int i = 0; i < 4; i++)
 		depths[i] = (UiControl){.id=i+1, .kind=UI_RADIO, .group=1, .label=labels[i],
-			.r=rect_make(15, 27+i*20, 185, 20), .value=depth_override == (i == 3 ? 0 : 8u << i), .flags=flags};
+			.r=rect_make(15, dy+27+i*20, 185, 20), .value=depth_override == (i == 3 ? 0 : 8u << i), .flags=flags};
 	depths[4] = (UiControl){.id=5, .kind=UI_CHECK, .label="Use page tracking when available",
-		.r=rect_make(15,166,280,20), .value=use_dirty_pages, .flags=flags};
+		.r=rect_make(15,dy+166,280,20), .value=use_dirty_pages, .flags=flags};
+	int sel = 0, shown = scr.next_bpp ? scr.next_bpp : screen_bpp();
+	for (int i = 0; i < scr.n; i++)
+		if (scr.bpps[i] == shown) sel = i;
+	depths[5] = (UiControl){SCREEN_POPUP, UI_POPUP, rect_make(15, 28, 200, 24), .value=sel,
+		.flags=scr.n > 1 ? flags : UI_DISABLED, .items=scr.items, .count=scr.n};
+	ndepths = 6;
+	if (scr.next_bpp)
+		depths[ndepths++] = (UiControl){SCREEN_RESTART, UI_BUTTON, rect_make(222, 28, 76, 24), "Restart",
+			.flags=flags};
 }
 static void display_draw(void)
 {
@@ -1025,25 +1257,44 @@ static void display_draw(void)
 	Win *w = display_win;
 	surface_init(&s, w->buf, w->bw, w->bh, w->stride);
 	Rect bounds = rect_make(0, 0, w->bw, w->bh);
+	int dy = SCREEN_DY;
 	gfx_fill(&s, bounds, C_WHITE);
-	gfx_text(&s, 14, 20, "MacBox color depth", C_BLACK, 1);
+	gfx_text(&s, 14, 20, "Screen", C_BLACK, 1);
 	display_controls();
-	ui_draw(&s, &display_ui, depths, 5);
+	char line[96];
+	if (scr.next_bpp)
+		snprintf(line, sizeof line, "%s after you restart.", screenmode_name(scr.next_bpp));
+	else if (scr.n > 1) {
+		int now = 0, later = 0;
+		for (int i = 0; i < scr.n; i++)
+			if (scr.bpps[i] == screen_bpp()) continue;
+			else if (scr.live[scr.bpps[i]] && fb_bpp <= 8) now++;
+			else later++;
+		snprintf(line, sizeof line, "%s", !later ? "Changes at once." : !now ? "Changes when you restart." :
+			 "Some depths change when you restart.");
+	} else
+		snprintf(line, sizeof line, "%s", scr.why ? scr.why : "");
+	gfx_text(&s, 15, 70, line, C_GRAY5, 0);
+	if (scr.pram_at >= 0 && !scr.next_bpp)
+		gfx_text(&s, 15, 86, "Mac OS starts at this depth too.", C_GRAY5, 0);
+	gfx_hline(&s, 12, 300, dy - 4, C_GRAY3);
+	gfx_text(&s, 14, dy+20, "MacBox color depth", C_BLACK, 1);
+	ui_draw(&s, &display_ui, depths, ndepths);
 	for (int i = 0; i < 6; i++)
 		for (int j = 0; j < 6; j++)
-			gfx_fill(&s, rect_make(226 + 10*i, 34 + 10*j, 10, 10), 36*j + i*6 + 2);
-	gfx_frame(&s, rect_make(225, 33, 62, 62), C_BLACK);
-	gfx_hline(&s, 12, 300, 110, C_GRAY3);
-	gfx_text(&s, 14, 126, "Applies when you start a Mac or app.", C_BLACK, 0);
+			gfx_fill(&s, rect_make(226 + 10*i, dy + 34 + 10*j, 10, 10), 36*j + i*6 + 2);
+	gfx_frame(&s, rect_make(225, dy + 33, 62, 62), C_BLACK);
+	gfx_hline(&s, 12, 300, dy + 110, C_GRAY3);
+	gfx_text(&s, 14, dy + 126, "Applies when you start a Mac or app.", C_BLACK, 0);
 	char mode[48];
 	if (fb_bpp == 16) strcpy(mode, "Desktop: thousands of colors");
 	else if (wm_truecolor) strcpy(mode, "Desktop: millions of colors");
 	else if (fb_bpp == 1) strcpy(mode, "Desktop: black and white");
 	else snprintf(mode, sizeof mode, "Desktop: %d %s", 1 << fb_bpp, display.gray ? "grays" : "colors");
-	gfx_text(&s, 14, 145, mode, C_GRAY5, 0);
-	gfx_hline(&s, 12, 300, 157, C_GRAY3);
-	gfx_text(&s, 15, 202, "Clear to compare row scanning this session.", C_GRAY5, 0);
-	gfx_text(&s, 15, 223, "Control-Command-F for a full-screen Mac.", C_BLACK, 0);
+	gfx_text(&s, 14, dy + 145, mode, C_GRAY5, 0);
+	gfx_hline(&s, 12, 300, dy + 157, C_GRAY3);
+	gfx_text(&s, 15, dy + 202, "Clear to compare row scanning this session.", C_GRAY5, 0);
+	gfx_text(&s, 15, dy + 223, "Control-Command-F for a full-screen Mac.", C_BLACK, 0);
 	wm_damage(w, bounds);
 }
 
@@ -1056,10 +1307,11 @@ void box_publish_depth(unsigned depth)
 static void display_open(void)
 {
 	if (display_win) { wm_select(display_win); return; }
-	enum { W = 312, H = 236 };
+	screen_probe();
+	enum { W = DISPLAY_W, H = DISPLAY_H };
 	uint8_t *buf = calloc(W, H);
 	if (!buf) return;
-	display_win = wm_create(W, H, (screen.w - W)/2, 70, "Displays", 0, buf, W, NULL, WK_DISPLAY);
+	display_win = wm_create(W, H, (screen.w - W)/2, 40, "Displays", 0, buf, W, NULL, WK_DISPLAY);
 	display_ui = (UiState){0};
 	if (display_win) display_draw();
 	else free(buf);
@@ -1086,7 +1338,7 @@ void plat_event(Win *w, struct desk_event *ev)
 		if (w->kind == WK_DISPLAY) {
 			if (ev->kind == DESK_EV_CLOSE) display_win = NULL;
 			else if (w == display_win) {
-				int id = ui_event(&display_ui, depths, 5, rect_make(0,0,w->bw,w->bh), ev);
+				int id = ui_event(&display_ui, depths, ndepths, rect_make(0,0,w->bw,w->bh), ev);
 				if (id == 5 && session_admin()) {
 					use_dirty_pages = display_ui.value;
 					for (int i = 0; i < wm_nwins; i++) {
@@ -1104,6 +1356,13 @@ void plat_event(Win *w, struct desk_event *ev)
 					if (!session_admin() || box_set_depth(d))
 						wm_note("Displays", "Cannot save the system default. Check admin access and disk.", 300, 70, -1, -1);
 					else box_publish_depth(d);
+				} else if (id == SCREEN_POPUP && session_admin() && display_ui.value >= 0 &&
+					   display_ui.value < scr.n) {
+					screen_choose(scr.bpps[display_ui.value]);
+					screen_choices();
+					if (display_win) display_draw();
+				} else if (id == SCREEN_RESTART && session_admin()) {
+					power(CMD_RESTART);
 				} else if (id) display_draw();
 			}
 		}

@@ -1858,6 +1858,73 @@ color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
 
+### Screen depth
+
+**Displays > Screen** sets the depth of the real screen, not only of new
+Macs. It lists the depths the screen can have and says how each one
+applies. Only an administrator can change it, like the MacBox depth.
+
+- **At once.** The frame buffer driver changes depth itself
+  (FBIOPUT_VSCREENINFO). Today only the RasterOps ColorBoard 264 does,
+  between Black & White, 4 Grays, 16 Colors and 256 Colors (kernel
+  patch 0222, register from MAME, unverified on the card), and only when
+  Mac OS left it at one of these. The desktop finds them by asking the
+  driver with FB_ACTIVATE_TEST, so another driver that learns to change
+  depth appears here with no change to the desktop.
+- **After a restart.** The card's primary init picks its mode from the
+  card's slot PRAM before Mac OS and Penguin start. Displays reads the
+  card's declaration ROM (`/sys/bus/nubus/devices/slot.N/rom`, kernel
+  patch 0221) for the mode sResources (0x80, 0x81, ...) and their depth at
+  the screen's size, and the Mac's PRAM (`/dev/nvram`) for the slot's
+  record: the board ID, then six bytes of the card's own. It uses the
+  byte that holds the mode the screen is in now, and only if exactly one
+  does: then it writes the byte the card's own driver last wrote. The
+  record is looked for at 0x46 + 8 x (slot - 9) and, if not there, at the
+  one place in PRAM that fits. Choosing such a depth writes that byte,
+  reads all of PRAM back (and puts the byte back if anything else
+  differs), and shows **Restart**. A depth that changes at once is
+  written there too, so the next start keeps it, as Monitors does.
+
+Neither route was tested on a real card. On the IIcx's ColorBoard 264 the
+PRAM byte is found only if RasterOps keeps the mode as one of the vendor
+bytes, and Mac OS may still switch to the depth saved in its System file
+(the `scrn` resource Monitors writes) after the card's primary init: then
+the screen comes up at that depth, and Monitors in Mac OS is the place to
+change it. Built-in video (no slot ROM), a card without a mode byte that
+fits, a kernel without patch 0221, or the console palette
+(`DESK_CONSOLE_PALETTE`) leave only the current depth, with the note "Set
+in Mac OS (Monitors) before Linux starts".
+
+**What a live change does.** The desktop stops direct drawing, keeps its
+picture (it draws in its own 8-bit palette numbers at every indexed
+depth: on the frame buffer itself at 256 colours, in a shadow below),
+switches, loads the palette for the new depth and repaints everything. A
+Mac in a window keeps running: below Thousands every Mac has 8-bit pixels
+and the desktop converts them, so its depth, its snapshot cache
+(`app-desk-8-ramN`) and its snapshots stay the same. A snapshot taken while the
+screen showed greys may hold a Mac in Grays; on a colour screen MacBox's
+check at the first idle (docs/desktop.md, "Displays") should set Colors
+again (from reading video_desk.cpp, not run). The desktop
+republishes `/run/desk/depth` for new Macs. Native programs that were
+already open keep the artwork they chose for the old depth until they
+are opened again. A change to or from Millions needs a restart: its rows
+and pixels are another layout.
+
+`desk.log` says what was found (`screen: slot B: mode 0x83 (8 bpp) in
+PRAM at 0x58; 5 modes in the ROM`, or why not) and every change.
+`make -C desktop test` checks the ROM and PRAM logic (`test_screenmode`,
+on synthetic ROMs from `tools/cards/mkdeclrom.py`).
+`python3 tools/desktop/screen-depth-test.py` runs the panel in QEMU's
+q800 with a synthetic ColorBoard 264 ROM on slot 9 and
+`video=macfb:depthtest`: 8 to 4 bpp at once, Millions for the next start,
+back to 8, with the PRAM byte checked each time (QEMU's card goes on
+showing 8 bits a pixel, so its screen is scrambled between). `fbcolors -d BPP`
+(as root, desk stopped) checks a depth change without the desktop.
+
+Later: with the card passed through to a MacBox (docs/nubus-passthrough.md)
+Mac OS's own driver and Monitors would set any mode the card has. That
+needs the card not to be Linux's screen, so it waits for a second screen.
+
 ## Network volumes
 
 Use Go > Connect to Server (Command-K) to open an SMB or AppleShare

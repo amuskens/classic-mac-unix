@@ -15,7 +15,7 @@ CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-c
 LDFLAGS  = $(CPUFLAGS) -static -pthread
 SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c launch_send.c
 SRCS    += alert.c
-SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c
+SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c screenmode.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
 PREVIEW  = preview.c doc.c pdf.c pdf_page.c pic.c pic_png.c pic_jpeg.c pic_formats.c inflate.c lzw.c
 SRCS    += $(PREVIEW) preview_app.c
@@ -113,9 +113,10 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_input_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress $(OBJ)/test_scanners
+test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_input_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress $(OBJ)/test_scanners $(OBJ)/test_screenmode
 	$(OBJ)/test_printconf
 	$(OBJ)/test_scanners
+	$(OBJ)/test_screenmode $(OBJ)/rom-264.bin $(OBJ)/rom-plain.bin
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
 	$(OBJ)/test_gfx_memset
@@ -224,6 +225,17 @@ test32:
 	$(NODE) $(W32)/test_doc.js tests/docs $(W32)/shots
 	$(EMCC) $(W32FLAGS) -o $(W32)/test_pdf.js src/test_pdf.c $(PREVIEW:%=src/%) src/gfx.c
 	$(NODE) $(W32)/test_pdf.js tests/pdfs $(W32)/shots
+# The screen depth's ROM modes and slot PRAM byte, on synthetic ROMs
+$(OBJ)/test_screenmode: src/test_screenmode.c src/screenmode.c src/screenmode.h $(OBJ)/rom-264.bin $(OBJ)/rom-plain.bin
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_screenmode.c src/screenmode.c
+$(OBJ)/rom-264.bin: ../tools/cards/mkdeclrom.py
+	@mkdir -p $(OBJ)
+	python3 ../tools/cards/mkdeclrom.py $@ --drhw 13b --board "ColorBoard 264 (synthetic)" --boardid 26 \
+	    --pram 0000830000 --modes 1:1024,2:1024,4:1024,8:1024,32:4096 --driver-hex 207c00ff700010bc0000
+$(OBJ)/rom-plain.bin: ../tools/cards/mkdeclrom.py
+	@mkdir -p $(OBJ)
+	python3 ../tools/cards/mkdeclrom.py $@
 $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h src/startup_disk.h src/finder_mac.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_startup.c src/startup_media.c
