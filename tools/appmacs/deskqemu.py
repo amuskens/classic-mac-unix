@@ -15,7 +15,7 @@ from testpassword import TEST_PASSWORD, initrd_with_password  # noqa: E402
 class Desk:
     def __init__(self, out, disks, geometry="1152x870x8", ram=512, kernel="out/vmlinux",
                  initrd="out/initramfs.cpio.gz", append="desktop macbox rootshell", interactive=False, hfs=None, downloads=(), cdrom=None, audio_socket=None, ethernet=None, audio_wav=None,
-                 icount=None, pram=None, test_password=True):
+                 icount=None, pram=None, test_password=True, qemu_args=()):
         self.out = os.path.abspath(out)
         os.makedirs(self.out, exist_ok=True)
         # mac has no password in the image, and the desktop asks for one
@@ -96,7 +96,7 @@ class Desk:
              "-append", consoles + append, "-g", geometry,
              *(["-icount", icount] if icount else []),
              "-chardev", f"socket,id=s0,path={self.ser_path},server=on,wait=off,logfile={self.out}/serial.log",
-             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", network] + drives +
+             "-serial", "chardev:s0", "-monitor", f"unix:{self.mon},server,nowait", "-nic", network] + drives + list(qemu_args) +
             (["-name", title] if interactive else ["-display", "none"]),
             stdin=subprocess.DEVNULL, stdout=open(f"{self.out}/qemu.out", "wb"), stderr=subprocess.STDOUT)
         self.ser = None
