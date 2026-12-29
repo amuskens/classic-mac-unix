@@ -42,7 +42,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  
  #include <asm/setup.h>
  #include <asm/macintosh.h>
-@@ -138,6 +139,19 @@
+@@ -139,6 +140,19 @@
  	unsigned char lut;	/* Bt473 palette data, +0xFF7004 */
  };
  
@@ -62,7 +62,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  #define PIXEL_TO_MM(a)	(((a)*10)/28)	/* width in mm at 72 dpi */
  
  static struct fb_var_screeninfo macfb_defined = {
-@@ -399,6 +413,92 @@
+@@ -400,6 +414,92 @@
  	if (regno >> info->var.bits_per_pixel)
  		return 1;
  	rops264_load(regno << shift, 1U << shift, red, green, blue);
@@ -155,7 +155,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  	return 0;
  }
  
-@@ -877,6 +977,18 @@
+@@ -878,6 +978,18 @@
  }
  
  static const struct fb_ops macfb_ops = {
@@ -174,7 +174,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  	.owner		= THIS_MODULE,
  	__FB_DEFAULT_IOMEM_OPS_RDWR,
  	.fb_fillrect	= macfb_fillrect,
-@@ -885,6 +997,8 @@
+@@ -886,6 +998,8 @@
  	.fb_mmap	= macfb_mmap,
  	.fb_setcolreg	= macfb_setcolreg,
  	.fb_setcmap	= macfb_setcmap,
@@ -183,7 +183,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  };
  
  static void __init macfb_setup(char *options)
-@@ -904,6 +1018,10 @@
+@@ -905,6 +1019,10 @@
  			vidtest = 1; /* enable experimental CLUT code */
  		else if (!strcmp(this_opt, "gray"))
  			macfb_gray = 1; /* the screen shows a grey ramp */
@@ -194,7 +194,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  	}
  }
  
-@@ -1208,6 +1326,23 @@
+@@ -1225,6 +1343,23 @@
  			macfb_setpalette = rops264_setpalette;
  			pr_info("macfb: slot %X: RasterOps ColorBoard 264 palette through the Bt473 at +0xFF7000 (register map from MAME, unverified on a real card)\n",
  				board->slot);
@@ -218,7 +218,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  			break;
  		default:
  			break;
-@@ -1431,6 +1566,13 @@
+@@ -1448,6 +1583,13 @@
  	}
  
  	fb_info.fbops		= &macfb_ops;
