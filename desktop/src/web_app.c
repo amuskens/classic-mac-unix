@@ -324,13 +324,15 @@ static void dl_end(int stopped)
 	web_fetch_stop(&dl);
 }
 
-/* Is there room on the disk for more? Asked every 256 K. */
+/* Is there room on the disk for more? Asked every 256 K. A file system
+ * that gives no size (ramfs, as when the Mac runs from its initramfs)
+ * says nothing about its room, and is not taken to be full. */
 static int dl_room(void)
 {
 	struct statfs fs;
 	if (dl.got - dl_checked < (256 << 10)) return 1;
 	dl_checked = dl.got;
-	if (fstatfs(dl_fd, &fs)) return 1;
+	if (fstatfs(dl_fd, &fs) || !fs.f_blocks) return 1;
 	return (long long)fs.f_bavail * (long long)fs.f_bsize > DL_RESERVE;
 }
 

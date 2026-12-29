@@ -108,7 +108,9 @@ One download runs at a time; a second is refused while the first goes on,
 and the status line says so. Command-. or Escape stops the download when
 no page is loading (when one is, they stop the page first). A download
 stops when the disk would have less than 8 MB left, because
-`~/Downloads` is on the system's own disk, and at 1 GB, the largest file
+`~/Downloads` is on the system's own disk (a disk that gives no size,
+such as the ramfs of a Mac running from its initramfs, is not checked),
+and at 1 GB, the largest file
 Expedition may write (see [Limits](#limits)). The download's own memory is
 a small buffer, whatever its size: the page budget (see Memory) holds only
 for what is shown.
