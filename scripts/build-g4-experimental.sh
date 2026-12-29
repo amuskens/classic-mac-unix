@@ -16,6 +16,7 @@ cleanup() {
     if [ -f "$scratch/fpimpl" ]; then cp "$scratch/fpimpl" "$qemu/target/ppc/translate/fp-impl.c.inc"; fi
     if [ -f "$scratch/offb" ]; then cp "$scratch/offb" "$kernel/drivers/video/fbdev/offb.c"; fi
     if [ -f "$scratch/fpu" ]; then cp "$scratch/fpu" "$qemu/target/ppc/fpu_helper.c"; fi
+    if [ -d "$scratch/qemu" ]; then cp -r "$scratch/qemu/." "$qemu/"; rm -r "$scratch/qemu"; fi
     if [ -d "$scratch/kvm" ]; then cp -r "$scratch/kvm/." "$kernel/"; rm -r "$scratch/kvm"; fi
     if [ -f "$scratch/config" ]; then cp "$scratch/config" "$kernel/.config"; fi
     if [ -d "$scratch/pci" ]; then
@@ -46,6 +47,11 @@ if [ "${G4_FIREWIRE:-0}" = 1 ]; then
     sh "$src/../firewire/install-qemu.sh" "$qemu"
     cxxlink='-static-libstdc++ -static-libgcc'
 fi
+# Every QEMU built here takes the KVM PR magic page (-cpu host,magic-page=).
+mkdir "$scratch/qemu"
+(cd "$qemu" && cp --parents target/ppc/{cpu.h,cpu_init.c,kvm.c,kvm_ppc.h,machine.c,trace-events} \
+    "$scratch/qemu/")
+patch -d "$qemu" -p1 --batch --forward < "$src/qemu-kvm-magic-page.patch"
 /work/qemu-7.2.20/configure \
     --cross-prefix=powerpc-linux-gnu- \
     --cpu=ppc \
@@ -88,17 +94,25 @@ powerpc-linux-gnu-gcc -Wall -O3 -mcpu=7450 -static -s -I/src/desktop/src \
     "$src/viewer.c" /work/desktop-7450/{deskc,gfx,clip,vt}.o -o "$out/viewer"
 powerpc-linux-gnu-gcc -Wall -O3 -mcpu=7450 -static -s "$src/check-indexed.c" -o "$out/check-indexed"
 powerpc-linux-gnu-gcc -Wall -O2 -mcpu=7450 -static -s "$src/finder-time.c" -o "$out/finder-time"
+# Firmware for the magic page test in test-g4-kvm.sh.
+powerpc-linux-gnu-as -o "$scratch/fw.o" "$src/kvm-magic-fw.S"
+powerpc-linux-gnu-ld -N -Ttext=0xfff00000 -e _start -o "$out/kvm-magic-fw.elf" "$scratch/fw.o"
+powerpc-linux-gnu-as --defsym LOW=1 -o "$scratch/fw.o" "$src/kvm-magic-fw.S"
+powerpc-linux-gnu-ld -N -Ttext=0xfff00000 -e _start -o "$out/kvm-magic-fw-low.elf" "$scratch/fw.o"
+rm "$scratch/fw.o"
 install "$src/fast" "$src/classic" "$src/classic-time" "$out/"
 cd /work/linux-6.18.68
 # Use a private config and restore the shared kernel configuration afterwards.
 cp .config "$scratch/config"
 mkdir "$scratch/kvm"
 cp --parents arch/powerpc/include/asm/kvm_book3s.h arch/powerpc/kvm/book3s.h \
-    arch/powerpc/kvm/{book3s,book3s_emulate,emulate,book3s_pr,book3s_32_mmu,book3s_32_mmu_host,book3s_mmu_hpte}.c \
+    arch/powerpc/include/asm/kvm_host.h arch/powerpc/include/uapi/asm/kvm.h \
+    arch/powerpc/kvm/{book3s,book3s_emulate,emulate,book3s_pr,book3s_32_mmu,book3s_32_mmu_host,book3s_mmu_hpte,powerpc}.c \
     "$scratch/kvm/"
 patch -p1 --batch --forward < "$src/book3s-pending.patch"
 patch -p1 --batch --forward < "$src/kvm-classic-guest.patch"
 patch -p1 --batch --forward < "$src/kvm-pr-fewer-exits.patch"
+patch -p1 --batch --forward < "$src/kvm-pr-magic-page.patch"
 if [ "${G4_PCI_PT:-0}" = 1 ]; then
     mkdir "$scratch/pci"
     cp drivers/pci/Kconfig drivers/pci/Makefile "$scratch/pci/"
@@ -140,8 +154,10 @@ powerpc-linux-gnu-gcc -Wall -O2 -static -s /src/platform/powerpc/classic/kvm-smo
 printf '%s\n' 'dir /dev 755 0 0' 'nod /dev/console 600 0 0 c 5 1' \
     "file /init $out/probe/init 755 0 0" >probe.list
 /work/linux-6.18.68/usr/gen_init_cpio probe.list | gzip -1 >probe.gz
-timeout 300 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
+# With the magic page cases the probe took 283 s on a busy M1 (228 s without).
+timeout 600 /work/build-arm/qemu-system-ppc -L "$lab/classic" \
     -M mac99,via=pmu -cpu G4 -m 256 -kernel vmlinux -initrd probe.gz \
     -append console=ttyS0,38400 -nic none -display none -serial stdio -monitor none \
     >probe.log 2>&1
 grep 'KVM PASS' probe.log
+grep 'MAGIC PASS' probe.log

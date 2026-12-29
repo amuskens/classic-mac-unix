@@ -18,6 +18,8 @@ Two changes followed from this round. The desktop `dcbz` fix merged in
 pull request #106 (QEMU counts only; its time saving on the G4 is not
 measured). A KVM exit patch for items 2 to 4 below is in
 `powerpc/kvm-pr-fewer-exits` and has been tested only in nested QEMU.
+Item 1 is implemented on `powerpc/kvm-magic-page`, also tested only in
+QEMU (see [Item 1 as built](#item-1-as-built)).
 
 ## What was measured
 
@@ -239,6 +241,119 @@ The branch `powerpc/kvm-pr-fewer-exits` works on items 2 to 4: it keeps
 shadow segments across mode changes, narrows the flush after BAT writes and
 skips the non-volatile register reload after emulation.
 
+## Item 1 as built
+
+Status: implemented on `powerpc/kvm-magic-page`. Nothing has run on the
+G4. Mac OS 9 has never run with the page, on the G4 or in an emulator:
+it does not boot in nested KVM in reasonable time. The tests use small
+guests and a test firmware. Nested and TCG timings are not G4
+measurements.
+
+The parts are `kvm-pr-magic-page.patch`, `qemu-kvm-magic-page.patch`,
+`kvm-smoke` and the `classic` launcher. The
+[Classic README](../platform/powerpc/classic/README.md#the-kvm-pr-magic-page)
+describes how to use them and has the nested results. KVM patches each
+site on its first trap, inside a list of guest-physical ranges. There is
+no list of sites to build or load.
+
+### The page address
+
+The page is at 0xffffc000, effective and physical. It is a parameter of
+the `magic-page` CPU property.
+
+* The hot sites run in real mode, so the two addresses must be equal.
+* The pages below 0x8000 are all in use.
+* 0xffff8000 to 0xffffd000 had no access after OpenBIOS's first second
+  in the TCG scans.
+* Through translation these pages hold the 68k emulator's dispatch
+  table. 0xffffc000 holds its entries for opcodes 0xF800 to 0xF9FF. The
+  emulator runs in user mode, where the page does not apply.
+* OpenBIOS's stack goes down to 0xffffe890. That is 6,288 bytes above
+  this page, and 2,192 above 0xffffd000, the first choice.
+
+A timestamp check looked for firmware use of the area after Mac OS had
+started. It was two TCG cold boots with a `7450_v2.1` CPU. One reached
+the Finder. The other hung at "Starting Up" and was stopped. In both,
+OpenBIOS's last translated access at or above 0xffffb000 came 2,168,134
+instructions before the nanokernel's first trap. OpenBIOS did not run
+again. The page turns on only at that first trap, so firmware never sees
+it on a cold boot.
+
+### Coverage
+
+These figures come from the TCG scan of Mac OS 9.2.1 with 128 MB and
+MacBench 5. They count the instructions that can be patched.
+
+* The default ranges, `f10000-f28000` and `0-3000`, hold 231 of the 240
+  sites. 157 of those run after boot. The 9 outside are OpenBIOS and
+  boot code, which keep trapping.
+* The ranges cover 100.0% of executions in the idle Finder, MacBench
+  idle, Processor and Floating Point phases.
+* In the Processor test the hottest 10 sites are 60.3% of executions,
+  20 are 88.6%, 40 are 97.1% and 60 are 99.6%.
+* The patchable instructions are 5.48M of the 6.07M supervisor
+  privileged instructions of the Processor phase.
+
+The gain estimate in item 1 above has not changed. It is still an
+estimate.
+
+### Residual risks
+
+* Supervisor code that reads the dispatch table at 0xffffc000 to
+  0xffffcfff through translation would read the shared page. The scan
+  saw no such read. Restart, sleep, other applications and debuggers
+  were not exercised.
+* QEMU undoes the patches at a reset by their encoding. A scan for
+  original words that equal a replacement was done for pages 0xffff8000
+  and 0xffffd000, not for 0xffffc000.
+* The default ranges fit Mac OS 9.2.1 with 128 MB. With another ROM or
+  memory size the gain can drop silently. `magic_patches` shows it.
+* A word patched in supervisor mode and later run in user mode would not
+  trap. The scans saw no patchable word in the ranges run in user mode.
+* KVM flushes the instruction cache after each patch. Only the G4 can
+  show that this is enough for a 7450.
+* A deeper OpenBIOS stack on another boot path matters only if firmware
+  runs while the page is on.
+* The launcher gives the `kvm-smoke --magic` probe 20 seconds. That has
+  not been tried on the G4. A timeout there starts KVM without the page.
+* Not exercised by any test: the race that `cmpxchg` guards against,
+  QEMU's exit when it cannot undo or restore patches, and
+  `scripts/test-g4-kvm.sh` itself, which needs a built live archive.
+
+### Queued G4 runs
+
+Boot the disc that `build-g4-experimental.sh`, `pack-g4-experimental.sh`
+and `make-g4-kvm-cd.sh` make, with `copland_kvm=1`. The build now
+requires `KVM PASS` and `MAGIC PASS` from its emulated probe. Run one
+benchmark at a time.
+
+1. As mac, run `kvm-smoke`. Every line must be `ok`, with `KVM PASS` and
+   `MAGIC PASS`. Note the magic page cases' exits per iteration.
+2. Run `kvm-smoke time`. It gives the ticks per trapped and per patched
+   `mfsprg`, which calibrates the gain models (E3).
+3. Run `CLASSIC_MAGIC=0 classic kvm-92`. Log KVM's counters every second
+   with timestamped markers, as in round 1. That logger is not in this
+   repository. Run MacBench 5 Processor and then Floating Point. Note the
+   scores and close the session.
+4. Run `classic kvm-92`, which has the page, with the same logging and
+   tests. Check that no `KVM magic page probe failed` line appears. If it
+   does, set `CLASSIC_PROBE_TIMEOUT=60`. Also log `magic_patches`. About
+   150 to 230 are expected after MacBench.
+5. Repeat steps 3 and 4 once in the other order.
+6. Make one cold run of `CLASSIC_MAGIC=0 classic kvm-hd` and one of
+   `classic kvm-hd`.
+7. Choose Special > Restart in a session with the page. Mac OS must start
+   again and reach the Finder.
+8. Optional: save a state with the page on, in a spare copy of `92kvm`,
+   as the README describes but with `-cpu host,magic-page=0xffffc000`. It
+   must restore with `classic kvm-92`. A manual TCG `-loadvm kvm` of the
+   same file must stop with a message.
+
+The page passes if emulated exits per second in the benchmark phase fall
+by at least 85%, `pf_storage` does not rise, the idle Finder still takes
+timer interrupts (the cursor blinks and the clock moves) and the scores
+rise.
+
 ## How far toward 80 to 90% of native
 
 The native score is a guess of 2500 to 3000 (1028 is 34 to 41% of it).
@@ -347,8 +462,8 @@ Method per candidate, QEMU first and the G4 last:
   flush work comes from the display path and what `hpte_cache_count` is
   during MacBench.
 
-Unresolved: whether a magic-page address exists that collides with
-nothing; who owns the idle loop (68k `twi` loop or the nanokernel idle
+Unresolved: whether the magic page at 0xffffc000 collides with anything
+in real use; who owns the idle loop (68k `twi` loop or the nanokernel idle
 `sc`); whether the 7450's per-`mtspr` BAT cost makes item 3 worth 2% or
 10%; whether the G4 kernel really allocates DBAT4-7.
 
