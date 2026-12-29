@@ -398,7 +398,12 @@ static Menu menus[] = {
 /* A native window's own menus (DESK_MENU) take the three Finder slots
  * after Edit. menus[] points at these copies, made from the front window
  * whenever it or its menus change, so a window that goes away leaves
- * nothing dangling. */
+ * nothing dangling. Two rules (docs/sdk.md, "Menus"): a menu titled
+ * "File" takes no slot but goes at the top of the desktop's File menu
+ * (native_file_fill), and an item marked DESK_MI_ABOUT goes at the top of
+ * the Apple menu (apple_menu) instead of in its own. Both are only shown
+ * while the window is in front, and a pick goes back to that window
+ * alone, as for any other item of its menus. */
 #define APP_SLOT 4
 #define APP_ITEMS (DESK_MENUS * DESK_MENU_ITEMS)
 static char app_title[DESK_MENUS][DESK_MENU_TITLE];
@@ -406,6 +411,11 @@ static char app_label[DESK_MENUS][DESK_MENU_ITEMS][DESK_MENU_LABEL];
 static char app_key[DESK_MENUS][DESK_MENU_ITEMS][2];
 static uint16_t app_cmd[DESK_MENUS][DESK_MENU_ITEMS];
 static uint8_t app_checked[DESK_MENUS][DESK_MENU_ITEMS];
+static uint8_t app_enabled[DESK_MENUS][DESK_MENU_ITEMS], app_is_about[DESK_MENUS][DESK_MENU_ITEMS];
+static int app_n[DESK_MENUS];
+static int app_file = -1, app_browser;	/* the menu titled "File"; an Expedition window */
+#define APP_ABOUT 2
+static int app_about[APP_ABOUT], app_nabout;	/* CMD_APP + ... of the About items */
 static int app_owner, app_stale;
 static unsigned app_gen, app_filled_gen;
 static int is_app(int cmd) { return cmd >= CMD_APP && cmd < CMD_APP + APP_ITEMS; }
@@ -807,6 +817,7 @@ static const char *shortcut(int cmd)
 		const char *k = app_key[(cmd - CMD_APP) / DESK_MENU_ITEMS][(cmd - CMD_APP) % DESK_MENU_ITEMS];
 		return *k ? k : NULL;
 	}
+	if (cmd == CMD_NEW_BROWSER) return "N";
 	if (!raw && cmd == CMD_CLOSE) return "W";
 	if (cmd == CMD_QUIT) return "Q";
 	if (cmd == F_UNDO) return "Z";
@@ -834,6 +845,35 @@ static void place_menu(Menu *m, int x, int y, int width, int bottom)
 	m->box = rect_make(x, y, width, height);
 }
 
+/* The desktop's File menu while a native window is in front: New Window
+ * for an Expedition window (the desktop starts another; a confined
+ * Expedition cannot), the window's own File items, then Close Window and
+ * Quit. A Mac's has Close Window alone. */
+static void native_file_fill(void)
+{
+	Menu *m = &menus[1];
+	int n = 0;
+	if (!raw) {
+		if (app_browser) m->items[n++] = (MenuItem){"New Window", CMD_NEW_BROWSER, 1};
+		if (app_owner && app_file >= 0) {
+			int k = app_file;
+			for (int i = 0; i < app_n[k]; i++) {
+				int line = !strcmp(app_label[k][i], "-");
+				if (app_is_about[k][i] || (line && (!n || !strcmp(m->items[n - 1].label, "-"))))
+					continue;
+				m->items[n++] = (MenuItem){app_label[k][i], CMD_APP + k * DESK_MENU_ITEMS + i, app_enabled[k][i]};
+			}
+		}
+		if (n && strcmp(m->items[n - 1].label, "-")) m->items[n++] = (MenuItem){"-", 0, 0};
+	}
+	m->items[n++] = (MenuItem){"Close Window", CMD_CLOSE, 1};
+	if (!raw) {
+		m->items[n++] = (MenuItem){"-", 0, 0};
+		m->items[n++] = (MenuItem){"Quit", CMD_QUIT, 1};
+	}
+	m->n = n;
+}
+
 /* Copy the front window's own menus into the bar. Returns 1 if the bar
  * changed. The Finder's menus hold these slots while it is in front. */
 static int app_menus_fill(Win *f)
@@ -843,26 +883,41 @@ static int app_menus_fill(Win *f)
 	if (owner == app_owner && app_gen == app_filled_gen) return 0;
 	app_owner = owner;
 	app_filled_gen = app_gen;
+	app_browser = owner && (f->flags & DESK_WF_BROWSER);
+	app_file = -1;
+	app_nabout = 0;
 	for (int k = 0; k < DESK_MENUS; k++) {
 		Menu *m = &menus[APP_SLOT + k];
 		const struct desk_menu *src = owner ? f->app_menu[k] : NULL;
 		m->title = "";
-		m->n = 0;
+		m->n = app_n[k] = 0;
 		if (!src) continue;
+		app_n[k] = src->n;
 		memcpy(app_title[k], src->title, DESK_MENU_TITLE);
-		m->title = app_title[k];
+		int file = app_file < 0 && !strcmp(src->title, "File");
+		if (file) app_file = k;
+		else m->title = app_title[k];
 		for (int i = 0; i < src->n; i++) {
 			const struct desk_menu_item *it = &src->items[i];
+			int cmd = CMD_APP + k * DESK_MENU_ITEMS + i;
 			memcpy(app_label[k][i], it->label, DESK_MENU_LABEL);
 			app_key[k][i][0] = it->key;
 			app_key[k][i][1] = 0;
 			app_cmd[k][i] = it->cmd;
 			app_checked[k][i] = (it->flags & DESK_MI_CHECKED) != 0;
-			m->items[i] = (MenuItem){app_label[k][i], CMD_APP + k * DESK_MENU_ITEMS + i,
-			                         (it->flags & DESK_MI_ENABLED) != 0};
+			app_enabled[k][i] = (it->flags & DESK_MI_ENABLED) != 0;
+			app_is_about[k][i] = (it->flags & DESK_MI_ABOUT) && strcmp(it->label, "-");
+			if (app_is_about[k][i]) {
+				/* in the Apple menu only, or nowhere past the first few */
+				if (app_nabout < APP_ABOUT) app_about[app_nabout++] = cmd;
+				continue;
+			}
+			if (!file) m->items[m->n++] = (MenuItem){app_label[k][i], cmd, app_enabled[k][i]};
 		}
-		m->n = src->n;
+		/* only About items, or a File menu: no title of its own */
+		if (!m->n) m->title = "";
 	}
+	native_file_fill();
 	return 1;
 }
 
@@ -2648,7 +2703,7 @@ static void appmenu_update(void)
 	}
 	if (app_menus_fill(f)) changed = 1;
 	if (changed) {
-		if (!finder) menus[1].n = raw ? 1 : 3;
+		if (!finder) native_file_fill();
 		layout_menus();
 	} else if (!strcmp(t, appmenu_name))
 		return;
@@ -2698,8 +2753,8 @@ void wm_set_menu(Win *w, const struct desk_menu *m)
 			if (it->cmd >= DESK_MENU_APP) it->flags &= ~DESK_MI_ENABLED;
 			if (it->key >= 'a' && it->key <= 'z') it->key -= 32;
 			if (!((it->key >= 'A' && it->key <= 'Z') || (it->key >= '0' && it->key <= '9')) ||
-			    strchr(DESK_MENU_RESERVED, it->key))
-				it->key = 0;
+			    strchr(DESK_MENU_RESERVED, it->key) || (it->key == 'N' && (w->flags & DESK_WF_BROWSER)))
+				it->key = 0;	/* (Command-N is New Window there) */
 		}
 	}
 	if (w != wm_front()) return;
@@ -2810,6 +2865,11 @@ static void apple_menu(void)
 		{"Mac OS", CMD_MACOS, 1}, {"System Profiler...", CMD_PROFILER, 1}};
 	Menu *m = &menus[0];
 	int n = 0;
+	/* "About Expedition..." first, as a Mac has the front application's */
+	for (int i = 0; !finder && !raw && app_owner && i < app_nabout; i++) {
+		int k = (app_about[i] - CMD_APP) / DESK_MENU_ITEMS, j = (app_about[i] - CMD_APP) % DESK_MENU_ITEMS;
+		m->items[n++] = (MenuItem){app_label[k][j], app_about[i], app_enabled[k][j]};
+	}
 	for (unsigned i = 0; i < sizeof head / sizeof head[0]; i++) m->items[n++] = head[i];
 	if (!desk_prefs.h.type || desk_prefs.v[P_SUBMENUS]) {
 		if (prefs_recent_limit(1))
@@ -4027,6 +4087,9 @@ static void flash_finish(void)
 	if (menu_front_id != (wm_front() ? wm_front()->id : 0)) return;
 	if (app >= 0) {
 		app_pick(wm_front(), app);
+	} else if (cmd == CMD_NEW_BROWSER) {
+		Win *f = wm_front();
+		if (f && (f->flags & DESK_WF_BROWSER)) plat_command(CMD_BROWSER);
 	} else if (cmd >= CMD_NATIVE && cmd < CMD_NATIVE + 16) {
 		plat_command(cmd);	/* (above F_NEW: not a Finder or an Edit command) */
 	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
@@ -4512,6 +4575,12 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 				if (value == 1 && tracking == TR_NONE) native_edit(w, edits[i].cmd);
 				return;
 			}
+		/* Command-N: File > New Window of an Expedition window, which
+		 * the desktop starts, whatever the window's own menus say */
+		if (code == 49 && (w->flags & DESK_WF_BROWSER)) {
+			if (value == 1 && tracking == TR_NONE) plat_command(CMD_BROWSER);
+			return;
+		}
 		const struct desk_menu_item *it = app_key_item(w, ch);
 		if (it) {	/* consumed even when dimmed, as the Edit commands are */
 			if (value == 1 && tracking == TR_NONE) app_pick(w, it->cmd);

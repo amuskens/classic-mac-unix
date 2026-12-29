@@ -109,6 +109,35 @@ desk_menu(w, 0, "Clock", items, 3);
 - Menus belong to the window: an application with several windows sends
   them for each one.
 
+Two titles and one flag are read specially, so that a window's commands
+land where a Mac user looks for them:
+
+- A menu titled `File` (exactly) gets no title of its own. Its items go
+  at the top of the desktop's File menu, then a separator, Close Window
+  and Quit. Picks, Command keys, dimming and check marks work as in any
+  other menu of yours. Your other menus keep their titles after Edit.
+- An item with `DESK_MI_ABOUT` in its flags, in any of your menus, is
+  shown at the top of the Apple menu, above About This Computer, and not
+  in its own menu. Give it a label such as `About Hello...`. Up to two are
+  shown.
+- While a window that Expedition opened (`DESK_WF_BROWSER`) is in front,
+  the File menu begins with the desktop's own New Window (Command-N),
+  which starts another Expedition. The window's own items cannot have
+  Command-N there; the desktop drops that key from them.
+- With the Finder in front, the bar is the Finder's, and none of this
+  applies.
+- A desktop older than these rules shows a `File` menu as one more title
+  after Edit and an About item where it was sent.
+
+```c
+DeskMenuItem file[] = {
+	{"Save", SAVE, 'S', DESK_MI_ENABLED},
+	{"-"},
+	{"About Hello...", ABOUT, 0, DESK_MI_ENABLED | DESK_MI_ABOUT},
+};
+desk_menu(w, 1, "File", file, 3);
+```
+
 ## Installing an application
 
 An installed application is in the Apple menu, in Applications and the
@@ -186,7 +215,7 @@ files outside Mac Share.
 | test | what it checks | where it runs |
 |---|---|---|
 | `make -C desktop test` (`test_sdk`) | the example compiles from the public headers alone, draws, and its checkbox, menu and Quit button work | the host |
-| `make -C desktop test` (`test_render`, `test_app_menus`) | the window manager shows a client's menu after Edit, delivers picks and Command keys, dims and checks items, keeps the desktop's keys, and removes the menu | the host |
+| `make -C desktop test` (`test_render`, `test_app_menus`) | the window manager shows a client's menu after Edit, delivers picks and Command keys, dims and checks items, keeps the desktop's keys, and removes the menu; a `File` menu joins the desktop's File menu, an About item heads the Apple menu, an Expedition window's File menu starts with New Window, and the Finder keeps its own menus | the host |
 | `make -C desktop test` (`test_render`) | the Apple menu lists registered applications after Clock and a pick sends the right one | the host |
 | `make -C desktop test` (`test_finder`, `test_registry`) | the registry reads entries, matches documents as Finder groups them, and refuses entries, programs and folders that are not root's or are writable by others, links, bad names and malformed files | the host |
 | `tools/desktop/sdk-test.py` | the example, built outside the tree from a staged SDK and installed with `make install`, starts from the Apple menu, takes clicks, redraws once a second, answers Command-T and its Clock menu, quits, and then opens a `.hello` document from Finder; it leaves screenshots of Applications and the Dock with its icon | QEMU `q800` |
@@ -222,8 +251,8 @@ likely answer.
 
 ## What is missing
 
-- **Menus.** A client cannot add items to File, use Shift or Option in
-  a key equivalent, or have submenus.
+- **Menus.** A client cannot use Shift or Option in a key equivalent,
+  or have submenus.
 - **Installing.** Only root installs applications; there is no
   per-user registry. The built-in clients (Terminal, Expedition, Clock)
   are not in the registry and keep their fixed places in the Apple menu.
