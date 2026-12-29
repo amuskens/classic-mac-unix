@@ -1,0 +1,48 @@
+# Paths of a Copland root that a system set never carries and never
+# replaces (docs/update-repo.md, "What a system set carries").
+# CLASS PATTERN: PATTERN is a shell "case" pattern for a path relative to
+# the root, without a leading slash. "*" matches "/" too, as in "case".
+#
+# identity: belongs to one slot or one card, not to a build
+identity etc/boot-cmdline
+identity etc/copland/card
+identity etc/copland-update/*
+identity etc/fstab
+# state: the machine's and the user's own settings, kept on update
+state etc/passwd
+state etc/shadow
+state etc/group
+state etc/autologin
+state etc/localtime
+state etc/adjtime
+state etc/hosts
+state etc/resolv.conf
+state etc/remote/*
+state etc/bluescsi-wifi
+state etc/bluescsi-wifi/*
+state etc/macprint/printers.conf
+state etc/macbox/.basilisk_ii_xpram
+state etc/copland/overnight.conf
+state home/*
+state root/*
+state var/lib/macbox-settings/*
+state var/lib/copland-update/*
+state var/spool/*
+# local: made from the owner's own Apple ROM or System software. Never
+# in a repository; an update keeps the copy the Mac already has.
+local etc/macbox/ROM
+local usr/share/desktop/widgets.bin
+local usr/share/desktop/application.rsrc
+local etc/macbox/apps/.rsrc/*
+local etc/macbox/apps/.finf/*
+local var/lib/macbox/*
+# runtime: contents made while the system runs
+runtime var/log/*
+runtime tmp/*
+runtime run/*
+runtime proc/*
+runtime sys/*
+runtime dev/*
+runtime mnt/*
+runtime lost+found
+runtime lost+found/*
