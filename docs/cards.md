@@ -79,7 +79,7 @@ Status today means kernel 6.18.68 with this project's config, booted by Penguin.
 | Apple 8•24 GC (accelerated) | NuBus 0x001D (not in Linux headers) | IIcx, Q610 | L (Generic); P long-term | FB ok; **no CLUT** | Registers undocumented and not in MAME. Use Thousands/Millions, or passthrough |
 | Apple 24AC | NuBus 0x002B | IIcx, Q610 | L (Generic); P | FB ok; no CLUT | Registers unknown |
 | Apple Hi-Res Monochrome / Hi-Res / Portrait / Two-Page | NuBus 0x14 / 0x13 / 0x17 / 0x06 (names from Linux comments only) | IIcx, Q610 | L | FB ok; 1 bpp ok; grey depths show whatever CLUT Mac OS left | MAME `m2hires`/`portrait`/`workstation` give register maps: S each, test in MAME with ROMs |
-| RasterOps ColorBoard 264 | NuBus 0x13B | IIcx, Q610 | L | FB ok; no CLUT | MAME documents CLUT at +0xFF7000/+0xFF7004 (Bt473): S, test in MAME with 264-1914/1915. 24-bit pixel layout unverified (MAME notes R/G/B banks) |
+| RasterOps ColorBoard 264 | NuBus 0x13B | IIcx, Q610 | L | FB ok; CLUT at 2/4/8 bpp by patch 0220 (Bt473 at +0xFF7000/+0xFF7004, from MAME), not yet checked on the card | Check on the owner's IIcx with `fbcolors` and the ROM dump ("RasterOps ColorBoard 264" below). 24-bit pixel layout unverified (MAME: R, G and B banks, xRGB words) |
 | RasterOps ColorBoard 364, 8/24 XLi, PaintBoard Prism GT, 24XLTV, 24MxTV | NuBus 0x26F, 0x2A0, 0x2A5, 0x2B7 | IIcx, Q610 | L (Generic); P | FB ok; no CLUT | Not in MAME, registers unknown. Needs the card plus a ROM dump; passthrough is the realistic route |
 | RasterOps ColorVue 8LC (LC PDS) | LC PDS, believed slot E | LC II | L | FB ok if it is the main screen; no CLUT | MAME `ro8lc` exists only on the original `maclc` (prototype ROM) |
 | SuperMac Spectrum/8 (III), Spectrum PDQ | NuBus 0x17B etc. | IIcx, Q610 | L | FB ok; no CLUT | MAME `spec8s3`/`specpdq` register maps: S-M |
@@ -91,7 +91,7 @@ Status today means kernel 6.18.68 with this project's config, booted by Penguin.
 | "TrueColor 24" (you mentioned it) | **not identified** | ? | L (Generic) at Millions | If it is a 24-bit NuBus card whose framebuffer is in standard slot space, it should work today at Millions as Generic 32 bpp (unverified); with patch 0041 also if it is in super slot space | Run `nubus-report` (booted with `nubus.populate_procfs=1`): it prints the card's own name, vendor, part, revision and DrHW and marks it UNIDENTIFIED. Unverified guesses: Truevision NuVista/NuVista+, or a RasterOps/SuperMac/Radius card under another name |
 | Any video card that is **not** the main screen (menu bar) | any | IIcx with 2-3 cards; Q610 card plus DAFB | P (preferred) or V | **Not usable.** Penguin passes only `GetMainDevice()`, Linux has one bootinfo video record and macfb has one `fb_info` (macintosh.h:99-113; macfb.c:134) | Passthrough, or booter tags plus a nubusfb driver plus multi-monitor macbox (L each) |
 | Card whose framebuffer is in super slot space (0xs0000000) | any | ? | L | Risky: macfb does not match it (macfb.c:658-660) and on a Q610 would write the DAFB CLUT | 3-line range fix; which cards are affected is unverified |
-| Changing depth or resolution from macbox | all | all | P (or L per card) | Not possible: macfb has no `check_var`/`set_par` | Choose depth in the real Mac OS Monitors panel before Penguin |
+| Changing depth or resolution from macbox | all | all | P (or L per card) | ColorBoard 264: 1/2/4/8 bpp at once (patch 0222, unverified); any card whose slot PRAM byte Displays can find: at the next start (docs/desktop.md, \"Screen depth\"); others: not possible, macfb has no `check_var`/`set_par` | Choose depth in Displays > Screen, or in Monitors before Penguin |
 
 **Works today on any card (unverified on hardware for third-party cards):** set the card to Thousands or Millions in the real Mac OS before booting Penguin. macfb then uses TRUECOLOR, no CLUT is involved, and macbox maps 16 to VDEPTH_16BIT and 32 to VDEPTH_32BIT (video_fbdev.cpp:84-93). The cost is memory bandwidth on 030 machines.
 
@@ -280,6 +280,81 @@ and not downloaded here: supply your own dumps.
 
 Booting a Copland disk on `macqd610`, and how far it gets without
 `342s0440-b.bin`, is in [mame-quadra.md](mame-quadra.md).
+
+## RasterOps ColorBoard 264
+
+The owner's IIcx has one in slot B (DrHW 0x13B, 640x480). Kernel patch
+0220 gives macfb a palette (CLUT) writer for it, and patch 0221 lets root
+read any card's declaration ROM to check such a writer against the
+card's own driver.
+
+**What the writer does.** MAME's model of the card
+(`src/devices/bus/nubus/nubus_cb264.cpp`, BSD-3-Clause; only facts are
+taken from it) has a Brooktree Bt473 RAMDAC in standard slot space:
+write address at +0xFF7000, palette data at +0xFF7004, each the byte in
+the most significant lane (D31-D24), red, green and blue written in turn,
+the address counting on by itself. Below 8 bpp MAME looks pixel value v
+up at v << (8 - bpp), while its notes name 0x3F/0x7F/0xBF/0xFF for 2 bpp,
+so the writer fills every entry of v's group (2^(8 - bpp) entries): right
+whichever way the card ties the Bt473's unused pixel inputs. It is chosen
+only for DrHW 0x13B when the frame buffer is on that card (patch 0041's
+match by address). At 1 bpp nothing changes (MONO01, Mac OS's black and
+white); at 24 bpp (Millions, 32 bits a pixel to Linux) no palette is
+used. `python3 tools/cards/rops264-clut-test.py` compiles the patch's
+own functions on the host and checks the addresses, the order of writes
+and the groups at every depth against a model of the Bt473.
+
+**What is not known.** Nothing here has run on a real card: the address,
+the lane, and whether the Bt473 is in its 8-bit or 6-bit mode (6-bit
+would show as colours that are too bright or wrong in the top bits). MAME
+on this host has no 264 ROM (`264-1914.bin`/`264-1915.bin`), so the card
+was not run in MAME either. In QEMU (`q800`, `-global
+nubus-macfb.romfile=` with a synthetic 0x13B ROM) the writer is selected,
+but QEMU's card has no register at +0xFF7000 and an access there is a bus
+error. `mkdeclrom.py --rom-size 131072` pads the ROM so that QEMU maps it
+from +0xFE0000 and the writes land in ROM, where they are dropped; only
+the selection, the absence of a fault and the ROM file are checked there
+(`tools/desktop/screen-depth-test.py` on the Displays branch).
+
+**Checking it on the IIcx** (as root, kernel with 0220 and 0221):
+
+```sh
+dmesg | grep -i macfb    # "slot B: RasterOps ColorBoard 264 palette through the Bt473 at +0xFF7000",
+                         # fb0 "ColorBoard 264", and no "no palette (CLUT) driver" line
+kill -STOP $(pidof desk); fbcolors -s 15; kill -CONT $(pidof desk)
+```
+
+Set the card to 256 colours (or 16, or 4) in Monitors before Penguin.
+`fbcolors` draws a bar for each pixel value, loads a palette and prints
+what the screen must show (at 8 bpp: red growing to the right, green
+downwards). With the desktop running, the desktop pattern, the Apple menu
+and the MacBox windows are in their own colours instead of Mac OS's
+leftover table. Then dump the ROM:
+
+```sh
+nubus-report --rom /root/card-rom   # slot-B.rom, xpram.bin, fb0.txt, dmesg-video.txt
+```
+
+Copy the folder to the computer with the repository, under `out/`
+(ignored by git; the ROM is RasterOps' copyrighted code: never commit or
+share it), and run
+
+```sh
+python3 tools/cards/rom-scan.py out/iicx-264/slot-B.rom --out out/iicx-264/code
+```
+
+It prints the board ID, the sPRAMInit bytes, the driver and every video
+mode (depth, row bytes, base offset), and lists where the driver and the
+primary init use 0x00FF7000/0x00FF7004 (or 16-bit displacements 0x7000,
+0x7004 from a base of +0xFF0000) and the depth register +0xFF6004. What
+confirms the writer is the driver's SetEntries (Control, csCode 3; the
+DRVR header gives the Control routine's offset): an index byte written to
++0xFF7000 and then three bytes per entry to +0xFF7004, as byte writes or
+the top byte of long writes. A `lsr` by 2 of each colour before the write
+would mean the 6-bit mode. Disassemble with the command rom-scan prints
+(`m68k-linux-gnu-objdump -b binary -m m68k:68020 -D ...`; the docker build
+image has it). The video modes' row bytes (1024 at 1 to 8 bpp in MAME)
+and base offsets matter for changing the depth from Linux.
 
 ## 7. Work items
 

@@ -1062,7 +1062,7 @@ is for. A Mac whose task fires on every tick (a period of 66 ms or less)
 reads the clock as often as before.
 
 QEMU q800 (68040, 128 MB, the same two images, function only; QEMU timings
-are not a real Mac's), `clock-probe.sh -n 60` on the console Mac with
+are not a real Mac's), `clock-probe.sh -n 60` on the Bluebox with
 Speedometer waiting at its first window:
 
 | | bound on | `nomactimerbound` |
@@ -1075,7 +1075,7 @@ Speedometer waiting at its first window:
 | Time Manager tasks fired | 0 | 0 |
 
 Not tested: a Time Manager task that fires, inside a guest. Neither the
-Snow test nor the QEMU console Mac fired one, so the firing path (the same
+Snow test nor the QEMU Bluebox fired one, so the firing path (the same
 loop as before, entered after a read) is covered by the host test's model
 only. Not measured: a real Mac, a Quadra build, or an app Mac started from
 the Finder (quadra-speed.md found a task that is always overdue at the idle
@@ -1233,6 +1233,71 @@ Host tests: `make -C desktop test` (`test_display` compares the run copy
 with the plain one, `test_render` the minimise, `test_pin` the budget).
 Results: `out/030-round4/c5/`.
 
+## What a signal and a page fault cost on a IIcx (patch 0230)
+
+On a Macintosh IIcx (68030 at 15.67 MHz, 68882, no external cache), a
+user-level microbenchmark (`tools/speed/trapcost.c`, built with
+`-m68030 -O2 -static`) measured the following. The kernel was p0f4eb501
+and the load average 1.4. Timings come from CLOCK_MONOTONIC, whose
+resolution on the IIcx is 327 us (the VIA timer's high byte), so each
+figure is a whole number of 327 us steps:
+
+| per operation | min | median |
+|---|---:|---:|
+| getpid | 65 us | 65 us |
+| kill() of itself, with a handler | 1.96 ms | 2.29 ms |
+| SIGILL from an A-line, handler skips it | 1.96 ms | 2.29 ms |
+| write fault on a fresh anonymous page | 1.31 ms | 1.63 ms |
+| read fault (zero page) | 0.65 ms | 0.65 ms |
+
+The minimum equals the median within a step, so the cost is the CPU's
+own and not time lost to other tasks. QEMU q800 with `-icount shift=0`
+counts the instructions. A kill() with its handler takes about 5,600,
+a SIGILL 5,350, a write fault 3,000 and getpid 110-160. Kernel code on
+the IIcx runs at about 7 clocks an instruction: getpid's 130
+instructions take 65 us. `cachetest` gave 49 cycles for a 16-`addq`
+loop, 13-15 for a data read miss and 7 for a store. At that rate the
+5,600 instructions are the 2 ms, so the signal path was simply long.
+
+The `-d exec` profile of 200 kill()s (`qprof.py` and `tbprof.py` in
+`out/030-trap-cost/`):
+
+| where | share |
+|---|---:|
+| `new_slab` | 19.4% |
+| `memset` | 10.2% |
+| `__generic_copy_to_user`, `__generic_copy_from_user` | 5.7% each |
+| page allocator (`get_page_from_freelist`, `__free_frozen_pages`, `free_frozen_page_commit`) | 6.2% |
+
+SLUB_TINY (config/kernel.fragment, for 10 MB machines) gives an empty
+slab back to the page allocator at once. Each signal allocates its
+sigqueue from an empty cache, which takes a new page and builds its
+freelist. Freeing the sigqueue then frees the page again. Patch 0230
+keeps up to two empty slabs per cache. `slab_tiny_min_partial=0` on the
+kernel command line restores the old behaviour.
+
+Same kernel (p359a0cee), QEMU, instructions per operation over 200:
+
+| | `slab_tiny_min_partial=0` | default (2) |
+|---|---:|---:|
+| kill() with a handler | 5,605 | 3,879 (-31%) |
+| SIGILL from an A-line | 5,356 | 3,646 (-32%) |
+
+With the full initramfs at a 32 MB shell prompt, Slab is 2,104 kB
+against 2,080 kB, so the patch costs 24 kB. If the IIcx's time scales
+with the instruction count, a signal should take about 1.35 ms instead
+of 1.96 ms, but this has not been measured on the IIcx yet. Page faults
+are not helped: a write fault and a read fault take 3,051 instructions
+on p359a0cee and 2,986 on p0f4eb501, with no slab work in either. Their largest part is `clear_page` (memset, 45%), which
+is bound by the IIcx's memory bus.
+
+`memset` in the signal path is mostly CONFIG_INIT_STACK_ALL_ZERO (the
+`allnoconfig` default). It zeroes the locals of `setup_frame`,
+`restore_sigcontext`, `do_notify_resume`, `sys_kill`, `clear_siginfo`
+and others, about 500 instructions (9%) per signal. Turning it off
+(CONFIG_INIT_STACK_NONE) would save that, but it is a hardening
+trade-off and needs a full rebuild, so it is left for a separate change.
+
 ## The lean tick (patches 0176-0180, the lean level-1 handler)
 
 Round 5's design (`out/030-round5/DESIGN.md`) took the Mac thread's 60 Hz
@@ -1320,3 +1385,82 @@ Not tested: adjtimex (BusyBox's applet crashes in this image, so the
 frequency-adjust path of 0176 ran only in its full-copy branch by code
 reading), the TCP orphan path (the test made no orphan), a real Mac.
 Results: `out/030-round5/tick/`.
+
+## personality_test on a real 68030 (IIcx, patch 0235)
+
+On a Macintosh IIcx (68030 at 15.67 MHz, 68882, 60 Hz kernel, kernel
+p0f4eb501 of `macbox/iicx-030-crash`), `personality_test --asm 200` failed
+four checks and then died with SIGSEGV. Snow and QEMU passed the same test.
+There were three causes: one in the kernel and two in the test.
+
+**The SIGSEGV was a kernel oops in mactrap.** dmesg on the IIcx:
+
+    Unable to handle kernel access at virtual address f02f1f1a
+    PC: [<0000666e>]  Frame format=A ssw=0709 daddr=c0000ffc dobuf=00000001
+    Code: ... 0ea9 3800 000c 200f <0280> ...
+
+The faulting store was `.Lmf14` (the `n_ipl0` counter on a read-only page,
+the "[mf14]" fault test). D0 held the stack pointer, so the `MOVEL %sp,%d0`
+after the store had already run. The frame's PC was the `ANDI` after that,
+which has no exception table entry. A 68030 keeps running instructions
+while a write is on the bus, and its format $A frame holds the PC of the
+first instruction that has not run. The second exception table entry per
+store (`.LmfNn`, the next instruction) was written for the 68040, which
+reports the next instruction before it runs. On a 68030 the frame can be
+further on, and the instructions in between have run. After `.Lmf5`,
+`.Lmf10` and `.Lmf17` that is a `MOVE An,USP`.
+
+Patch 0235 puts a NOP after every MOVES store of the fast path on a kernel
+with 68020 or 68030 support. A NOP does not start until every pending bus
+cycle has completed, so the fault is taken at the NOP (`.LmfNn`, which is
+in the table), and nothing after the store has run. `.Lmf8` gets its own
+entry. A 68040-only kernel is unchanged. `tools/speed/check-mactrap-extable.py`
+now also checks for the NOP: with `--sync`, or whenever any store in
+mactrap is followed by one, every store must be. With `--sync` it reports
+all 7 stores of p0f4eb501 as having no NOP. On p272aeb46 (with 0235) all
+7 stores are followed by a NOP and no entry is missing. Each NOP costs a
+68030 a few clocks beyond the write it waits for. An A-line trap passes
+two to four of them, which is under 1 us of its 39 us. QEMU and Snow restart a faulting store
+precisely, so this case cannot be forced in an emulator.
+
+**The four failures were the test**, and all of them came from timing.
+On the IIcx a signal delivery takes about 2 ms, and a line printed to the
+terminal takes longer than a 16.7 ms tick:
+
+- *frame fault: nothing committed* and *pacing: heartbeat follows the
+  periods* read the counters live, after a `printf`, and a tick arrived
+  during it (intflags 1, periods 177 -> 178; heartbeat 69 against 66
+  periods). Each value is now read once, with SIGUSR1 blocked, before
+  the printf. In the frame fault test, count-only mode is also set before
+  the flags are cleared.
+- *A7 outside the limit: counted by the kernel, no frame* and *flags and
+  pending level raised* found one Mac frame (n_virq 180 -> 181)
+  whose PC was in `tick_stop_alarm`. The tick tests' SIGALRM handler runs
+  on the alternate signal stack, which lies below the A7 limit. A tick
+  taken at its first instruction had a Mac frame pushed onto it: the kernel
+  was right, since A7 was "in Mac RAM". The alarm handler now masks
+  SIGUSR1. macbox's own handlers run above its limit.
+
+`PT_SKIP_FAULTS=1` leaves out the fault tests, so that the rest of the test
+can run on a 68020/030 kernel without 0235. `PT_MINBATCH=1` adds the
+fastest of 40 batches of 150 for each fast-path operation. The means of
+the normal benchmark include time lost to other tasks, and on a IIcx with
+macbox and the desktop running that is most of it.
+
+IIcx, kernel p0f4eb501 (without 0235), `PT_SKIP_FAULTS=1`, user level, load
+average about 2:
+
+| per operation | IIcx mean (200) | IIcx fastest batch | Snow SE/30 (section 5) |
+|---|---:|---:|---:|
+| A-line, RTS return | 220.6 us | 39.2 us | 54.0 us |
+| A-line + RTE | 259.8 us | 74.1 us | |
+| SR op (ORI/ANDI) | 83.3 us | 38.1 us | 47.8 us |
+| MOVE SR / ORI / MOVE SR (3) | 204.2 us | 224.4 us | 145.3 us |
+| EMUL_OP $7123 | 228.8 us | 39.2 us | 50.3 us |
+| getpid | | 67.5 us | |
+| empty loop | | 2.2 us | |
+
+The fast path on the IIcx costs about as much as `getpid` or less, and
+less than the 25 MHz SE/30 model in Snow. The exception is the
+three-instruction MOVE SR sequence, which costs twice its three traps.
+The slow path (SIGILL) took 2.8 to 5.7 ms per trap in the same run.

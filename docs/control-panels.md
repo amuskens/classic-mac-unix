@@ -15,11 +15,82 @@ for the supported screen formats.
 
 Select an application in Linux Finder and choose File > MacBox Settings
 or Get Info > MacBox. Each setting can inherit its default independently.
-Use Defaults resets all three and selects Private MacBox. Save applies
+Use Defaults resets all three and selects **Run in: Its own MacBox**. Save applies
 CPU priority immediately. Relaunch for memory, color or sharing changes.
 Settings live in `/var/lib/macbox-settings`
 by user and profile or installation. They persist on a writable Linux
 disk. A disposable QEMU overlay loses changes when discarded.
+
+## Startup extensions
+
+An installed application runs in a private MacBox with its own System
+Folder. To see which extensions load when it starts, select the
+application in Linux Finder, choose File > MacBox Settings and click
+**Extensions...** on the System row. The button is dimmed while **Use
+Bluebox** is selected, because that application then uses the Bluebox's System
+Folder. Application profiles and the system defaults have no Extensions
+button. Their System disk is shared and frozen.
+
+The list shows the files in the System Folder's Extensions folder.
+Select one and click **-** (or press Delete) to move it to Extensions
+(Disabled). Nothing is deleted. **+** offers two kinds of item:
+
+* the extensions in Extensions (Disabled), including those that Apple's
+  Minimal System and `build753.sh` left disabled
+  ([Component sets](system753.md#component-sets));
+* extensions in the `Extensions` folder of your Mac folder
+  (`~/Mac/Extensions`), shown as "NAME (Mac folder)". Copy one there from
+  any Mac through its shared folder so that both forks and its Finder
+  information come along. **+** copies it into the System Folder and
+  leaves the original in place. A file whose name is already in
+  Extensions or Extensions (Disabled) is not offered; rename it first.
+
+Only startup code and the files that the Chooser and the Toolbox look for
+can be added this way. These types are accepted: `INIT`, `appe`, `thng`,
+`shlb`, `libr`, `RDEV`, `PRER`, `PRES`, `adev`, `ddev`, `scri`, `fext`
+and `ostl`, up to 8 MB. Applications and control panels are refused.
+
+Each change is written straight away and takes effect the next time the
+application starts. Save and Cancel in the settings do not undo it. While
+the application's Mac is running, its disk is in use: the panel asks you
+to quit it, then lists the extensions again when you come back to the
+window. An extension that loads at startup takes System heap, so the
+application may need more memory (set Memory above).
+
+`/usr/bin/macbox-extensions` does the work as the desktop user, using
+libhfs on the installation's disk (the fixed System 7 base plus the user's
+`system.delta`, [snapshots.md](snapshots.md#5-copy-on-write-disk-overlay-disk_overlaycpp)).
+The desktop server opens the base read-only and parses no HFS itself.
+libhfs's writes stay in memory until it has unmounted cleanly and a second
+mount from memory shows every change. Only then do the blocks go to the
+delta: the data first, then the bitmap bits that publish new blocks.
+A change that is refused writes nothing. A power cut during those few
+writes can leave the catalog half-updated, the same risk as a power cut
+while Mac OS moves a file. The helper also
+clears an in-place snapshot's mark, and `macbox-local` already discards
+that snapshot when the delta changes, so a hidden boot's snapshot never
+resumes on the changed disk.
+
+Test the helper with `macbox/extensions/test.sh` (Docker, a made-up
+volume) and the panel with `make -C desktop test` (`test_boxsettings`,
+with a stand-in for the helper).
+
+On 2026-12-29 the helper changed a copy of a full System 7.5.3 disk
+(disabled Color Picker and Apple CD-ROM, enabled QuickTime and Find
+File Extension, added Apple Photo Access from `~/Mac/Extensions` under
+another name), and the result was booted in Basilisk II with a Quadra
+ROM: the Finder listed the seven extensions the helper reported, and
+QuickTime's icon appeared at startup, as it did not on the unchanged
+disk. Not yet tried in MacBox itself or on a real Mac.
+
+## SCSI devices (scanners)
+
+An application's private MacBox can be given a SCSI scanner. Choose one
+from the **SCSI device** menu in File > MacBox Settings. The menu lists only
+devices MacBox may hand over: scanners, printers, processors (HP ScanJets
+report themselves as processors) and communications devices. It never
+lists disks, CD drives or the DaynaPort. The scanner's own Mac driver then
+finds it at its SCSI ID. See [scsi-passthrough.md](scsi-passthrough.md).
 
 ## CPU priority
 
@@ -32,7 +103,7 @@ disk. A disposable QEMU overlay loses changes when discarded.
   tasks while keeping the desktop input loop first. It also reduces
   background emulation priority and the cost of unattended display scans.
 * **Inherit** follows the system setting for this private app. Apps sharing
-  the main Mac share its scheduler priority.
+  the Bluebox share its scheduler priority.
 
 A dedicated MacBox Space temporarily uses **Favor foreground**. The active
 MacBox runs at nice −3 while its Space is shown (−2 with Favor foreground
@@ -145,20 +216,36 @@ These settings change how Linux divides CPU time when several tasks need
 it. A busy MacBox can use spare CPU time. No mode reserves a fixed percentage
 or suspends background work.
 
-## Sharing the main Mac
+## Sharing the Bluebox
 
-Choose **Use main Mac** for a trusted application in the Unix share or
-an application profile whose startup name identifies a unique app on the
-console disk outside the System Folder. The desktop starts or selects
-Mac OS and sends the request to its Finder. This requires a current Linux
+Set **Run in** to **Bluebox** for a trusted application in the Unix share
+or an application profile whose startup name identifies a unique app on
+the Bluebox's disk outside the System Folder. The desktop starts or
+selects the Bluebox and sends the request to its Finder. This requires a current Linux
 Toolbox in Startup Items. To prepare a fresh copy, run
 `scripts/install-mac-apps.sh --copy out/console-with-tools.dsk`.
 
-Shared apps appear inside the Mac OS window and share RAM, extensions,
+Shared apps appear inside the Bluebox window and share RAM, extensions,
 files and crashes. Their private settings take effect again when switched
-back. Quit individual apps normally. Shut down the main Mac to reclaim its
-memory. Installers and shortcuts to private disks need their own Mac.
-Direct `macbox-app` invocations always request a private launch.
+back. Quit individual apps normally. Shut down the Bluebox to reclaim its
+memory. Shortcuts to private disks need their own Mac: for those,
+**Bluebox** is dimmed. An installer asks each time where it installs
+([Installing classic applications](desktop.md#installing-classic-applications)). Copy the application's folder to Mac to
+run it in the Bluebox. Direct `macbox-app` invocations always request a
+private launch.
+
+To choose for one launch only, leaving the saved setting alone, select
+the application in Linux Finder and choose **File > Open in Bluebox**
+(Option-Command-O) or **File > Open in Own MacBox**. The same two
+commands are in the item's Control-click menu and in the Dock menu of a
+Mac application pinned to the Dock while it is not running.
+Option-double-click opens an application in the Bluebox.
+
+A document opened with an application set to the Bluebox goes to the
+Bluebox when its creator is that application, because the Bluebox's
+Finder opens a document with the application of its creator. Any other
+document, such as a plain `.txt` without Finder information, opens in
+that application's own MacBox instead.
 
 ## Control Panels list
 
@@ -178,7 +265,7 @@ own panels still configure only Mac OS.
 | Panel | Settings | Applies to |
 |---|---|---|
 | Appearance | Highlight color (System 7.5 list, or Other in 20% steps), accent color, window style (Automatic, System 7, Platinum), scroll arrow placement, collapse by double-clicking the title bar | Selected list rows and text use the highlight color with black text. The accent colors the Platinum menu highlight, Mission Control focus and title-bar stripes. Automatic style follows `DESK_PLATINUM`. One-bit screens keep black and white. |
-| General Controls | Menu blinking (0-3), warn before emptying the Trash, protect System and Applications folders | Menu blinking applies to every native menu. The Trash and protection settings are published for Finder. |
+| General Controls | Menu blinking (0-3), warn before emptying the Trash, protect System and Applications folders | Menu blinking applies to every native menu, also on low-overhead images where DESK_NO_EFFECTS turns other animation off. The Trash and protection settings are published for Finder. |
 | Date & Time | Date, time, time zone, 24-hour clock, menu bar clock | Administrators can set the Linux clock and the Mac's clock chip (`/dev/rtc0`, written in UTC; the kernel keeps the chip in Mac OS local time using the GMT bias from the Map control panel, patch 0212; `/etc/adjtime` says UTC, so `hwclock -w` and `hwclock -r` need no `-u`). The time zone is a POSIX rule because the 68k root has no zoneinfo database; it applies to the desktop and programs it starts afterwards. "System setting" is the zone Mac OS was set to: at boot `mac-localtime` writes the kernel's offset (`/sys/module/kernel/parameters/mac_gmt_offset`, seconds east of UTC) as `/run/localtime`, which `/etc/localtime` points at, so programs without `TZ`, MacBox's Mac clock among them, show the time Mac OS showed. It is a fixed offset that does not follow daylight saving time; with an offset of 0 (Map never set, every emulator) it is UTC. `mac_gmt_offset=SECONDS` on the kernel command line overrides the booter's value. The 12-hour clock omits AM/PM to fit the menu bar. |
 | Keyboard | Key repeat rate and delay until repeat | Sets the kernel repeat of every grabbed keyboard. Off drops repeats in the desktop. A MacBox's own Keyboard panel still controls repeat inside Mac OS. |
 | Mouse | Tracking speed (Very slow to Fastest; Normal is one pixel per count), double-click speed | Tracking scales pointer motion in the desktop, Macs included. Double-click speed scales the 450 ms title-bar and 500 ms Finder intervals; `DESK_DOUBLE_CLICK_MS` still overrides it. |
@@ -277,13 +364,14 @@ Open **Apple menu > Control Panels > Dock**, select a visibility option
 and click **Save**. The change applies immediately and is saved for your
 account.
 
-- **Hide when any window is open** is the default. The Dock returns when
-  you minimize or close the last window on the current Space.
-- **Hide only when a window overlaps the Dock** leaves the Dock visible
-  until a window covers at least a third of its height. A window edge
-  that only grazes the Dock leaves it in place. Moving the window away
-  reveals the Dock again. Windows beside the Dock can still use the
-  bottom edge.
+- **Hide only when a window overlaps the Dock** is the default. The Dock
+  stays visible until a window covers at least a third of its height. A
+  window edge that only grazes the Dock leaves it in place. Moving the
+  window away reveals the Dock again. Windows beside the Dock can still
+  use the bottom edge.
+- **Hide when any window is open** hides the Dock whenever a window is
+  open. The Dock returns when you minimize or close the last window on
+  the current Space.
 - **Always show the Dock** turns off automatic hiding on the desktop.
   Fullscreen Macs and Mission Control still use the entire display.
 - **Turn off the Dock** removes it. Windows zoom to the full screen, and
@@ -516,6 +604,7 @@ shared Finder launch and document reopen. Screenshots are in
 | Wi-Fi, routes, DNS, physical display, clock | Linux system | No direct hardware edits | Live where supported |
 | Keyboard, mouse, sound volume | Linux desktop | Layout, speed or lower volume where the device bridge supports it | Live where supported |
 | Screen depth, virtual screen dimensions | Desktop defaults | Supported values for the guest | Next launch |
-| System version, ROM, extensions, RAM | Trusted environment profile | Compatible profile and bounded RAM | Next launch |
+| System version, ROM, RAM | Trusted environment profile | Compatible profile and bounded RAM | Next launch |
+| Extensions of a private installation | The user's private System Folder | [Startup extensions](#startup-extensions) | Next launch |
 | Network, sound, clipboard, shared folders | Linux permissions | Deny or narrow the allowed access | Before granting access |
 | Preferences specific to a classic extension | Guest System Folder | Private guest preferences | As required by Mac OS |

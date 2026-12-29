@@ -4,7 +4,7 @@ docs/desktop.md "Switching between Macs").
 
   tools/appmacs/run-across-test.sh [OUTDIR]   (makes the disks, then runs this)
 
-Boots `desktop macbox rootshell` on a q800 (1152x870): the console Mac in a
+Boots `desktop macbox rootshell` on a q800 (1152x870): the Bluebox in a
 window (sda: a copy of images/system753.dsk with Linux Toolbox in Startup
 Items, scripts/install-mac-apps.sh) and the app base disk on sdb (SimpleText
 in its System Folder). The desktop runs for user mac.
@@ -17,13 +17,13 @@ Switching (part "switch"):
   1. two SimpleText launches using desk-app in duplicate test mode: windows
      "SimpleText" and "SimpleText 2" (the application's name, then a number)
   2. the right-hand window switcher names the front window
-  3. choosing "Mac OS" in the switcher brings the console Mac forward
+  3. choosing "Bluebox" in the switcher brings the Bluebox forward
   4. Command-Tab steps through the Macs in the menu's order, the Tab never
      reaches a Mac; Command-Shift-Tab goes back
   5. clipboard handoff: maccopy --desk, then Command-Tab to SimpleText: the
      desktop sends it the clipboard (desk's log), Command-V pastes it, and
      macbox's copy (macpaste --mac) has it; text copied in SimpleText reaches
-     the console Mac after Command-Tab (macpaste --mac on the console Mac)
+     the Bluebox after Command-Tab (macpaste --mac on the Bluebox)
 """
 import argparse, os, re, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -104,23 +104,23 @@ try:
     note("== setup:\n" + sh(
         "sed 's#^disk .*#disk /dev/sdb#' /etc/macbox/apps/SimpleText > /tmp/p && cat /tmp/p > /etc/macbox/apps/SimpleText; "
         "grep -E '^(disk|extfs|#@creator)' /etc/macbox/apps/SimpleText /etc/macbox/prefs; id mac"))
-    ok = d.wait_for(lambda: d.window("Mac OS"), 300, 5)
-    step("the console Mac opens a window", ok)
+    ok = d.wait_for(lambda: d.window("Bluebox"), 300, 5)
+    step("the Bluebox opens a window", ok)
     if not ok: raise SystemExit
-    _, x0, y0, w, h, _ = d.window("Mac OS")
+    _, x0, y0, w, h, _ = d.window("Bluebox")
     if a.interactive:
-        note("Linux Finder is ready. Choose Mac OS from the top-left menu to reveal the console.")
+        note("Linux Finder is ready. Choose Bluebox from the Apple menu to reveal it.")
         rc = d.qemu.wait()
         raise SystemExit
     ok = d.wait_for(lambda: finder_in(d.screen(), x0, y0, w), 900, 10)
-    step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
+    step("the Bluebox reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: d.screen("fail-console"); raise SystemExit
     time.sleep(8)
     d.ptr_home()
-    # the console Mac to the bottom right, out of the app Macs' way
+    # the Bluebox to the bottom right, out of the app Macs' way
     nx, ny = SW - w - 4, d.sh_ - h - 4
     d.ptr_to(x0 + 150, y0 - 10); d.press(); d.ptr_to(nx + 150, ny - 10); d.release(); time.sleep(2)
-    CON = d.window("Mac OS")
+    CON = d.window("Bluebox")
     sh(f"rm -f {LOG % 1} {LOG % 2}")
 
     if "open" in parts:
@@ -190,26 +190,26 @@ try:
         # ------------------------------------------ window switcher
         img = d.screen("s01-two-simpletexts")
         f1 = d.front(); l_st2 = bar_left(img)
-        switch_menu(0, "s02-window-switcher")	# "Mac OS": the first Mac opened
+        switch_menu(0, "s02-window-switcher")	# "Bluebox": the first Mac opened
         time.sleep(2)
         f2 = d.front(); img2 = d.screen("s03-console-front"); l_con = bar_left(img2)
-        note(f"front {f1!r} -> {f2!r}; title starts at x={l_st2} (\"SimpleText 2\"), x={l_con} (\"Mac OS\")")
-        step("choosing the first window in the switcher brings \"Mac OS\" forward",
-             f1 == "SimpleText 2" and f2 == "Mac OS")
-        step("the menu bar names the front Mac (the title is shorter for \"Mac OS\" than for \"SimpleText 2\")",
+        note(f"front {f1!r} -> {f2!r}; title starts at x={l_st2} (\"SimpleText 2\"), x={l_con} (\"Bluebox\")")
+        step("choosing the first window in the switcher brings \"Bluebox\" forward",
+             f1 == "SimpleText 2" and f2 == "Bluebox")
+        step("the menu bar names the front Mac (the title is shorter for \"Bluebox\" than for \"SimpleText 2\")",
              l_st2 and l_con and l_con - l_st2 > 20, f"{l_con} - {l_st2}")
         # ------------------------------------------ Command-Tab
         seq = []
         for k in ("meta_l-tab", "meta_l-tab", "meta_l-tab", "meta_l-shift-tab"):
             d.key(k, 1.0); seq.append(d.front())
-        note(f"Command-Tab from \"Mac OS\": {seq}")
+        note(f"Command-Tab from \"Bluebox\": {seq}")
         step("Command-Tab steps through the Macs in the order they opened, then the desktop's windows; "
              "Command-Shift-Tab goes back",
-             seq[0] == "SimpleText" and seq[1] == "SimpleText 2" and seq[2] not in ("Mac OS", "SimpleText", "SimpleText 2")
+             seq[0] == "SimpleText" and seq[1] == "SimpleText 2" and seq[2] not in ("Bluebox", "SimpleText", "SimpleText 2")
              and seq[3] == "SimpleText 2", str(seq))
         # ------------------------------------------ clipboard handoff
         for _ in range(4):
-            if d.front() == "Mac OS": break
+            if d.front() == "Bluebox": break
             d.key("meta_l-tab", 1.0)
         out = sh("printf 'Switched in by Command-Tab' | maccopy --desk; echo rc=$?")
         n0 = len(re.findall(r"sent to SimpleText \(", d.desk_log()))
@@ -223,16 +223,16 @@ try:
         note(f"== Command-Tab to SimpleText after maccopy --desk:\n{out}\n{out2}")
         step("Command-Tab hands the clipboard to the Mac it brings forward (desk sends it, Command-V pastes it)",
              d.front() == "SimpleText" and sent and "Switched in by Command-Tab" in out2)
-        # copy in SimpleText, Command-Tab on to the console Mac
+        # copy in SimpleText, Command-Tab on to the Bluebox
         d.key("meta_l-a", 1); d.type("From SimpleText"); d.key("meta_l-a", 1); d.key("meta_l-c", 2)
         for _ in range(5):
-            if d.front() == "Mac OS": break
+            if d.front() == "Bluebox": break
             d.key("meta_l-tab", 1.5)
         time.sleep(3)
         out = sh(f"macpaste --desk; echo; MACBOX_TOOLBOX=/run/macbox/{uid}/main/toolbox macpaste --mac; echo; echo rc=$?")
-        note("== copied in SimpleText, Command-Tab to the console Mac:\n" + out)
-        step("text copied in SimpleText reaches the desktop and, after Command-Tab, the console Mac",
-             d.front() == "Mac OS" and out.count("From SimpleText") >= 2)
+        note("== copied in SimpleText, Command-Tab to the Bluebox:\n" + out)
+        step("text copied in SimpleText reaches the desktop and, after Command-Tab, the Bluebox",
+             d.front() == "Bluebox" and out.count("From SimpleText") >= 2)
         d.screen("s05-console-front")
     rc = 0
 except SystemExit:

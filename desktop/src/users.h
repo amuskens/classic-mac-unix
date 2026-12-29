@@ -35,6 +35,11 @@ static char **desk_user;	/* the user's name in it */
 /* Work for the step, or a restart or shutdown, in a child: the event loop
  * goes on, so the pointer moves and its watch turns meanwhile. */
 static struct { pid_t pid; int power; uint32_t deadline; } job;
+/* The shutting-down or restarting screen (power_screen.h), up from the
+ * click until init stops desk: nothing else paints meanwhile. */
+static struct { int on, restart, step; uint32_t next; } power_shown;
+static void power_panel(Surface *s) { power_draw(s, power_shown.restart, power_shown.step); }
+static Rect power_bounds(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
 
 static int person(const struct passwd *p)
 {
@@ -190,7 +195,7 @@ static char *user_field(int i, const char **label)
 static void user_draw(Surface *s)
 {
 	static const char *titles[] = {"", "Users", "New User", "Change Password", "Account Access",
-		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Mac OS", "Choose a Password"};
+		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Bluebox", "Choose a Password"};
 	static const char *actions[] = {"", "Done", "Create", "Save", "Apply", "Unlock", "Switch", "Log Out", "Log In", "", "Save"};
 	int page = users.page;
 	Person *a = &users.people[users.index];
@@ -227,7 +232,7 @@ static void user_draw(Surface *s)
 		if (page == U_PASSWORD) snprintf(line, sizeof line, "Set a password for %s", a->name);
 		if (page == U_TOGGLE) snprintf(line, sizeof line, "%s login for %s?", a->locked ? "Enable" : "Disable", a->name);
 		if (page == U_ADD) strcpy(line, "Account name: lower-case letters, numbers, - or _");
-		if (page == U_WAIT) strcpy(line, "Waiting for Mac OS to shut down safely...");
+		if (page == U_WAIT) strcpy(line, "Waiting for the Bluebox to shut down safely...");
 		gfx_text(s, 16, 44, line, C_BLACK, 1);
 		if (page == U_OUT) {
 			gfx_text(s, 16, 87, "Log out and close your desktop applications?", C_BLACK, 1);
@@ -257,8 +262,11 @@ static void user_draw(Surface *s)
 	if (page != U_WAIT) user_button(s, 319, 76, actions[page], 1, 1);
 }
 
-static void user_paint(void) { wm_private_panel(user_draw, user_bounds()); }
-static void user_update(const Rect *part, int n) { wm_private_update(user_draw, user_bounds(), part, n); }
+static void user_paint(void) { if (!power_shown.on) wm_private_panel(user_draw, user_bounds()); }
+static void user_update(const Rect *part, int n)
+{
+	if (!power_shown.on) wm_private_update(user_draw, user_bounds(), part, n);
+}
 
 /* The step also asks for the account's name when it is the one the image
  * ships: the automatic login account, uid 501, whose home folder no
@@ -329,7 +337,7 @@ static void user_page(int page)
 	clear_fields();
 	users.page = page;
 	if (!page) {
-		wm_private_panel(NULL, (Rect){0});
+		if (!power_shown.on) wm_private_panel(NULL, (Rect){0});
 		return;
 	}
 	if (page == U_LIST) users_list();
@@ -473,6 +481,7 @@ static int users_timeout(uint32_t now, int timeout)
 {
 	if (!job.power && (users.page != U_FIRST || !first.boot)) return timeout;
 	int t = (int)((job.power ? job.deadline : users.check) - now);
+	if (power_shown.on && (int)(power_shown.next - now) < t) t = (int)(power_shown.next - now);
 	if (t < 0) t = 0;
 	return timeout < 0 || t < timeout ? t : timeout;
 }
@@ -484,6 +493,13 @@ static void users_tick(uint32_t now)
 		power_failed();	/* init never stopped us: let the user try again */
 		return;
 	}
+	if (power_shown.on && (int)(now - power_shown.next) >= 0) {
+		power_shown.step = power_pole_step(now);
+		power_shown.next = now + POWER_POLE_MS - now % POWER_POLE_MS;
+		Rect bar = power_bar(wm_screen->w, wm_screen->h);
+		wm_private_update(power_panel, power_bounds(), &bar, 1);
+	}
+	if (job.power) return;
 	if (users.page == U_FIRST && first.boot && !first.busy && (int)(now - users.check) >= 0) {
 		users.check = now + 1000;
 		if (!no_password(sess_name)) first_done();
@@ -498,7 +514,7 @@ static void users_tick(uint32_t now)
 	if ((int)(now-users.deadline) >= 0) {
 		user_page(0);
 		plat_command(CMD_MACOS);
-		wm_note("Log Out", "Finish shutting down Mac OS, then try again.", 300, 58, -1, -1);
+		wm_note("Log Out", "Finish shutting down the Bluebox, then try again.", 300, 58, -1, -1);
 	}
 }
 
@@ -670,21 +686,29 @@ static void first_saved(int rc)
 	user_paint();
 }
 
-/* Special > Restart and Shut Down, and the step's buttons. init does the
- * rest (/etc/init.d/shutdown, which also syncs); until it stops desk the
- * pointer is a watch. */
+/* Special > Restart and Shut Down, the Users pages and the step's
+ * buttons. The screen says so at once, before poweroff or reboot: init
+ * does the rest (/etc/init.d/shutdown, which also syncs), several seconds
+ * on a 68030, and paints nothing. Until it stops desk the pointer is a
+ * watch and the screen stays up. */
 static void power_start(int cmd)
 {
 	int sent;
 	if (job.pid || job.power) return;
 	job.power = cmd;
-	job.deadline = now_ms() + 90000;
+	uint32_t now = now_ms();
+	job.deadline = now + 90000;
 	wm_wait_cursor(1);
 	if (users.page == U_FIRST) {
 		first_clear(&first);
 		first_busy(&first, cmd == CMD_SHUTDOWN ? FIRST_SHUTDOWN : FIRST_RESTART);
-		user_paint();
 	}
+	power_shown.on = 1;
+	power_shown.restart = cmd == CMD_RESTART;
+	power_shown.step = power_pole_step(now);
+	power_shown.next = now + POWER_POLE_MS - now % POWER_POLE_MS;
+	wm_private_panel(power_panel, power_bounds());
+	LOG("%s screen shown", cmd == CMD_SHUTDOWN ? "shutting down" : "restarting");
 	job.pid = account_start("", (char *[]){cmd == CMD_SHUTDOWN ? "/sbin/poweroff" : "/sbin/reboot", NULL}, &sent);
 	if (job.pid < 0) power_failed();
 }
@@ -693,8 +717,12 @@ static void power_failed(void)
 {
 	job.pid = 0;
 	job.power = 0;
+	power_shown.on = 0;
 	wm_wait_cursor(0);
 	LOG("could not request a system shutdown");
+	/* (the desktop, then the page that was open over it) */
+	wm_private_panel(NULL, (Rect){0});
+	if (users.page) user_paint();
 	if (users.page == U_FIRST) {
 		first_busy(&first, 0);
 		snprintf(first.status, sizeof first.status, "The computer did not respond. Try again.");
@@ -749,6 +777,7 @@ static void user_input(int code, int ch)
 	int click = code == BTN_LEFT;
 	int button = click && y >= 216 && y < 240;
 	const char *label;
+	if (power_shown.on) return;	/* shutting down: nothing to press */
 	if (code == USER_RELEASE && users.page != U_FIRST) return;
 	if (users.page == U_FIRST) {
 		if (code == KEY_TAB) ch = mods & DESK_MOD_SHIFT ? -1 : 0;

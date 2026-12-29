@@ -33,6 +33,14 @@ Record the guest RAM, display depth, Space or integrated mode, CPU clock
 and kernel build. See [MacBench](macbench4.md) for running one release at
 a time. Avoid reading the framebuffer during timed tests.
 
+**Never stop `bluescsi-wifi` from a remote session.** It is the Quadra's
+only network path (the DaynaPORT over the BlueSCSI's Wi-Fi), so
+`kill -STOP` on it from SSH drops the connection before a `kill -CONT`
+can follow, and the machine stays off the network until someone is at
+it (29 December 2026). To measure without it, run the stop, the test and
+the continue as one job on the Quadra that resumes it on its own:
+`nohup doas sh -c 'p=$(pgrep -x bluescsi-wifi); kill -STOP $p; sleep 300; kill -CONT $p' >/dev/null 2>&1 &`.
+
 On the new kernel, `grep '^MacBox' /proc/$pid/status` gives two lines for
 the main MacBox thread with personality statistics enabled. Subtract two
 readings for the same thread, modulo 2³².
@@ -901,6 +909,92 @@ The script takes the first of `PATH`, `/var/tmp` and `/tmp` that has
 an old one it warns in the log: each test then runs the whole quick
 table, up to 240 seconds with the processes paused, and makes a file
 beside the log.
+
+### Toward a Centris 610 (29 December 2026)
+
+Goal: Speedometer 4.02 CPU at 0.80 (the Centris 610's record) or better
+with the Mac's window visible. One Quadra 610 (48 MB, 640x480x8 on the
+built-in video), Speedometer alone in a 6 MB MacBox, CPU test only,
+driven over desk's RFB socket by `tools/speed/speedometer-cpu.sh` with
+scores read exactly by `score-read.py`. Medians of 5 visible and 3
+minimised runs; runs sat within about ±1% of their median, with an odd
+low run (0.688) now and then.
+
+| Build | Visible | Minimised |
+|---|---|---|
+| Card from 38f975c with PR #177 (start) | 0.735 | 0.773 |
+| desk: quiet a busy front Mac 0.7 s after input, not 2 s | 0.743 | 0.779 |
+| macbox: busy state from the Mac thread's EmulOps too | 0.745 | 0.775 |
+| kernel `macbox_tt=16M@0`: the whole Mac under the TT window | 0.747 | 0.775 |
+| desk: quiet polls held 1.5 s after an idle point | 0.749 | 0.777 |
+| main merged in (kernel q9bf64102, 7.5.3 disk at ID 0) | 0.747 | 0.769 |
+| macbox: shape scan every 100 ms, not 35, while the Mac computes | **0.774** | 0.767 |
+
+The last step removed the whole difference between a visible and a
+minimised window. macbox's desk input thread scanned the Mac's window
+shapes every 35 ms while its window was in front, about 20 wakes a
+second more than in the background; it now scans every 100 ms once desk
+has been told the Mac is busy and nothing has come from desk for 0.7 s.
+Visible runs: 0.774, 0.766, 0.777, 0.771, 0.775.
+
+The same Quadra booted natively into System 7.5.3 (OpenRetroSCSI 7.5.3
+on the card's SCSI ID 0, 52 MB, same screen) scores **0.89** on the same
+CPU test. So the visible 0.749 is 84% of the native speed, minimised
+0.777 is 87%, and the 0.80 goal means 90% of native. Speedometer's
+native record is kept under `out/q/native753/` (a binary `McRc`
+resource; the per-subtest figures in it are not decoded yet).
+
+The TT window (patches 0185 and 0186) ran on the real Quadra for the
+first time: the kernel moved to physical 16 MB, `macbox_tt_owned 1`,
+"Mac RAM 0-14 MB (all of it ...) without ATC misses", and it worked, but
+it did not change the CPU score. ATC misses are not what holds this test
+back. The card was put back on its own kernel afterwards.
+
+Where the time goes during the test, from `tsamp` (`TS=`, 0.5 s
+samples, about 1% of the processor):
+
+* Minimised, macbox has 95 to 98% of the processor while the test
+  computes, desk about 1%, bluescsi-wifi under 1%, idle 0 to 3% at the
+  ends. Over whole runs the Mac thread's `MacBoxSamples` (24 runs of
+  three builds, the .0 and .1 snapshots) are 88% user, 8% kernel trap
+  assembly (mactrap) and 3.5 to 4% other kernel time: about 12% of the
+  thread is spent in the kernel, which native Mac OS does not enter at
+  all. 0.88 x 0.89 is 0.78, the minimised score, so the Mac's own code
+  probably runs at native speed and the kernel entries are the gap. The
+  samples are taken in the timer interrupt, so work that is in step with
+  the tick is undercounted, not over. (An earlier reading of 97% user
+  came from a window in the middle of a run that SSH had disturbed.)
+* The kernel entries: SIGUSR2 totals taken just before Return and just
+  after the test (`USR=1`) give 118,542 A-line traps, 20,860 privileged
+  instructions, 3,601 EmulOps and 772 SIGILLs between them in a visible
+  run, about 47 s. The Mac at rest between runs makes about 2,300 A-line
+  traps a second, so the test itself makes roughly 4,000 to 5,000 a
+  second, not the 2,100 assumed before.
+* Visible, desk takes 12 to 13% during the test, in bursts of 30 to 45%
+  when Speedometer reaches an idle point to redraw its counter (about
+  every 1 to 2 s) and desk returns to its interactive polls; between them
+  it is near 0. The busy notice from macbox came 0.5 to 1.5 s after the
+  last idle point (the tick thread looked once a second), so the first
+  quiet interval started late.
+* Not settled: bluescsi-wifi's slow back-off after SSH traffic. A run
+  with `PRE=25` (25 s between the last SSH exec and Return) was recorded
+  as no different, but the runner did not apply `PRE` until later, so
+  that run proves nothing. The sampler shows bluescsi-wifi under 1%.
+* FSAVE and FRESTORE (`f327`/`f35f` at Mac 00023870 and 00023898, the
+  only entries in the SIGILL ring) are not on the kernel fast path, as
+  this page said before: they reach macbox as SIGILL, about 16 a second
+  over a run.
+
+Measuring lessons: every SSH exec costs the Quadra seconds of processor
+(the snapshots run outside the timed part); a busybox shell loop that
+reads `/proc` is far too heavy (it reads a byte per system call, and
+`/proc/stat` is rebuilt for each); reading every `/proc/PID/status`
+takes over a second. A sampler or a second SSH exec just before Return
+cost 5 to 40% of a run. A SIGUSR2 to macbox during the test is worse:
+its dump goes through a pipe into awk, and a visible run fell to 0.41.
+Once, a SIGUSR2 sent just before Return crashed macbox (SIGSEGV at host
+pc c5b60000 while the Mac thread was in the IRQ EmulOp; log kept in
+`out/q/crash/`), so `USR=1` is for diagnosis only.
 
 ### Quiet host
 

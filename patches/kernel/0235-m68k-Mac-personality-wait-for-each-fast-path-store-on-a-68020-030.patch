@@ -1,0 +1,121 @@
+Subject: [PATCH] m68k: Mac personality: wait for each fast-path store on a 68020/030
+
+A 68020 or 68030 runs the instructions after a store while the write
+is still on the bus.  When the write then faults, its format $A frame
+holds the PC of the first instruction that has not run, which can be
+past the one after the store.  On a Macintosh IIcx, personality_test's
+"[mf14]" case (the n_ipl0 counter on a read-only page) oopsed the
+kernel in mactrap:
+
+  Unable to handle kernel access at virtual address f02f1f1a
+  PC: [<0000666e>]  Frame format=A ssw=0709 daddr=c0000ffc dobuf=00000001
+
+The store at .Lmf14 had faulted, the MOVEL %sp,%d0 after it had run
+(D0 held the stack pointer) and the frame's PC was the ANDI after that,
+which has no exception table entry.  The test then died with SIGSEGV.
+The table's second entry per store (.LmfNn) covers only the 68040,
+whose write-back buffers report the next instruction, not yet run.
+An instruction run early could also commit: MOVE An,USP follows the
+guest stack stores at .Lmf5, .Lmf10 and .Lmf17, and the C path that
+the fixup enters would then see a moved A7.
+
+On a kernel with 68020 or 68030 support, put a NOP after every MOVES
+store of the fast path.  A NOP does not start until all pending bus
+cycles have completed, so a faulting store is taken at the NOP
+(.LmfNn, already in the table) with nothing after it run.  .Lmf8
+gets its own .Lmf8n entry, which is .Lmf10 itself without the NOP.
+A 68040-only kernel (M68K_PROFILE=quadra) is unchanged.
+
+---
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -146,6 +146,21 @@
+ 	| has not run yet, so the fixup sees the same registers either way.
+ 	| Loads are precise and need one entry.
+ 	|
++	| A 68020/030 lets the instructions after a store run while the
++	| write is still on the bus, and its format $A frame then holds the
++	| PC of the first one that has not run: on a IIcx, a faulting
++	| ".Lmf14" store was reported at the ANDI after the next MOVEL, and
++	| the kernel oopsed with no fixup for that PC.  An instruction run
++	| early could also commit (MOVE An,USP after .Lmf5/.Lmf10/.Lmf17).
++	| On a kernel with 020/030 support, MF_SYNC puts a NOP after every
++	| store: a NOP waits for every pending bus cycle, so the fault is
++	| taken at the NOP (.LmfNn) and nothing after the store has run.
++	|
++#if defined(CONFIG_M68020) || defined(CONFIG_M68030)
++#define MF_SYNC	nop
++#else
++#define MF_SYNC
++#endif
+ #define MF_SR	32			/* exception frame after the moveml */
+ #define MF_PC	34
+ #define MF_FV	38
+@@ -231,7 +246,8 @@
+ 1:	movew	%d0,%d4
+ 	andiw	#0xf700,%d4
+ .Lmf4:	movesw	%d4,%a1@		| commit: the virtual SR first, then
+-.Lmf4n:	andib	#0x1f,%d0		| CCR, A7 and PC
++.Lmf4n:	MF_SYNC				| CCR, A7 and PC
++	andib	#0x1f,%d0
+ 	moveb	%d0,%sp@(MF_SR+1)
+ 	movel	%a0,%usp
+ 	addl	%d5,%sp@(MF_PC)
+@@ -239,7 +255,8 @@
+ .Lmac_push:
+ 	mac_live_sr
+ .Lmf5:	movesw	%d3,%a0@-
+-.Lmf5n:	movel	%a0,%usp		| commit
++.Lmf5n:	MF_SYNC
++	movel	%a0,%usp		| commit
+ 	addql	#2,%sp@(MF_PC)
+ .Lmac_count_priv:
+ 	moveq	#MACOS_VCPU_N_PRIV,%d0
+@@ -402,8 +419,10 @@
+ 	movel	%sp@(MF_PC+2),%d4	| PC low : format and vector
+ 	movel	%usp,%a0
+ .Lmf8:	movesl	%d4,%a0@-
++.Lmf8n:	MF_SYNC
+ .Lmf10:	movesl	%d3,%a0@-		| also the writeback fixup for .Lmf8
+-.Lmf10n: movel	%a0,%usp		| commit; the virtual SR is unchanged
++.Lmf10n: MF_SYNC
++	movel	%a0,%usp		| commit; the virtual SR is unchanged
+ 	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
+ 	moveq	#MACOS_VCPU_N_ALINE,%d0
+ 	jra	.Lmac_count
+@@ -441,7 +460,8 @@
+ 	jne	.Lmac_c_restore
+ 	movel	%usp,%a0
+ .Lmf17:	movesl	%d0,%a0@-		| the address of the $71xx opcode
+-.Lmf17n: movel	%a0,%usp		| commit
++.Lmf17n: MF_SYNC
++	movel	%a0,%usp		| commit
+ 	movel	%d4,%sp@(MF_PC)
+ 	moveq	#MACOS_VCPU_N_EMULOP,%d0
+ 
+@@ -452,12 +472,13 @@
+ .Lmf11:	movesl	%a0@,%d3
+ 	addql	#1,%d3
+ .Lmf12:	movesl	%d3,%a0@
+-.Lmf12n: andil	#0x07000000,%d2		| trapped at virtual IPL 0
++.Lmf12n: MF_SYNC
++	andil	#0x07000000,%d2		| trapped at virtual IPL 0
+ 	jne	.Lmac_ret
+ .Lmf13:	movesl	%a1@(MACOS_VCPU_N_IPL0),%d3
+ 	addql	#1,%d3
+ .Lmf14:	movesl	%d3,%a1@(MACOS_VCPU_N_IPL0)
+-.Lmf14n:
++.Lmf14n: MF_SYNC
+ .Lmac_ret:
+ 	movel	%sp,%d0			| work to do before user mode (signal,
+ 	andl	#-THREAD_SIZE,%d0	| reschedule)?  As ret_from_exception.
+@@ -486,7 +507,8 @@
+ 	.long	.Lmf6,.Lmac_c_restore
+ 	.long	.Lmf7,.Lmac_c_restore
+ 	.long	.Lmf8,.Lmac_c_restore
+-	.long	.Lmf10,.Lmac_c_restore	| .Lmf8 writeback or .Lmf10 store
++	.long	.Lmf8n,.Lmac_c_restore	| the same address as .Lmf10
++	.long	.Lmf10,.Lmac_c_restore	| without MF_SYNC
+ 	.long	.Lmf10n,.Lmac_c_restore
+ 	.long	.Lmf15,.Lmac_c_restore
+ 	.long	.Lmf16,.Lmac_c_restore

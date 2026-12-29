@@ -84,6 +84,8 @@ using std::vector;
 #include "sandbox_macbox.h"
 #include "macbox_exit.h"
 #include "fb_map.h"
+#include "scsi_pass.h"
+#include <scsi/sg.h>
 
 extern int PtySpawnShell(int rows, int cols, pid_t *pid, char *slave, size_t slave_len);	// pty_macbox.cpp
 extern void RtbPrepare(void);		// rtb_macbox.cpp: the Remote Toolbox socket, made while root
@@ -692,6 +694,14 @@ static void landlock_macbox(void)
 	ll_allow_pref_files(rs, "disk");
 	ll_allow_pref_files(rs, "floppy");
 	ll_allow_pref_files(rs, "cdrom");
+	// SCSI passthrough (docs/scsi-passthrough.md): the /dev/sgN the prefs
+	// name; scsi_macbox.cpp opens and checks them in InitAll
+	for (int id = 0; id < 7; id++) {
+		char pref[8];
+		snprintf(pref, sizeof pref, "scsi%d", id);
+		const char *p = PrefsFindString(pref);
+		if (p && scsi_pass_path_ok(p)) ll_allow(rs, p, R_DEV);
+	}
 	// the share and the state folder: the descriptors MacboxSandboxInit
 	// checked (the user's folders, reached without links)
 	ll_allow_fd(rs, share_fd, "the share", R_TREE);
@@ -1049,6 +1059,10 @@ static vector<sc_rule> macbox_rules(void)
 	};
 	x = R(__NR_ioctl);
 	for (size_t i = 0; i < sizeof ioctls / sizeof ioctls[0]; i++) x.alts.push_back(C(1, ioctls[i]));
+	// SG_IO on the SCSI devices given to the Mac, by descriptor
+	// (scsi_macbox.cpp; docs/scsi-passthrough.md)
+	int scsi_fds[8];
+	for (int i = 0, n = MacboxScsiFds(scsi_fds, 8); i < n; i++) x.alts.push_back(C2(0, scsi_fds[i], 1, SG_IO));
 	r.push_back(x);
 	// socketcall multiplexer: glibc 2.41 on m68k still sends socket(),
 	// send() and recv() through it (found by NetTest). Calls on existing
@@ -2184,7 +2198,7 @@ void MacboxSandboxInit(int argc, char **argv)
 	}
 	// Snapshot files never inside the share or the state folder: the Mac
 	// may write anything there, and every Mac with the same share (a
-	// console Mac's clones all share ~/Mac) could change another Mac's
+	// Bluebox's clones all share ~/Mac) could change another Mac's
 	// snapshot or delta (sandbox review 3; docs/snapshots.md section 10)
 	vector<int> &sd = snapshot_used_dirs();
 	for (size_t i = 0; i < sd.size(); i++) {

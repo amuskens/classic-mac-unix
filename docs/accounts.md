@@ -29,7 +29,7 @@ Finder's **Special** menu includes three session commands.
 
 Save work before switching users or logging out. Disconnect mounted
 shares in **Go > Network** and quit visible Mac apps first. Finder asks
-the hidden console Mac to shut down normally. A new desktop starts with
+the hidden Bluebox to shut down normally. A new desktop starts with
 the selected Linux account's home directory and group memberships.
 
 The screen lock applies to the running desktop. Rebooting still uses
@@ -183,9 +183,10 @@ machine:
    startup picture with "Welcome, NAME" and a moving bar until the Finder
    is ready, and the session begins. A button is drawn pressed while the
    mouse is down and acts when it is released on it. Restart and Shut Down
-   say "Restarting..." or "Shutting down..." with the watch until init
-   stops desk; if that has not happened after 90 seconds, the step takes
-   input again. A password set some other way
+   replace the step at once with the restarting or shutting-down screen
+   (docs/desktop.md, "Shut Down and Restart"), with the watch, until init
+   stops desk; if that has not happened after 90 seconds, the step comes
+   back and takes input again. A password set some other way
    meanwhile (by root, for example from a root shell on the serial port)
    also ends the step within a second; `passwd` on tty1 cannot, as the
    console login there waits. If `chpasswd` fails, the step says so, and

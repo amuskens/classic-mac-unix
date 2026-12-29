@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] fbdev: macfb: load the colour table of the RasterOps
+ ColorBoard 264
+
+The RasterOps ColorBoard 264 (NuBus DrHW 0x13B, 640x480 at 1, 2, 4, 8
+and 24 bits) ran as "Generic NuBus": no CLUT writer, so since patch 0040
+its 2/4/8-bit screens were STATIC_PSEUDOCOLOR, FBIOPUTCMAP failed and
+the desktop drew in whatever colours Mac OS had left in the DAC.
+
+MAME's model of the card (src/devices/bus/nubus/nubus_cb264.cpp,
+BSD-3-Clause, R. Belmont) puts a Brooktree Bt473 RAMDAC at +0xFF7000
+(write address) and +0xFF7004 (palette data) in standard slot space,
+each taking the byte in the most significant lane, the data register
+taking red, green and blue in turn and the address moving on by itself.
+Only these register facts are taken from it, not code.
+
+Below 8 bpp MAME looks a pixel up at its value shifted to the top of
+the index (2 bpp: 0x00, 0x40, 0x80, 0xC0), while its own notes name
+0x3F/0x7F/0xBF/0xFF, the other end of the same groups: how the card
+ties the Bt473's unused pixel inputs is not known. Write each colour
+into every entry of its group, 2^(8 - bpp) of them (one address write,
+then three data writes per entry; 768 writes for a whole palette at any
+depth), which is right either way.
+
+Only a card with DrHW 0x13B that holds the frame buffer gets this
+(0041's match by address); every other card and built-in video is
+unchanged. 1 bpp stays MONO01 with Mac OS's black and white; 24 bpp
+(Millions, 32 bits a pixel to Linux) stays TRUECOLOR.
+
+Not tested on a real card: the address and lane come from MAME only.
+The card's declaration ROM (its driver's SetEntries) would confirm them;
+patch 0221 lets root read it. If the Bt473 runs in its 6-bit mode the
+colours come out too bright in the top bits, which a test on the card
+would show at once.
+
+Signed-off-by: apple-linux <apple-linux@localhost>
+---
+--- a/drivers/video/fbdev/macfb.c
++++ b/drivers/video/fbdev/macfb.c
+@@ -120,6 +120,25 @@
+ 	unsigned char lut;
+ };
+ 
++/*
++ * RasterOps ColorBoard 264 (DrHW 0x13B): a Brooktree Bt473 RAMDAC in the
++ * card's standard slot space, address register at +0xFF7000 and palette
++ * data at +0xFF7004. Each takes the byte in the most significant lane of
++ * its long word (D31-D24, the byte at the long word's own address); the
++ * data register takes red, green and blue in turn and the address then
++ * moves on by itself. MAME's nubus_cb264.cpp (BSD-3-Clause, R. Belmont)
++ * models the card this way; only these facts are taken from it, and they
++ * have not been checked against a real card or its declaration ROM.
++ */
++#define NUBUS_DRHW_ROPS_CB264	0x13B
++
++struct rops264_cmap_regs {
++	char pad1[0xff7000];
++	unsigned char addr;	/* Bt473 write address, +0xFF7000 */
++	char pad2[3];
++	unsigned char lut;	/* Bt473 palette data, +0xFF7004 */
++};
++
+ #define PIXEL_TO_MM(a)	(((a)*10)/28)	/* width in mm at 72 dpi */
+ 
+ static struct fb_var_screeninfo macfb_defined = {
+@@ -339,6 +358,52 @@
+ }
+ 
+ /*
++ * RasterOps ColorBoard 264. Below 8 bpp MAME looks a pixel up at its
++ * value shifted to the top of the index (4 bpp: 0x00, 0x10 ... 0xF0),
++ * while its notes name 0x3F/0x7F/0xBF/0xFF for 2 bpp, the other end of
++ * the same groups. Which way the card ties the unused pixel inputs of
++ * the Bt473 is not known, so load the colour into every entry of the
++ * pixel value's group, 2^(8 - bpp) of them: either way it is right.
++ * The address register counts on by itself, so a group is one address
++ * write and three data writes per entry, 768 at most for a palette.
++ */
++static void rops264_load(unsigned int first, unsigned int count,
++			 unsigned int red, unsigned int green,
++			 unsigned int blue)
++{
++	struct rops264_cmap_regs *cmap_regs = slot_addr;
++	unsigned long flags;
++
++	local_irq_save(flags);
++
++	nubus_writeb(first, &cmap_regs->addr);
++	nop();
++	while (count--) {
++		nubus_writeb(red, &cmap_regs->lut);
++		nop();
++		nubus_writeb(green, &cmap_regs->lut);
++		nop();
++		nubus_writeb(blue, &cmap_regs->lut);
++		nop();
++	}
++
++	local_irq_restore(flags);
++}
++
++static int rops264_setpalette(unsigned int regno, unsigned int red,
++			      unsigned int green, unsigned int blue,
++			      struct fb_info *info)
++{
++	unsigned int shift = 8 - info->var.bits_per_pixel;
++
++	/* (an index past the depth would wrap round the 8-bit address) */
++	if (regno >> info->var.bits_per_pixel)
++		return 1;
++	rops264_load(regno << shift, 1U << shift, red, green, blue);
++	return 0;
++}
++
++/*
+  * Civic framebuffer -- Quadra AV built-in video.  A chip
+  * called Sebastian holds the actual color palettes, and
+  * apparently, there are two different banks of 512K RAM
+@@ -1154,6 +1219,12 @@
+ 		case NUBUS_DRHW_APPLE_JET:
+ 			strcpy(macfb_fix.id, "Jet");
+ 			macfb_setpalette = jet_setpalette;
++			break;
++		case NUBUS_DRHW_ROPS_CB264:
++			strcpy(macfb_fix.id, "ColorBoard 264");
++			macfb_setpalette = rops264_setpalette;
++			pr_info("macfb: slot %X: RasterOps ColorBoard 264 palette through the Bt473 at +0xFF7000 (register map from MAME, unverified on a real card)\n",
++				board->slot);
+ 			break;
+ 		default:
+ 			break;
+-- 
+2.47.0

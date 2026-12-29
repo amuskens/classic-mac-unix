@@ -13,6 +13,13 @@
  *   - one window, with a frame and a title bar, drawn by damage messages
  *     (no raw input, no polling, no shape, not the desktop's or Finder's);
  *   - its title, its Edit menu state, and closing it;
+ *   - menus of its own (DESK_MENU), with the same checks as any client's
+ *     (wm_set_menu: bounded, the desktop's keys taken out). They are shown
+ *     only while its window is in front, a pick goes back to it alone,
+ *     and a File menu or an About item only moves its own items into the
+ *     desktop's File or Apple menu (docs/sdk.md): nothing a taken-over
+ *     page could not already do in its window. File > New Window of
+ *     Expedition's window is the desktop's: the client cannot ask for it;
  *   - the clipboard as a Mac has it, and less: it sets it only while its
  *     window is in front and the user has pressed a key or a button there,
  *     as plain text only, and reads it only then too (clip.c).
@@ -50,6 +57,7 @@ static inline int desk_restrict_may(unsigned type)
 	case DESK_TITLE:
 	case DESK_DESTROY:
 	case DESK_EDIT:
+	case DESK_MENU:		/* checked in wm_set_menu() */
 	case DESK_CLIP_SET:	/* see clip_set() */
 	case DESK_CLIP_GET:	/* see clip_may_read() */
 	case DESK_RESTRICT:	/* again: nothing changes */

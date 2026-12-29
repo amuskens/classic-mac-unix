@@ -80,8 +80,8 @@ as `scripts/build.sh` does.
    - it adds the Quadra ROM as `/etc/macbox/ROM`;
    - it sets `nosound true` in every MacBox profile (with sound on, Snow's
      audio stalls Speedometer after "The tests are done!");
-   - on a tree whose `S05machine` gives machines of 12 MB or less no console
-     Mac (main since #72), it lowers that cap to 11 MB in the bench's
+   - on a tree whose `S05machine` gives machines of 12 MB or less no Bluebox
+     (main since #72), it lowers that cap to 11 MB in the bench's
      initramfs only. The 16 MB SE/30 has 12.1 MB of MemTotal, so without this
      Speedometer never opens. The build prints a line when it does this;
    - it writes `System.map`, the m68k `syscall.tbl` and the symbols of
@@ -557,5 +557,5 @@ Docker had stopped when its disk filled.
   that point, so use `model_counters.exceptions` for trap rates.
 - **The bench changes the image.** It sets `nosound true`. Sound on costs
   more, and with it Speedometer stalls in Snow. It also lowers S05machine's
-  console-Mac cap from 12 to 11 MB, so the bench machine runs one console Mac
+  console-Mac cap from 12 to 11 MB, so the bench machine runs one Bluebox
   with 4 MB, which a real 16 MB SE/30 on main would not.

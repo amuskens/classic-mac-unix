@@ -28,7 +28,7 @@ if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
     fi
     echo "macbox-restart: the supervisor is starting a fresh Mac"
 else
-    # (the console Mac: macbox-run's Macs carry MACBOX_RUN and may run alongside)
+    # (the Bluebox: macbox-run's Macs carry MACBOX_RUN and may run alongside)
     for p in $(macbox-pid); do
         tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -q '^MACBOX_RUN=' ||
             { echo "macbox-restart: a macbox runs without a supervisor; stop it first" >&2; exit 1; }

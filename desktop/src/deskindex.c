@@ -872,6 +872,19 @@ static void lower_priority(void)
 	syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
 #endif
 }
+/* desk's input hint (input_hint.h): someone is using the keyboard or
+ * the mouse. SCHED_IDLE and the idle I/O class do not keep the crawl out
+ * of the way on a 68030 Mac with an NCR 5380: the kernel has no
+ * preemption and no I/O scheduler, the SCSI worker that polls for each
+ * read runs at normal priority, and desk's page faults queue behind the
+ * reads. So no folder is read while the file is there, and it is looked
+ * for again every INPUT_RECHECK_MS. */
+#define INPUT_HINT_FILE "/run/desk/input"
+#define INPUT_RECHECK_MS 250
+static int person_busy(void)
+{
+	return access(INPUT_HINT_FILE, F_OK) == 0;
+}
 static void budgets(void)
 {
 	/* Each watch pins an inode in memory: about 1 KB on a 68k kernel.
@@ -985,8 +998,9 @@ static int daemon_main(const char *home)
 	for (;;) {
 		long long t = now_ms();
 		int busy = qhead != qtail;
+		int held = busy && person_busy();
 		int timeout = -1;
-		if (busy) timeout = 0;
+		if (busy) timeout = held ? INPUT_RECHECK_MS : 0;
 		else if (debounce) timeout = debounce > t ? debounce - t : 0;
 		else if (write_at) timeout = write_at > t ? write_at - t : 0;
 		struct pollfd pf[3] = {{ifd, POLLIN, 0}, {sfd, POLLIN, 0}, {mfd, POLLPRI, 0}};
@@ -1019,12 +1033,13 @@ static int daemon_main(const char *home)
 			ndirty = 0;
 			debounce = debounce_max = 0;
 		}
-		/* Read a few folders between checks for events. */
-		for (int k = 0; k < 8 && queue_step(); k++) {}
+		/* Read a few folders between checks for events, none while
+		 * someone types or moves the mouse. */
+		for (int k = 0; k < 8 && !(held = person_busy()) && queue_step(); k++) {}
 		t = now_ms();
 		if (qhead != qtail) {
 			/* Early results while the first index grows. */
-			if (changed && t - last_write >= (wrote_once ? 20000 : 3000)) {
+			if (!held && changed && t - last_write >= (wrote_once ? 20000 : 3000)) {
 				pool_compact();
 				if (!write_index(index, 0)) wrote_once = 1;
 				last_write = now_ms();

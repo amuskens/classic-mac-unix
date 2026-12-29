@@ -4,7 +4,7 @@
   tools/appmacs/run-desktop-test.sh [OUTDIR]   (makes the disks, then runs this)
   python3 tools/appmacs/desktop-test.py [--out out/appmacs-desktop]
 
-Boots `desktop macbox showmac rootshell` on a q800: the console Mac in a window
+Boots `desktop macbox showmac rootshell` on a q800: the Bluebox in a window
 (sda, a qcow2 overlay of images/system753.dsk) and the app base disk on sdb
 (an overlay of out/appbase.dsk: System 7.5.3 with SimpleText in the System
 Folder). The desktop runs for user mac. Checks:
@@ -25,7 +25,7 @@ Folder). The desktop runs for user mac. Checks:
      of docs/crash-handling.md); SIGUSR2 to the second makes its next
      A-line trap an illegal instruction (a bomb). Only that launch ends,
      macbox-app reports its status, its window goes; the other app Mac and
-     the console Mac keep running (same pids, screenshots). Then SIGABRT to
+     the Bluebox keep running (same pids, screenshots). Then SIGABRT to
      a clone launched by desk-app (macbox itself dies): macbox-app reports
      status 4, desk-app shows it in a note window
   7. a snapshot taken on another kind of screen is refused (prefs binding:
@@ -279,15 +279,15 @@ try:
         "grep '^disk' /etc/macbox/apps/SimpleText /etc/macbox/prefs; ls -l /etc/macbox/apps /run/desk; "
         "grep -v '^#' /etc/doas.conf; id mac"))
 
-    # ------------------------------------------------ the console Mac
+    # ------------------------------------------------ the Bluebox
     def console():
-        return next((w for i, w in mac_windows().items() if w[0] == "Mac OS"), None)
+        return next((w for i, w in mac_windows().items() if w[0] == "Bluebox"), None)
     ok = wait_for(console, 300, 5)
-    step("the console Mac opens a window", ok, str(console()))
+    step("the Bluebox opens a window", ok, str(console()))
     if not ok: raise SystemExit
     _, x0, y0, w, h, _ = console()
     ok = wait_for(lambda: finder_in(screen(), x0, y0, w), 900, 10)
-    step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
+    step("the Bluebox reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: screen("fail-console"); raise SystemExit
     time.sleep(5)
     ptr_home()
@@ -297,7 +297,7 @@ try:
     CON = console()
     screen("01-console-mac")
     pid_console = sh("ps -o pid,args | grep '[/]usr/bin/macbox --config /etc/macbox/prefs' | awk '{ print $1; exit }'").strip() or "?"
-    note(f"console Mac pid {pid_console}, window {CON}")
+    note(f"Bluebox pid {pid_console}, window {CON}")
 
     # ------------------------------------------------ 1. profile discovery
     profiles = sh(f"su mac -c 'doas -n {APP} --list'")
@@ -411,7 +411,7 @@ try:
     pb = sh(f"cat /run/macbox/app{uid}-SimpleText-2.pid").strip()
     note(f"== two app Macs: A pid {pa}, B pid {pb}, console {pid_console}; windows {W}")
     img = screen("06-two-app-macs")
-    step("two app Macs in windows next to the console Mac", okA and okB and len(W) == 2 and pa and pb,
+    step("two app Macs in windows next to the Bluebox", okA and okB and len(W) == 2 and pa and pb,
          " ".join(f"{w[0]}@{w[1]},{w[2]}" for w in W))
     sh(f"grep -E 'restore|resumed|personality' {LOG2}")
     sh(f"kill -USR2 {pb}")
@@ -430,13 +430,13 @@ try:
     out = sh(f"for p in {pa} {pb} {pid_console}; do [ -d /proc/$p ] && echo alive $p; done; ls /run/macbox; "
              f"su -s /bin/sh -c 'doas -n {APP} --list' mac")
     note("== after the crash:\n" + out + f"\nwindows: {W2}")
-    step("only B ended: A and the console Mac keep running (same pids)",
+    step("only B ended: A and the Bluebox keep running (same pids)",
          f"alive {pa}" in out and f"alive {pid_console}" in out and f"alive {pb}" not in out
          and "running: SimpleText-1" in out and "running: SimpleText-2" not in out)
     step("B's window went, A's stays", len(W2) == 1 and W and W2[0][:3] == W[0][:3], str(W2))
     img = screen("07-after-crash")
     con = console()
-    step("A still shows SimpleText and the console Mac its Finder",
+    step("A still shows SimpleText and the Bluebox its Finder",
          W2 and simpletext_in(img, W2[0]) and con and finder_in(img, nx, ny, w))
     # A still works: Command-Q (A is in front once B's window is gone? bring it forward)
     if W2:
@@ -447,7 +447,7 @@ try:
 
     # macbox itself dies (SIGABRT, status 4: the "macbox dies" row of
     # docs/crash-handling.md) in a desk-app launch: macbox-app reports
-    # the status, desk-app shows it in a note, the console Mac keeps running
+    # the status, desk-app shows it in a note, the Bluebox keeps running
     time.sleep(3)
     sh(f"rm -f {LOG1}")
     launch_simpletext()
@@ -465,7 +465,7 @@ try:
     step("macbox dies (SIGABRT): macbox-app reports status 4, desk-app shows it in a note",
          ok and ok2 and st is not None and st.group(1) == "4" and okn is not None
          and re.search(r"mac\s+.*desktext -t SimpleText", out) is not None, st.group(0) if st else "")
-    step("after it the console Mac keeps running", "console-alive" in out and console() is not None)
+    step("after it the Bluebox keeps running", "console-alive" in out and console() is not None)
     sh("pkill -f 'desktext -t SimpleText'")
     wait_for(lambda: "desk-app SimpleText" not in sh("ps -o args | grep '[d]esk-app SimpleText'"), 30, 2)
 

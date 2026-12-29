@@ -3,7 +3,7 @@
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
 static int npins, overview, reveal, hover = -1;
-static int autohide = DOCK_WINDOWS, last_hiding = DOCK_WINDOWS;
+static int autohide = DOCK_OVERLAP, last_hiding = DOCK_OVERLAP;
 static Rect dock_footprint;
 static int dock_screen_width;
 static void paint(Rect r);
@@ -375,21 +375,47 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 		gfx_frame(s, rect_make(1, 4, 30, 24), C_WHITE);
 		gfx_text(s, 5, 20, ">_", C_WHITE, 1);
 	} else if (kind == TILE_WEB) {
-		/* Expedition: a globe with its grid, a row at a time like the
-		 * Clock's face. On 1-bit screens a black grid on white. */
-		uint8_t sea = mono ? C_WHITE : C_FACE2, grid = mono ? C_BLACK : C_BLUE;
-		for (int i = -13; i <= 13; i++) {
-			int half = 0, row = 16 + i, parallel = i == 0 || i == 7 || i == -7;
-			while ((half + 1) * (half + 1) + i * i < 196)
-				half++;
-			gfx_hline(s, 16 - half, 17 + half, row, parallel ? grid : sea);
-			if (parallel) continue;
-			/* the meridians: the middle one and two at half the width */
-			gfx_hline(s, 16, 17, row, grid);
-			gfx_hline(s, 16 - half / 2, 17 - half / 2, row, grid);
-			gfx_hline(s, 16 + half / 2, 17 + half / 2, row, grid);
-		}
-		gfx_circle(s, 16, 16, 14, C_BLACK);
+		/* Expedition: a pocket compass with a brass bezel, blue dial and
+		 * red north needle. Separate tick ink keeps the dial legible at 1 bit. */
+		static const char *const compass[] = {
+			"             kkkkkk             ",
+			"             kggggk             ",
+			"             kggggk             ",
+			"           kkkkkkkkkk           ",
+			"         kkhhhhhhhhhhkk         ",
+			"       kkhhhhhhhhhhhgggkk       ",
+			"      kkhhhkkkkkkkkkkgggkk      ",
+			"     kkhhhkkcccttcbbkkgggkk     ",
+			"     khhkkcccccttbbbbbkkggk     ",
+			"    khhhkccccccttbbbbkkkgggk    ",
+			"   khhhkctcccccbbbbkkpkbkgggk   ",
+			"   khhkcccccccbbbbkpprkbbkggk   ",
+			"   khhkccccccbbbkkpprkbbbkgsk   ",
+			"  khhkccccccbbkkpppprkbbbbkssk  ",
+			"  khhkcccccbbkppppprkbbbbbkssk  ",
+			"  khhkccccbbbkpkkkrrkbbbbbkssk  ",
+			"  khhktttbbbkwwkwkrkbbbtttkssk  ",
+			"  khhkccbbbbkwwkkkrkbbbbbdkssk  ",
+			"  khhkcbbbbkwwwaarkbbbbbddkssk  ",
+			"  khhkbbbbbkwwaaaakbbbbdddkssk  ",
+			"   khgkbbbkwwaaakkbbbbdddkssk   ",
+			"   kggkbbbkwaakkbbbbbddddkssk   ",
+			"   kgggkbkwaakbbbbbbddtdksssk   ",
+			"    kgggkkakkbbttbbddddksssk    ",
+			"     kggkkkbbbbttbddddkkssk     ",
+			"     kkgkgkkbbbttdddkkssskk     ",
+			"      kkgggkkkkkkkkkkssskk      ",
+			"       kkgggssssssssssskk       ",
+			"         kksssssssssskk         ",
+			"           kkkkkkkkkk           ",
+			"                                ",
+			"                                "};
+		/* Classic palette: cream, gold, bronze, navy and pale red. */
+		const uint8_t color[] = {C_BLACK, C_WHITE, 1, 8, 94, C_BLUE, C_FACE2,
+		                         207, C_RED, 14, C_GRAY3, C_WHITE};
+		const uint8_t bw[] = {C_BLACK, C_WHITE, C_WHITE, C_WHITE, C_WHITE, C_WHITE,
+		                      C_WHITE, C_WHITE, C_BLACK, C_BLACK, C_WHITE, C_BLACK};
+		gfx_picture(s, 0, 0, compass, 32, "kwhgsbcdrpat", mono ? bw : color);
 	} else if (a->pin >= 0) {
 		const struct desk_dock_item *icon = pinned + a->pin;
 		for (int k = 0; k < 32*32; k++)
@@ -425,7 +451,7 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 		gfx_line(s, x + 16, y + 16, x + 10, y + 12, C_BLACK);
 		gfx_line(s, x + 16, y + 16, x + 22, y + 7, C_BLACK);
 		gfx_line(s, x + 16, y + 16, x + 20, y + 26, C_RED);
-	} else if (!strcmp(a->name, "Mac OS")) {
+	} else if (!strcmp(a->name, "Bluebox") || !strcmp(a->name, "Mac OS")) {
 		gfx_fill(s, rect_make(x + 4, y, 24, 29), C_GRAY1);
 		gfx_frame(s, rect_make(x + 4, y, 24, 29), C_BLACK);
 		gfx_fill(s, rect_make(x + 7, y + 3, 18, 16), C_BLACK);

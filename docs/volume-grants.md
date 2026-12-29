@@ -197,7 +197,7 @@ KEY <tab> PLACE
 
 | KEY | the Mac |
 |---|---|
-| `main` | the console Mac |
+| `main` | the Bluebox |
 | `p-PROFILE` | an application in its own Mac (`macbox-app`): every launch of that profile |
 | `i-ID` | a private MacBox |
 | NAME | a `macbox-run` instance |
@@ -213,8 +213,8 @@ key has (`mount_granted_places` in `server.c`).
   is up and cannot answer it.
 * A grant is for a Mac, because the sandbox is around a macbox process.
   An application in its own Mac is asked by its profile's name. The
-  console Mac runs every application in one process, so its question
-  names "Mac OS" and the grant covers all of them.
+  Bluebox runs every application in one process, so its question
+  names "Bluebox" and the grant covers all of them.
 * The name in the question is not the Mac's to choose (`grants_who`).
   It comes from the record key, which is the kernel's word:
 

@@ -14,6 +14,7 @@
 #include "finder.h"
 #include "web.h"
 #include "web_local.h"
+#include "web_toolbar.h"
 
 /* Linux input key codes (linux/input.h), so that this file also builds
  * for the host tests on other systems. */
@@ -52,8 +53,29 @@ static const char home_page[] =
 	"while they are off, a click on a picture's box fetches that one.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
-	"Command-U the page's source, Command-S save in Downloads/Expedition. "
+	"Command-U the page's source, Command-S save in Downloads/Expedition (Shift-Command-S under another name). "
 	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
+
+/* about:expedition, File > About Expedition (Apple menu). The libraries
+ * are those tools/linux-apps/git.sh builds (test_web checks the versions). */
+static const char about_page[] =
+	"<title>About Expedition</title>"
+	"<h1>Expedition</h1>"
+	"<p>A small web browser for the Copland OS desktop. It shows a page's text, links, pictures, tables and "
+	"simple forms, in the colours and sizes its style sheets give.</p>"
+	"<p>It runs no JavaScript and no other scripts, plug-ins or video: a page that a script builds stays "
+	"empty (Shift-Command-E reads it through FrogFind).</p>"
+	"<p>It is confined: before it reads a page it shuts itself in, so that it can write only in "
+	"~/Downloads/Expedition and its own folders in ~/.config, start no program, and reach the network only through "
+	"its helper.</p>";
+static const char about_end[] =
+	"<p>Its helper fetches with libcurl " WEB_LIBCURL ", Mbed TLS " WEB_MBEDTLS " and zlib " WEB_ZLIB
+	" (licences: <a href=\"file:///usr/share/doc/curl/COPYING\">libcurl</a>, "
+	"<a href=\"file:///usr/share/doc/mbedtls/LICENSE\">Mbed TLS</a>, "
+	"<a href=\"file:///usr/share/doc/zlib/LICENSE\">zlib</a>).</p>"
+	"<p>Expedition is free software under the GNU General Public License, version 2 or later. "
+	"Its manual is docs/expedition.md in the Copland OS source.</p>"
+	"<p><a href=\"about:home\">Home</a></p>";
 
 /* ------------------------------------------------------------ geometry */
 
@@ -80,23 +102,22 @@ enum { B_BACK = 1, B_FWD, B_RELOAD, B_HOME, B_COUNT };
 
 static Rect button(int id)
 {
-	static const uint8_t x[B_COUNT] = { 0, 6, 30, 58, 112 };
-	static const uint8_t bw[B_COUNT] = { 0, 22, 22, 50, 44 };
-	return rect_make(x[id], 4, bw[id], 18);
+	return rect_make(6 + (id-1)*30, 2, 26, 22);
 }
 
 static Rect addr_rect(const Web *w)
 {
-	int x = 164, r = w->w - 8;
+	int x = 132, r = w->w - 8;
 	return rect_make(x, 4, r - x > 40 ? r - x : 40, 18);
 }
 
-/* While finding, the address field gives way to the find field. */
-enum { FIND_LABEL = 34 };
+/* While finding, the address field gives way to the find field; while
+ * saving under another name, to the Save As field. */
+enum { FIND_LABEL = 34, SAVE_LABEL = 58 };
 static Rect find_rect(const Web *w)
 {
 	Rect r = addr_rect(w);
-	r.x0 += FIND_LABEL;
+	r.x0 += w->focus == -3 ? SAVE_LABEL : FIND_LABEL;
 	if (r.x1 - r.x0 < 40) r.x1 = r.x0 + 40;
 	return r;
 }
@@ -112,18 +133,18 @@ static int enabled(const Web *w, int id)
 
 static void draw_toolbar(const Web *w, Surface *s)
 {
-	static const char *const labels[B_COUNT] = { "", "<", ">", "Reload", "Home" };
 	Rect bar = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
 	gfx_set_clip(s, bar);
 	gfx_fill(s, bar, gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
 	gfx_hline(s, 0, w->w, WEB_TOOLBAR_H - 1, C_BLACK);
 	for (int id = 1; id < B_COUNT; id++)
-		gfx_button(s, button(id), id == B_RELOAD && w->loading ? "Stop" : labels[id],
-			   (w->pressed == id ? BUTTON_DOWN : 0) | (enabled(w, id) ? 0 : BUTTON_DISABLED));
-	if (w->focus == -2) {
+		web_toolbar_button(s, button(id), id == B_RELOAD && w->loading ? WEB_ICON_STOP : id-1,
+		                   w->pressed == id && w->press_in, !enabled(w, id));
+	if (w->focus == -2 || w->focus == -3) {
 		Rect r = addr_rect(w);
-		gfx_text(s, r.x0, r.y0 + 13, "Find:", C_BLACK, 1);
-		web_field_draw(&w->lay, s, find_rect(w), w->find, 0, 1, w->caret, w->first, w->select_all);
+		gfx_text(s, r.x0, r.y0 + 13, w->focus == -3 ? "Save as:" : "Find:", C_BLACK, 1);
+		web_field_draw(&w->lay, s, find_rect(w), w->focus == -3 ? w->save_as : w->find, 0, 1, w->caret, w->first,
+			       w->select_all);
 		return;
 	}
 	web_field_draw(&w->lay, s, addr_rect(w), w->addr, 0, w->focus == -1, w->caret, w->focus == -1 ? w->first : 0,
@@ -652,6 +673,23 @@ static int about(Web *w, const char *url)
 		if (!b.p) return flags;
 		/* shown as about:bookmarks: reloading must not remove again */
 		return flags | show(w, "about:bookmarks", "text/html", b.p, b.n, 1);
+	}
+	if (!strcmp(url, WEB_ABOUT_PAGE)) {
+		/* read-only: a link to it from anywhere does nothing but show it */
+		page_start(&b);
+		page_add(&b, "%s", about_page);
+		if (web_home_notice) {
+			size_t size = strlen(web_home_notice) * 5 + 16;
+			char *notice = malloc(size);
+			if (notice) {
+				html_text(notice, size, web_home_notice);
+				page_add(&b, "<p><b>%s</b></p>", notice);
+				free(notice);
+			}
+		}
+		page_add(&b, "%s", about_end);
+		if (!b.p) return 0;
+		return show(w, WEB_ABOUT_PAGE, "text/html", b.p, b.n, 1);
 	}
 	page_start(&b);
 	page_add(&b, "%s", home_top);
@@ -1331,6 +1369,10 @@ static char *edit_buf(Web *w, int *cap, int *password)
 		*cap = sizeof w->find;
 		return w->find;
 	}
+	if (w->focus == -3) {
+		*cap = sizeof w->save_as;
+		return w->save_as;
+	}
 	if (w->focus > 0 && w->focus <= w->doc.n_controls && w->doc.controls[w->focus - 1].edit) {
 		*cap = WEB_FIELD_MAX;
 		*password = w->doc.controls[w->focus - 1].type == WC_PASSWORD;
@@ -1343,7 +1385,7 @@ static char *edit_buf(Web *w, int *cap, int *password)
 static Rect edit_rect(const Web *w)
 {
 	if (w->focus == -1) return addr_rect(w);
-	if (w->focus == -2) return find_rect(w);
+	if (w->focus == -2 || w->focus == -3) return find_rect(w);
 	Rect a = content(w);
 	for (int i = 0; i < w->lay.n_frags; i++) {
 		const WebFrag *f = &w->lay.frags[i];
@@ -1449,11 +1491,34 @@ void web_paste(Web *w, const char *text, size_t n)
 	edit_show_caret(w);
 }
 
+static void focus_field(Web *w, int focus, int select_all);
+
+/* Save As: a field in place of the address, with the name Save would
+ * use. Nothing is saved until Return. */
+static int save_as(Web *w)
+{
+	size_t n;
+	char name[sizeof w->save_as];
+	if (!web_saved(w, &n, name, sizeof name)) return WEB_REDRAW;	/* the status says why */
+	snprintf(w->save_as, sizeof w->save_as, "%s", name);
+	focus_field(w, -3, 0);
+	web_set_status(w, "Saves in Downloads/Expedition. Return saves, Esc cancels.");
+	return WEB_REDRAW;
+}
+
 int web_menu(Web *w, int code)
 {
 	int cap, password;
 	char *buf = edit_buf(w, &cap, &password);
 	switch (code) {
+	case DESK_MENU_APP + WEB_MENU_LOCATION:
+		focus_field(w, -1, 1);
+		return WEB_REDRAW;
+	case DESK_MENU_APP + WEB_MENU_SAVE: return WEB_SAVE;
+	case DESK_MENU_APP + WEB_MENU_SAVE_AS: return save_as(w);
+	case DESK_MENU_APP + WEB_MENU_ABOUT:
+		w->refreshes = 0;
+		return go(w, WEB_ABOUT_PAGE, NULL, -1, 0) | WEB_REDRAW;
 	case F_COPY: return WEB_COPY;
 	case F_PASTE: return buf ? WEB_PASTE : 0;
 	case F_ALL:
@@ -1595,6 +1660,41 @@ const char *web_saved(Web *w, size_t *n, char *name, size_t size)
 	return e->body;
 }
 
+/* The name in the Save As field as UTF-8, if Expedition saves under it:
+ * a name in Downloads/Expedition and nowhere else, which the folder's
+ * listing shows. Else 0, with the reason in the status line. */
+int web_save_as_name(Web *w, char *out, size_t size)
+{
+	const char *why = NULL;
+	const unsigned char *n = (const unsigned char *)w->save_as;
+	size_t k = 0, blank = 1;
+	if (strchr(w->save_as, '/')) why = "A name may not have a \"/\" in it.";
+	else if (n[0] == '.') why = "A name may not begin with \".\": the file would be hidden.";
+	for (size_t i = 0; !why && n[i]; i++) {
+		unsigned c = doc_unicode(n[i]);
+		if (c < 32 || c == 127) why = "A name may not have control characters in it.";
+		else if (k + 4 >= size) why = "The name is too long.";
+		else if (c < 0x80) out[k++] = (char)c;
+		else if (c < 0x800) out[k++] = (char)(0xc0 | c >> 6), out[k++] = (char)(0x80 | (c & 63));
+		else out[k++] = (char)(0xe0 | c >> 12), out[k++] = (char)(0x80 | ((c >> 6) & 63)), out[k++] = (char)(0x80 | (c & 63));
+		if (c != ' ') blank = 0;
+	}
+	if (!why && blank) why = "Type a name to save the page under.";
+	if (why) {
+		web_set_status(w, why);
+		return 0;
+	}
+	out[k] = 0;
+	return 1;
+}
+
+void web_saved_as(Web *w)
+{
+	if (w->focus != -3) return;
+	w->focus = 0;
+	snprintf(w->addr, sizeof w->addr, "%s", w->url);
+}
+
 /* ------------------------------------------------------------- events */
 
 static int submit(Web *w, int form, int by)
@@ -1726,11 +1826,14 @@ static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *da
 	int len = (int)strlen(buf), address = w->focus == -1;
 	if (w->caret > len) w->caret = len;
 	switch (e->code) {
-	case KEY_ENTER: case KEY_KPENTER:
+	case KEY_ENTER: case KEY_KPENTER: {
+		char name[WEB_SAVE_NAME];
 		if (w->focus == -2) return find(w, 1, (e->mods & DESK_MOD_SHIFT) != 0);
+		if (w->focus == -3) return (web_save_as_name(w, name, sizeof name) ? WEB_SAVE_AS : 0) | WEB_REDRAW;
 		if (address) return web_open(w, buf) | WEB_REDRAW;
 		if (w->doc.controls[w->focus - 1].form >= 0) return submit(w, w->doc.controls[w->focus - 1].form, -1);
 		return 0;
+	}
 	case KEY_TAB:
 		/* the page's next field, or the one before with Shift; past the
 		 * last (or the first), the address field, as before */
@@ -1780,7 +1883,7 @@ static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *da
 		else w->sel_b = w->sel_a;
 		return WEB_REDRAW;
 	}
-	if (address) toolbar_damage(w, s, damage);
+	if (address || w->focus == -3) toolbar_damage(w, s, damage);
 	return WEB_REDRAW;
 }
 
@@ -1796,13 +1899,15 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			for (int id = 1; id < B_COUNT; id++)
 				if (rect_contains(button(id), e->x, e->y) && enabled(w, id)) {
 					w->pressed = id;
+					w->press_in = 1;
+					toolbar_damage(w, s, damage);
 					return WEB_REDRAW;
 				}
 			Rect r = addr_rect(w);
-			if (w->focus == -2) {
+			if (w->focus == -2 || w->focus == -3) {
 				Rect f = find_rect(w);
 				if (rect_contains(f, e->x, e->y)) {
-					w->caret = web_field_hit(&w->lay, f, w->find, 0, w->first, e->x);
+					w->caret = web_field_hit(&w->lay, f, w->focus == -3 ? w->save_as : w->find, 0, w->first, e->x);
 					w->select_all = 0;
 					return WEB_REDRAW;
 				}
@@ -1879,6 +1984,13 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 		return was || had ? WEB_REDRAW : 0;
 	}
 	case DESK_EV_MOUSE_MOVE:
+		if (w->pressed) {
+			int in = rect_contains(button(w->pressed), e->x, e->y);
+			if (in == w->press_in) return 0;
+			w->press_in = in;
+			toolbar_damage(w, s, damage);
+			return WEB_REDRAW;
+		}
 		if (w->grab) {
 			Rect bar = bar_rect(w);
 			int t = bar_travel(w), at = e->y - bar.y0 - w->grab_at - WEB_BAR;
@@ -1913,7 +2025,9 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			return 0;
 		}
 		if (id) {
-			if (e->value != DESK_CANCEL && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
+			w->press_in = 0;
+			if (e->value != DESK_CANCEL && enabled(w, id) && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
+			if (!flags) toolbar_damage(w, s, damage);
 			return flags | WEB_REDRAW;
 		}
 		if (w->press_link < 0 && w->press_control < 0) return 0;
@@ -1958,7 +2072,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			case KEY_B:
 				w->refreshes = 0;
 				return go(w, "about:bookmarks", NULL, -1, 0);
-			case KEY_S: return WEB_SAVE;
+			case KEY_S: return e->mods & DESK_MOD_SHIFT ? web_menu(w, DESK_MENU_APP + WEB_MENU_SAVE_AS) : WEB_SAVE;
 			case KEY_E: return e->mods & DESK_MOD_SHIFT ? through_frogfind(w) : toggle_reader(w);
 			case KEY_I: return toggle_pictures(w);
 			case KEY_U: {
@@ -1975,7 +2089,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 		if (e->code == KEY_ESC) {
 			if (w->loading) return WEB_STOP | WEB_REDRAW;
 			if (!w->focus) return WEB_STOP;	/* the pictures still on their way */
-			if (w->focus == -2) web_set_status(w, "");
+			if (w->focus == -2 || w->focus == -3) web_set_status(w, "");
 			w->focus = 0;
 			snprintf(w->addr, sizeof w->addr, "%s", w->url);
 			return WEB_REDRAW;

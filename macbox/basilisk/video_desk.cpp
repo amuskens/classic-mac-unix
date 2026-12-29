@@ -638,14 +638,30 @@ static uint32 shape_serial;		// shape_lock: the last shape sent
 // The page says DESK_WM_GAP meanwhile, so the desktop keeps the old
 // window's pixels instead of copying the Mac's desktop into its shape.
 static bool empty_gap;
+// shape_lock: the target has called ExitToShell (DeskWmQuit). Its windows
+// are going and the Mac paints its desktop where they were, so while it
+// is in front none of them is sent again, and the empty shape goes out
+// at once instead of after the empty-list wait. quit_unsent: that shape
+// has not gone out yet (a full socket); the page says DESK_WM_GAP until
+// it has, so the desktop keeps the windows' last pixels.
+static bool quit_hold, quit_unsent;
+static uint32 quit_tick;
 
-// shape_lock: the page's busy word from wm_busy and empty_gap
+// shape_lock: the page's busy word from wm_busy, empty_gap and quit_unsent
 static void wm_page_busy(void)
 {
 	desk_wm_sync *page = wm_page;
 	if (page)
 		__atomic_store_n(&page->busy, __atomic_load_n(&wm_busy, __ATOMIC_ACQUIRE) ? 1u :
-		                 empty_gap ? (uint32)DESK_WM_GAP : 0u, __ATOMIC_RELEASE);
+		                 empty_gap || quit_unsent ? (uint32)DESK_WM_GAP : 0u, __ATOMIC_RELEASE);
+}
+
+// shape_lock: the shape the desktop has is the quitting one
+static void quit_sent(void)
+{
+	if (!quit_unsent) return;
+	quit_unsent = false;
+	wm_page_busy();
 }
 
 static void set_gap(bool on)
@@ -680,7 +696,10 @@ static void publish_shape_locked(bool from_wm)
 	// application window after the startup app owns the process name.
 	if (preview && (!HasMacStarted() || (!target_front() && !setup_front()))) return;
 	static desk_shape last;
-	if (last.closing) return;
+	if (last.closing) {
+		quit_sent();	// the window is going anyway
+		return;
+	}
 	desk_shape m = {};
 	m.h.type = preview ? DESK_PREVIEW : DESK_SHAPE;
 	m.h.len = sizeof m;
@@ -693,6 +712,7 @@ static void publish_shape_locked(bool from_wm)
 	if (!stalled && target[0] && !preview && ReadMacInt8(0x910) == 13 &&
 	    !memcmp(Mac2HostAddr(0x911), "Linux Toolbox", 13)) return;
 	bool hiding_finder = false;
+	const bool quitting = quit_hold && !preview && target_front();
 	if (stalled) {
 		// A hang can precede the first idle event. Give the recovery
 		// dialog focus even if the app was only a launch preview.
@@ -722,6 +742,10 @@ static void publish_shape_locked(bool from_wm)
 		}
 	} else if (!target[0] && !w && !ReadMacInt32(0xa1c)) {
 		m.closing = 1;
+	} else if (quitting) {
+		// ExitToShell: none of the target's windows, whatever the list
+		// holds while the Process Manager takes them down
+		finder_since = 0;
 	} else {
 		if ((!installer && !installed) || target_front()) finder_since = 0;
 		// MBSaveLoc: stack offset in bytes, then 28-byte menu saves.
@@ -772,7 +796,7 @@ static void publish_shape_locked(bool from_wm)
 	// Startup-app clones also switch low-memory globals while a background
 	// task runs. A transient empty WindowList must not erase the document
 	// and all its palettes. Genuine shutdown (closing) still goes through.
-	if (!preview && !hiding_finder && !m.closing && !m.count && last.count) {
+	if (!preview && !hiding_finder && !quitting && !m.closing && !m.count && last.count) {
 		if (!target_front()) {
 			empty_since = 0;
 			set_gap(false);
@@ -794,6 +818,7 @@ static void publish_shape_locked(bool from_wm)
 	m.serial = last.serial;
 	if (!memcmp(&m, &last, sizeof m)) {
 		set_gap(false);
+		quit_sent();
 		return;
 	}
 	// The serial goes to the page first: the desktop holds the window's
@@ -808,6 +833,7 @@ static void publish_shape_locked(bool from_wm)
 	}
 	shape_serial = m.serial;
 	set_gap(false);		// after the serial: the desktop waits for this shape
+	quit_sent();		// (any shape: the desktop has one with no windows held)
 	{
 		static bool reported;
 		if (!reported && m.h.type == DESK_SHAPE && m.count && !m.closing) {
@@ -843,6 +869,37 @@ void DeskWmBusy(bool busy)
 	pthread_mutex_unlock(&shape_lock);
 }
 
+// ExitToShell's stub, before the original runs: the target's windows
+// are still on the screen. Send the shape without them now, so that the
+// desktop never copies the Mac's desktop painted where they were.
+void DeskWmQuit(void)
+{
+	if (desk_fd < 0 || !__atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&app_ready, __ATOMIC_ACQUIRE) || !target_front())
+		return;			// a helper, a launch preview: as before
+	pthread_mutex_lock(&shape_lock);
+	if (!quit_hold)
+		printf("macbox: window sync: %.*s calls ExitToShell; its windows leave the desktop now\n",
+		       (int)ReadMacInt8(0x910), (const char *)Mac2HostAddr(0x911));
+	quit_hold = quit_unsent = true;
+	quit_tick = ReadMacInt32(0x16a);
+	wm_page_busy();
+	publish_shape_locked(true);
+	pthread_mutex_unlock(&shape_lock);
+}
+
+// An idle point of the target well after its ExitToShell: a new launch
+// of it (or the Process Manager's last screen, which has no windows)
+static void quit_hold_idle(void)
+{
+	if (!quit_hold || !target_front() || ReadMacInt32(0x16a) - quit_tick < 60)
+		return;
+	pthread_mutex_lock(&shape_lock);
+	quit_hold = false;
+	quit_sent();
+	pthread_mutex_unlock(&shape_lock);
+}
+
 void DeskWmEnd(void)
 {
 	if (desk_fd < 0 || !__atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE))
@@ -875,6 +932,8 @@ static void wm_page_arrived(void)
 	pthread_mutex_unlock(&shape_lock);
 	printf("macbox: window sync: the desktop holds this Mac's pixels during window moves and closes\n");
 }
+
+static bool desk_told_busy(void);
 
 static void *desk_input_func(void *arg)
 {
@@ -922,6 +981,16 @@ static void *desk_input_func(void *arg)
 	// spell comes up to 2 s later instead of 0.5 s (docs/background-wakes.md).
 	// MACBOX_QUIET_SCAN_MS=500 or /etc/macbox/no-quiet-wakes keeps 500 ms.
 	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500, QUIET_LONG_TICKS = 300 };
+	// A Mac with windows in front scans its window shapes every 35 ms, so
+	// a dragged or opened window follows at once. While it computes (desk
+	// has been told it is busy, DESK_BUSY) and nothing has come from desk
+	// for BUSY_SCAN_TICKS (0.7 s, desk's QUIET_FRONT_AFTER_INPUT), it moves
+	// no windows of its own accord, and the Window Manager calls it makes
+	// publish their shapes from the Mac thread (DeskWmEnd); the scan then
+	// runs every 100 ms, the background rate. On the Quadra 610 those 35 ms
+	// wakes were about 20 a second more, each two switches, a poll and
+	// clock reads, during Speedometer's CPU test with the window visible.
+	enum { BUSY_SCAN_TICKS = 42 };
 	extern int CrashQuietMs(int max_ms);
 	const char *qs = getenv("MACBOX_QUIET_SCAN");
 	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
@@ -959,8 +1028,9 @@ static void *desk_input_func(void *arg)
 		// shape scan runs less often while the Mac is behind other windows.
 		// The socket always triggers an immediate wake. Passive window
 		// scans can wait while the Mac thread itself is parked.
+		const bool computing = shapes && desk_told_busy() && now - last_msg >= BUSY_SCAN_TICKS;
 		int interval = MacboxLongWait() ? 150 :
-			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
+			shapes && !computing && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
 		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS) {
 			interval = QUIET_SCAN_MS;
 			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
@@ -1161,8 +1231,8 @@ bool DeskVideoInit(bool classic)
 	hello.h.len = sizeof hello;
 	hello.version = DESK_PROTO_VERSION;
 	// The window title: MACBOX_DESKTOP_TITLE (macbox-run: the instance
-	// name), else "Mac OS". The client name (About This Computer) is the same.
-	char title[DESK_TITLE_LEN] = "Mac OS";
+	// name), else "Bluebox" (the Bluebox). The client name (About This Computer) is the same.
+	char title[DESK_TITLE_LEN] = "Bluebox";
 	const char *t = getenv("MACBOX_DESKTOP_TITLE");
 	if (t && *t) {
 		int k = 0;
@@ -1170,7 +1240,7 @@ bool DeskVideoInit(bool classic)
 			if ((unsigned char)*t >= 0x20 && *t != 0x7f)
 				title[k++] = *t;
 		title[k] = 0;
-		if (!k) strcpy(title, "Mac OS");
+		if (!k) strcpy(title, "Bluebox");
 	}
 	const char *cm = getenv("MACBOX_DESKTOP_CLOSE");
 	desk_close_shutdown = cm && !strcmp(cm, "shutdown");
@@ -1494,6 +1564,7 @@ bool DeskQuietTarget(void)
 
 void DeskIdlePoint(M68kRegisters *r)
 {
+	quit_hold_idle();
 	if (integrated && !__atomic_load_n(&app_ready, __ATOMIC_RELAXED) &&
 	    !snapshot_preparing_app() && HasMacStarted() && target_front() && ReadMacInt32(0xa1c))
 		__atomic_store_n(&app_ready, 1, __ATOMIC_RELEASE);
@@ -1600,6 +1671,12 @@ void DeskFileCancel(uint32 id)
  */
 static pthread_mutex_t desk_busy_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32 desk_busy_sent;
+
+// Input thread: has desk been told that the Mac is busy?
+static bool desk_told_busy(void)
+{
+	return __atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED) != 0;
+}
 
 static void desk_busy_send(uint32 busy)
 {

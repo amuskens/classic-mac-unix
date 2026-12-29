@@ -14,7 +14,7 @@ buffer. It has three jobs:
 
 Today the default boot still runs one Mac full screen (`macbox` on the kernel
 command line, the console login). The desktop starts only with `desktop` on the
-command line. With `desktop macbox` the console Mac starts hidden,
+command line. With `desktop macbox` the Bluebox starts hidden,
 and every extra Mac started with `macbox-run NAME` gets a window of its own
 (section 5, "Several Macs").
 
@@ -374,7 +374,7 @@ cache-inhibited mapping costs more than the copying itself has not been
 measured. The kernel parameter `m68k_fbcache=` (patch 0187, macfb only:
 the Quadra's DAFB and QEMU's q800) chooses how user space maps video memory.
 Each mode applies to desk, to a Mac drawing directly in its Space, and to
-the console Mac alike. The boot line `macfb: frame buffer mapped <mode>
+the Bluebox alike. The boot line `macfb: frame buffer mapped <mode>
 for user space` names the mode in use:
 
 | Value | Mapping | What it risks |
@@ -716,6 +716,20 @@ same fault and has the same fix.
   `DESK_WM_GAP` (2): the desktop keeps the old window's pixels instead of
   showing its desktop, the dock and a focus change for a moment. The
   next window's shape, or the empty one after the wait, ends it.
+* **Quitting.** An application that quits with windows open leaves them
+  to `ExitToShell`. The Process Manager takes them down and the Mac
+  paints its desktop where they were, and none of the calls above
+  announces that. The empty shape came only after the 12-tick wait, and
+  polls meanwhile showed pieces of the System 7 desktop inside the
+  windows' old shape. `ExitToShell` is patched as well. Its stub runs
+  one EMUL_OP and jumps to the original, which never returns. When the
+  target application is in front and running, macbox sends the shape
+  without its windows from the Mac thread before the original runs. The
+  windows are still on the screen then. After that the quitting
+  application's windows are not sent again, and there is no wait. If the
+  socket is full, `busy` is `DESK_WM_GAP` until that shape has gone. The
+  target's next idle point, at least 60 ticks later, ends this. The log
+  says `calls ExitToShell; its windows leave the desktop now`.
 * **The desktop** (`wm_app_hold` in `wm.c`) does not poll an app Mac's
   window while `busy` is set or its last `DESK_SHAPE` has another serial
   than `shape`; it looks again 10 ms later. The shape's own repaint then
@@ -741,9 +755,14 @@ traps, goes the old way. A patch below the stub that checks its caller's
 address sees the stub instead. Each patched call costs two EMUL_OPs (two
 illegal-instruction traps on a real 68k), not measured yet. Tested with
 the desktop's host tests (`make -C desktop test`) and, for the stubs,
-with Copland Classic's engine; not yet in QEMU or on a real Mac.
+with Copland Classic's engine; not yet in QEMU or on a real Mac. The
+`ExitToShell` stub is not tested at all yet. Its known limit: an
+application that patches `ExitToShell` after the stub was written runs
+its own patch first. If that patch draws or takes windows down before it
+calls on, it goes the old way. A quit that closes its windows itself
+goes through the calls above.
 
-**Closing.** The console Mac's window ("Mac OS", from `macbox-start`) has no
+**Closing.** The Bluebox's window ("Bluebox", from `macbox-start`) has no
 close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
 to shut down (below). Shut Down and Restart in the desktop refuse while any
 Mac is running, and name the Macs in their note.
@@ -794,7 +813,7 @@ MacBox can still use spare CPU while another app waits for input.
 the instance's user: the socket `/run/desk/socket` belongs to that user, in
 root's `/run/desk`. It exports `MACBOX_DESKTOP`, `MACBOX_DESKTOP_TITLE=NAME`
 and `MACBOX_DESKTOP_CLOSE=shutdown`. macbox connects while it is still root,
-as the console Mac does, and keeps the connection after it becomes the user.
+as the Bluebox does, and keeps the connection after it becomes the user.
 A line `#@desktop no` in the instance file keeps the Mac offscreen. Without
 a desktop, or for another user's desktop, the Mac runs offscreen as before.
 
@@ -821,10 +840,10 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   their process IDs in parentheses.
   Force Quit closes every window of the chosen native process or stops
   the entire selected private MacBox. Unsaved changes are lost. Use
-  normal Quit whenever possible. Finder, the main Mac and snapshot
+  normal Quit whenever possible. Finder, the Bluebox and snapshot
   preparation jobs are protected. The separate
   [Control–Option–Command–Escape restart shortcut](crash-handling.md)
-  still applies to the main Mac.
+  still applies to the Bluebox.
 * **Native menus.** Native windows follow the [File and Edit baseline](#native-file-and-edit-menus).
   Finder keeps its own menus and a MacBox handles its own Command keys.
   The Apple menu includes native commands and a Control Panels submenu.
@@ -849,7 +868,11 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the picture is frozen. This also covers menus and dialogs that use fixed
   fonts. It leaves Mac OS preferences and screen coordinates unchanged.
 * **Launching apps.** Open Go > Applications in Finder, press
-  Command-Shift-A in Finder or choose a Dock icon. The switcher at the
+  Command-Shift-A in Finder or choose a Dock icon. File > Open in Bluebox
+  (Option-Command-O) and File > Open in Own MacBox choose where a Mac
+  application runs this time, whatever its MacBox Settings say; they are
+  also in the Control-click and Dock menus, and Option-double-click opens
+  in the Bluebox ([Sharing the Bluebox](control-panels.md#sharing-the-bluebox)). The switcher at the
   right of the menu bar lists running windows. To start a prepared
   [MacBox profile](app-macs.md) from Terminal, run `desk-app APP`.
 * **Opening documents.** Finder can open a shared file in another
@@ -870,9 +893,48 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   screen changes, once a second when the last poll found nothing; with more
   than two polled windows behind the front one their intervals are
   stretched so that together they cost no more than two would.
-* **The console Mac** is the Mac window without a close box: "Mac OS" in
+* **The Bluebox** is the Mac window without a close box: "Bluebox" in
   the emblem menu brings that one forward (or starts it), whatever the
   other Macs are called.
+
+### Input hint
+
+From the first key press or mouse movement until 2 s after the last one,
+desk keeps the file `/run/desk/input` beside its socket. It makes the
+file once per burst of input and removes it once, so a moving pointer
+costs no extra system calls (`desktop/src/input_hint.h`). Background
+work that the kernel cannot hold back reads the file:
+
+* `deskindex` reads no folders while it is there ([search](search.md)).
+* `bluescsi-wifi` reads an idle adapter at its quiet rate, at most once
+  a second, as under the quiet hint
+  ([networking](networking.md#idle-polling),
+  [Quadra speed](quadra-speed.md#quiet-host)). A frame for the Mac or a
+  frame sent still makes it read at once.
+
+This is for the 68030 Macs with an NCR 5380 (IIcx, SE/30, Duo). There
+every SCSI command, a disk read of the indexer or a Wi-Fi poll, is driven
+by the CPU in the kernel's SCSI worker at normal priority. The kernel has
+no preemption and no I/O scheduler. `SCHED_IDLE`, nice and the idle I/O
+class do not stop that work from delaying the pointer, and the server's
+page faults wait behind it. Kernel patch 0217 lets the SCSI worker give
+way to the server while it waits for the target. Use
+`/sys/module/mac_scsi/parameters/poll_yield` to switch that off for a
+comparison.
+
+`DESK_INPUT_HOLD_MS` (0 to 10000, default 2000) sets how long the file
+stays after the last event. `/etc/desk/no-input-hint` or
+`DESK_NO_INPUT_HINT` turns it off when desk starts. `deskstat -u` shows
+the number of bursts.
+
+`deskload [SECONDS]` (default 20) shows who used the CPU over the
+interval, kernel threads included. It also shows interrupts a second,
+major page faults per thread and, as root, desk's pointer delay. That
+delay runs from the kernel's time stamp on the input event to desk
+reading the event ("mouse queue": reports, how many waited 17 ms or
+more and 50 ms or more, and the longest wait since desk started). Run
+it once with the mouse still and once while moving the mouse the whole
+time.
 
 ### Clipboard
 
@@ -949,6 +1011,15 @@ it before it opens its window ([expedition.md](expedition.md),
   or Finder role, no Space of its own, and no second window that comes to
   the front by itself;
 * send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* send `MENU`, the window's own menus, with the same checks as any
+  client's (`wm_set_menu`: bounded sizes, the desktop's Command keys taken
+  out). A window's menus show only while it is in front and a pick goes
+  back to that window alone, so they give a page that took the client
+  over nothing it could not already do in its window. Expedition uses
+  them for its File menu and its About item
+  ([sdk.md](sdk.md#menus)). File > New Window in front of Expedition's
+  window is the desktop's own: the client cannot ask for a program to be
+  started;
 * use the clipboard as above.
 
 Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,
@@ -1163,7 +1234,23 @@ merged, docs/accounts.md) does this much:
   clients and `desk` after macbox and before it remounts `/` read-only, so a
   disk root stays clean also after Shut Down from the desktop's menu.
   During shutdown, a marker in /run/desk keeps the display in graphics
-  mode. Wait while the Copland emblem is on screen. If the machine stays
+  mode. Wait while the Copland emblem is on screen.
+* **Shut Down and Restart.** Special > Shut Down or Restart, the Users
+  pages and the first-password step's buttons put up "Please wait while
+  Copland shuts down..." (or "restarts...") under the Copland emblem the
+  moment they are chosen, before desk runs `poweroff` or `reboot`. Before,
+  the screen changed only when init's shutdown script reached desk, after
+  the SSH watch, macbox and the print services had stopped: many seconds
+  on a 68030 with nothing to show for the click. The screen is white with
+  black text and a small barber pole, so it reads on a 512x342 1-bit
+  screen; it is a full-screen private panel, so no window, note or page
+  paints over it, and input does nothing. The pole moves 4 times a second
+  (only its bar is repainted) and stops when init stops desk, which leaves
+  the screen as it is. A shutdown started elsewhere (a shell) still gets
+  the same screen, without the pole, when init stops desk. If init has not
+  stopped desk after 90 seconds, the screen goes and the desktop or the
+  page comes back. Mac apps are asked to quit as before
+  (`power_screen.h`; drawing tested in `test_render`). If the machine stays
   on after the hardware power-off attempt, the kernel draws “It is now
   safe to turn off your computer.” Only then use the physical switch.
   Serial shutdown diagnostics remain available. The two QEMU cases are
@@ -1187,8 +1274,8 @@ processes. Shut Down and Restart in the desktop's menu run as root today
 | (nothing) | Linux console and serial shell, as before |
 | `macbox` | the Mac full screen (console login, `macbox-start`), as before |
 | `desktop` | the desktop (S49desktop) with a menu-bar clock and Linux Finder; Mac OS from the menu (`desk-macos`) |
-| `desktop macbox` | Linux Finder with the console Mac running in the background |
-| `desktop macbox showmac` | show the console Mac window from startup |
+| `desktop macbox` | Linux Finder with the Bluebox running in the background |
+| `desktop macbox showmac` | show the Bluebox window from startup |
 
 S49desktop waits up to 10 s for the desktop's socket (not while desk asks
 for a first password); macbox also retries for 20 s. `/etc/desk/session`
@@ -1205,15 +1292,15 @@ still draws the frames and menu bar. Click the background or a folder to
 bring back Finder's File, Edit, View, Label, Go and Special menus. Read Me is
 available from the top-left menu. With `desktop macbox`, the original System 7
 Finder boots in the background. Its window stays out of the Dock, overview
-and application switcher. Choose Mac OS from the top-left menu to reveal it in
-the current space. The console window's close box hides it again, keeping
+and application switcher. Choose Bluebox from the Apple menu to reveal it in
+the current space. The Bluebox window's close box hides it again, keeping
 the same session and disk open. Mac accessories and control panels that
-need the console reveal it too. To end that session, use Special > Shut
-Down inside Mac OS. Linux reveals a hidden console if it needs to shut
+need the Bluebox reveal it too. To end that session, use Special > Shut
+Down inside the Bluebox. Linux reveals a hidden Bluebox if it needs to shut
 down before a restart or power off.
 
 Use `showmac` with `desktop macbox` to watch startup or troubleshoot a
-boot dialog. This keeps the original console window without a close box.
+boot dialog. This keeps the original Bluebox window without a close box.
 
 Double-click **Everything** for Applications, Library, Network, System,
 Users and mounted local disks. Open a disk directly from this window
@@ -1402,7 +1489,7 @@ The Linux view shows the starting contents, so use **Mac** (the Mac's
 * Linux Finder leaves System 7 accessories such as Jigsaw and World Map
   in Mac OS. The native Apple menu no longer imports the Apple Menu Items
   folder or forwards accessory launches to the shared Mac. Classic control
-  panels remain labeled as Mac OS console actions.
+  panels remain labeled as Bluebox actions.
 * The supplied Photoshop and SimpleText profiles are launchers for the
   applications on the prepared System 7 disk. Double-clicking an APPL file
   in Mac instead runs that actual copy. Transfer the whole application
@@ -1721,7 +1808,7 @@ building the desktop and initramfs.
 
 Classic panels remain in the mounted System Folder > Control Panels.
 Opening MacTCP from Linux Finder routes to Network. To configure
-the console Mac's private network, open MacTCP inside the Mac OS console.
+the Bluebox's private network, open MacTCP inside the Bluebox.
 
 ### Startup Disk
 
@@ -1803,6 +1890,73 @@ color, the Displays panel and separate snapshot caches. Run
 `python3 tools/desktop/finder-hfs-test.py` for the indexed HFS workflow.
 Both tests require the local System 7 image with Photoshop 3.
 
+### Screen depth
+
+**Displays > Screen** sets the depth of the real screen, not only of new
+Macs. It lists the depths the screen can have and says how each one
+applies. Only an administrator can change it, like the MacBox depth.
+
+- **At once.** The frame buffer driver changes depth itself
+  (FBIOPUT_VSCREENINFO). Today only the RasterOps ColorBoard 264 does,
+  between Black & White, 4 Grays, 16 Colors and 256 Colors (kernel
+  patch 0222, register from MAME, unverified on the card), and only when
+  Mac OS left it at one of these. The desktop finds them by asking the
+  driver with FB_ACTIVATE_TEST, so another driver that learns to change
+  depth appears here with no change to the desktop.
+- **After a restart.** The card's primary init picks its mode from the
+  card's slot PRAM before Mac OS and Penguin start. Displays reads the
+  card's declaration ROM (`/sys/bus/nubus/devices/slot.N/rom`, kernel
+  patch 0221) for the mode sResources (0x80, 0x81, ...) and their depth at
+  the screen's size, and the Mac's PRAM (`/dev/nvram`) for the slot's
+  record: the board ID, then six bytes of the card's own. It uses the
+  byte that holds the mode the screen is in now, and only if exactly one
+  does: then it writes the byte the card's own driver last wrote. The
+  record is looked for at 0x46 + 8 x (slot - 9) and, if not there, at the
+  one place in PRAM that fits. Choosing such a depth writes that byte,
+  reads all of PRAM back (and puts the byte back if anything else
+  differs), and shows **Restart**. A depth that changes at once is
+  written there too, so the next start keeps it, as Monitors does.
+
+Neither route was tested on a real card. On the IIcx's ColorBoard 264 the
+PRAM byte is found only if RasterOps keeps the mode as one of the vendor
+bytes, and Mac OS may still switch to the depth saved in its System file
+(the `scrn` resource Monitors writes) after the card's primary init: then
+the screen comes up at that depth, and Monitors in Mac OS is the place to
+change it. Built-in video (no slot ROM), a card without a mode byte that
+fits, a kernel without patch 0221, or the console palette
+(`DESK_CONSOLE_PALETTE`) leave only the current depth, with the note "Set
+in Mac OS (Monitors) before Linux starts".
+
+**What a live change does.** The desktop stops direct drawing, keeps its
+picture (it draws in its own 8-bit palette numbers at every indexed
+depth: on the frame buffer itself at 256 colours, in a shadow below),
+switches, loads the palette for the new depth and repaints everything. A
+Mac in a window keeps running: below Thousands every Mac has 8-bit pixels
+and the desktop converts them, so its depth, its snapshot cache
+(`app-desk-8-ramN`) and its snapshots stay the same. A snapshot taken while the
+screen showed greys may hold a Mac in Grays; on a colour screen MacBox's
+check at the first idle (docs/desktop.md, "Displays") should set Colors
+again (from reading video_desk.cpp, not run). The desktop
+republishes `/run/desk/depth` for new Macs. Native programs that were
+already open keep the artwork they chose for the old depth until they
+are opened again. A change to or from Millions needs a restart: its rows
+and pixels are another layout.
+
+`desk.log` says what was found (`screen: slot B: mode 0x83 (8 bpp) in
+PRAM at 0x58; 5 modes in the ROM`, or why not) and every change.
+`make -C desktop test` checks the ROM and PRAM logic (`test_screenmode`,
+on synthetic ROMs from `tools/cards/mkdeclrom.py`).
+`python3 tools/desktop/screen-depth-test.py` runs the panel in QEMU's
+q800 with a synthetic ColorBoard 264 ROM on slot 9 and
+`video=macfb:depthtest`: 8 to 4 bpp at once, Millions for the next start,
+back to 8, with the PRAM byte checked each time (QEMU's card goes on
+showing 8 bits a pixel, so its screen is scrambled between). `fbcolors -d BPP`
+(as root, desk stopped) checks a depth change without the desktop.
+
+Later: with the card passed through to a MacBox (docs/nubus-passthrough.md)
+Mac OS's own driver and Monitors would set any mode the card has. That
+needs the card not to be Linux's screen, so it waits for a second screen.
+
 ## Network volumes
 
 Use Go > Connect to Server (Command-K) to open an SMB or AppleShare
@@ -1812,18 +1966,18 @@ addresses, login options, EtherTalk setup and limitations.
 
 ## Dock, Spaces and Window Overview
 
-By default the Dock is visible on an empty Space. Opening or restoring a
-window, including a Finder folder, hides it so windows can use the bottom
-of the screen. Closing or minimizing the last window brings it back. A
-MacBox with no visible windows leaves the Dock visible on an empty desktop.
+By default the Dock hides only when a window overlaps it: a window must
+cover a third of the Dock's height. Moving the window away, minimizing it
+or closing it brings the Dock back.
 
 In [Control Panels > Dock](control-panels.md#dock), choose to hide the
-Dock only when a window overlaps it, keep it visible, turn it off, or use
-the default behavior. Save stores the choice for your account. A window
-must cover a third of the Dock's height before it hides the Dock. With
-the Dock off, minimize animates to the Application menu, and the
-[Opening dialog](#the-opening-dialog) sits at the bottom of the screen
-instead of above the Dock.
+Dock whenever any window is open (a Finder folder included, so windows
+can use the bottom of the screen), keep it visible, turn it off, or keep
+the default. Save stores the choice for your account. With the any-window
+mode, a MacBox with no visible windows leaves the Dock visible on an
+empty desktop. With the Dock off, minimize animates to the Application
+menu, and the [Opening dialog](#the-opening-dialog) sits at the bottom
+of the screen instead of above the Dock.
 
 Move the pointer or drag an item to the bottom edge to reveal the Dock.
 With effects on, a hidden Dock slides up over about 150 ms and slides
@@ -1993,7 +2147,7 @@ in `/run/desk/desk.log` (`direct drawing offered ...`, `gave the screen
 back in N ms`). macbox logs `direct drawing on`.
 
 Speedometer 4.02 Graphics, visible, in Snow (SE/30 model, 1-bit, 16 MB,
-model time; the console Mac booted into its own Space):
+model time; the Bluebox booted into its own Space):
 
 | Build | Graphics | Test length | desk share | CPU |
 |---|---:|---:|---:|---:|
@@ -2017,18 +2171,18 @@ desk's 300 ms limit. Its window still updated after it went back to the
 desktop. On the 68040 the frame buffer mapping is uncached, so the
 Quadra's gain is still to be measured.
 
-##### The console Mac full screen at 1 bit (not working yet)
+##### The Bluebox full screen at 1 bit (not working yet)
 
 Round 5 of the 68030 work (December 2026) tried to make direct drawing the
-normal way for the console Mac on a 1-bit screen such as the SE/30's. On
-main this never happens: the console Mac's window is 504×298 (the screen
+normal way for the Bluebox on a 1-bit screen such as the SE/30's. On
+main this never happens: the Bluebox's window is 504×298 (the screen
 less the menu bar), Control-Command-F keeps that size, and a Space was
-granted only to a Mac with a close box, which the console Mac lacks. So
+granted only to a Mac with a close box, which the Bluebox lacks. So
 desk never offers it the frame buffer.
 
 The branch `desktop/fullscreen-direct` (not merged) adds three changes:
 
-- `/etc/macbox/console-space` (boot word `macspace`) lets the console Mac
+- `/etc/macbox/console-space` (boot word `macspace`) lets the Bluebox
   start full screen in a Space of its own (`/etc/macbox/no-console-space`
   turns it off).
 - desk rests while a Mac draws directly: its next look is 5 s away, with no
@@ -2036,7 +2190,7 @@ The branch `desktop/fullscreen-direct` (not merged) adds three changes:
 - desk tells a screen-sized Mac that it may draw directly at 1 bit
   (`DESK_WINDOW` `direct_bits`), and macbox sets the screen to 1 bit at the
   first Finder idle point (off: `/etc/macbox/no-direct-depth`). Without
-  this, the console Mac starts at its window's 8 bits, which never matches
+  this, the Bluebox starts at its window's 8 bits, which never matches
   the 1-bit frame buffer, so macbox refuses the offer (format).
 
 Speedometer 4.02 CPU, visible, in Snow (SE/30 model, 16 MB, model time):
@@ -2061,7 +2215,7 @@ not yet run); whether input still reaches macbox while it is frozen; and
 whether a change made since #87, when 1-bit direct drawing worked in Snow,
 breaks it together with `ShadowHold`: the tick-paced interrupt, the quiet
 input scan or the wait pace. Until this is fixed, do not combine
-`/etc/desk/direct-fb` with a console Mac set to 1 bit by hand in Monitors:
+`/etc/desk/direct-fb` with the Bluebox set to 1 bit by hand in Monitors:
 it is likely to freeze the same way.
 
 #### Sound in a MacBox Space
@@ -2106,14 +2260,27 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   mount crossings. A loose app at a volume root or in a general folder such
   as Downloads or Desktop brings only its own forks. Use a permanent local
   copy for larger folders and for programs that write beside themselves.
-* File > MacBox Settings controls RAM, depth, CPU priority and whether a shared app opens
-  in the main Finder Mac. Installed shortcuts use their private disk. A
+* File > MacBox Settings controls RAM, depth, CPU priority and whether an app opens
+  in the Bluebox (**Run in**). Installed shortcuts use their private disk. A
   private MacBox starts its application without the Finder. Check **Start
   with the Finder** for an application that needs the Finder (see
   [App Macs](app-macs.md#private-macs-without-the-finder)).
-* Installers named Install, Setup (including longer names containing those
-  words) and .sea files open as integrated windows on a private System 7
-  disk. The hidden main Mac starts alongside Finder on systems with at
+* Opening an installer (a name containing Install or Setup, or a .sea
+  file) first asks where it installs. **Own MacBox**, the default (Return),
+  runs it as below. **Bluebox** runs it in the Bluebox, onto the Bluebox's
+  disk, as on a real Mac: its extensions and control panels load for
+  every application in the Bluebox, and an installer that asks to restart
+  restarts the Bluebox and quits the applications in it. Copland watches
+  the Bluebox's catalog while it installs and adds a launcher to
+  Go > Applications for each new application. These launchers always open
+  in the Bluebox; Open in Own MacBox and MacBox Settings say so. The
+  watch ends a minute after the last new application appears, when the
+  Bluebox restarts, or after 30 minutes. Remove such an application the
+  classic way, inside the Bluebox. CD-ROMs and disk images still install
+  in a MacBox of their own, and so does every installer on a machine
+  without a Bluebox (12 MB or less).
+* Installers in their own MacBox open as integrated windows on a private
+  System 7 disk. The hidden Bluebox starts alongside Finder on systems with at
   least 25 MiB visible to Linux. On a Mac with 64 MB or more (56 MiB
   visible) and enough free memory and space in /run, desktop login also
   prepares a temporary, per-user snapshot for small installers (1 MiB

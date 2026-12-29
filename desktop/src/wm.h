@@ -75,8 +75,10 @@ typedef struct Win {
 	uint8_t audit_phase, audit_slice, misses, quiet, small_change, favor_foreground;
 	/* Quiet front Mac (wm.c): the Mac said it is busy (DESK_BUSY), the
 	 * last complete polls that changed a quarter of the window or more,
-	 * and whether the current interval is a quiet one. */
+	 * and whether the current interval is a quiet one; busy_ended is
+	 * when the Mac last reached an idle point after a busy spell. */
 	uint8_t mac_busy, big_changes, quiet_front;
+	uint32_t busy_ended;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 	/* Direct drawing (docs/desktop.md): the client has the frame buffer
 	 * under its screen. direct_fd is the server's end of the pipe the
@@ -102,6 +104,7 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK, CMD_MISSION, CMD_DOCK,
        CMD_RECENT_APPS, CMD_RECENT_DOCS, /* Apple menu submenus */
        CMD_BROWSER, /* Expedition (docs/expedition.md) */
+       CMD_NEW_BROWSER, /* File > New Window with an Expedition window in front: CMD_BROWSER (wm.c) */
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */,

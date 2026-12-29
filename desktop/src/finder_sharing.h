@@ -230,6 +230,8 @@ static void finder_context(View *v, struct desk_event e, int hit_index)
 			}
 			char path[FIND_PATH];
 			if (!bin && !path_of(v, i, path)) {
+				char where[FIND_PATH];
+				if (routable(v, i, where)) flags |= FC_ROUTE;
 				if (S_ISREG(i->st.st_mode) && application(path, &i->mac)) flags |= FC_APP;
 				else if (boot_candidate(path, i)) flags |= FC_BOOT;
 			}

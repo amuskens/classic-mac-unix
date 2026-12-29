@@ -65,6 +65,8 @@ Priority: **P1** ships in this PR, **P2** ships in this PR if time allows
 * **Back/Forward history** per window: Command-[ and Command-], plus
   Command-Down to open and Command-Up for parent (existing).
 * **Option-double-click / Command-Option-O** opens and closes the parent window.
+  On a Mac application they open it in the Bluebox instead (File > Open in
+  Bluebox; see [Sharing the Bluebox](control-panels.md#sharing-the-bluebox)).
 
 ### 3.2 Keyboard shortcuts (P1)
 Adopt macOS bindings. Changes from today are marked ★.

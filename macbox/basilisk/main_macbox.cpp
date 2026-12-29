@@ -251,6 +251,7 @@ extern void DeskBusy(void);
 extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);
 extern void DeskIdleAgain(void);
 static void note_idle_point(void);
+static inline void desk_busy_check(void);
 extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
 void MacboxWakeOnInput(void);
 extern bool SoundActive(void);
@@ -327,6 +328,16 @@ static void GestaltReportIdlePoint(M68kRegisters *r)
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
+	// Quiet front Mac (desk_busy.h): with the tick signal or the kernel's
+	// virtual interrupt the tick thread looks only once a second, so desk
+	// heard of a busy Mac 0.5 to 1.5 s after its last idle point, and a
+	// 5 s Speedometer CPU test on the Quadra 610 spent half its time under
+	// interactive polls. A computing Mac still makes EmulOps (75 a second
+	// there), so look here too: a few loads, and one message per busy
+	// spell (DeskBusy sends nothing once desk was told). Not at the idle
+	// point itself, which would send busy and idle again back to back.
+	if ((uint16)opcode != M68K_EMUL_OP_IDLE_TIME)
+		desk_busy_check();
 	// BlockMove is common even for small QuickDraw transfers. Avoid
 	// setting up the general EmulOp frame for this one leaf operation.
 	if (opcode == M68K_EMUL_OP_BLOCK_MOVE) {
@@ -726,6 +737,12 @@ static void note_idle_point(void)
 {
 	__atomic_store_n(&idle_heartbeat, desk_idle_stamp(tick_heartbeat), __ATOMIC_RELAXED);
 	DeskIdleAgain();
+}
+static inline void desk_busy_check(void)
+{
+	if (desk_busy_due(tick_heartbeat, __atomic_load_n(&idle_heartbeat, __ATOMIC_RELAXED),
+	                  __atomic_load_n(&nap_waiting, __ATOMIC_RELAXED) != 0))
+		DeskBusy();
 }
 
 // Linux/m68k syscall ABI. On this path the expected result is a timeout.
@@ -1257,6 +1274,9 @@ static void *tick_func(void *arg)
 
 // Trap statistics (reported on SIGUSR2)
 static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
+// SIG_IRQs that came back from a 68030 page fault or 68882 mid-instruction
+// frame and left the IRQ pending (sigirq_handler, buserr_frame.h)
+static volatile uint32 stat_irq_deferred;
 // SIGILLs (traps, EMUL_OPs, privileged instructions) taken with the virtual
 // interrupt mask at 0, i.e. by code that a virtual interrupt can interrupt,
 // and interrupts taken. ether_unix.cpp's receive gate uses them to see that
@@ -1408,6 +1428,20 @@ static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 	// kernel personality, for the next IPL drop or A-line trap.
 	if ((uint32)g[R_A7] >= RAMSize)
 		return;
+	// Nor on the way back from a 68030 page fault (format $A/$B) or a
+	// 68882 mid-instruction frame ($9): RTE continues the interrupted
+	// instruction there and ignores a new PC, which would leave the frame
+	// below on the Mac stack (buserr_frame.h). The kernel's virq declines
+	// those frames too; the next tick, trap or IPL drop takes the IRQ.
+	uint32 fv = ((ucontext_t *)uc)->__glibc_reserved1[mac_format_slot];
+	if (!macbox_frame_redirectable(fv)) {
+		if (++stat_irq_deferred == 1) {	// once, as evidence in the log
+			char msg[] = "macbox: interrupt on a format $? frame left pending (68030 page fault or 68882 busy)\n";
+			msg[31] = "0123456789ABCDEF"[(fv >> 12) & 15];
+			write(2, msg, sizeof msg - 1);
+		}
+		return;
+	}
 	uint32 a7 = g[R_A7];
 	a7 -= 2; WriteMacInt16(a7, 0x64);			// format 0, vector offset 0x64
 	a7 -= 4; WriteMacInt32(a7, g[R_PC]);
@@ -1880,8 +1914,8 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
-	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u\n",
-		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a));
+	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u irq-deferred %u\n",
+		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a), stat_irq_deferred);
 	write(2, buf, n);
 	write(2, "  recent traps (oldest first):", 30);
 	uint32 end = ring_pos;
@@ -2312,7 +2346,7 @@ int main(int argc, char **argv)
 	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
 	// the first Mac to start would take it: only a Mac that box-resolve
 	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
-	// macbox-local; never the console Mac, the installer or a Mac sized
+	// macbox-local; never the Bluebox, the installer or a Mac sized
 	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);
@@ -2441,6 +2475,13 @@ int main(int argc, char **argv)
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
+	// Test aid: MACBOX_MAC_CPU=3 tells the Mac it runs on a 68030 while
+	// the host is a 68040 (QEMU q800), so the ROM's and System's 030 paths
+	// can be run without a 68030. Host cache flushes stay the host's.
+	if (const char *mc = getenv("MACBOX_MAC_CPU"); mc && mc[0] >= '2' && mc[0] <= '4' && !mc[1]) {
+		CPUType = mc[0] - '0';
+		printf("macbox: MACBOX_MAC_CPU: the Mac is told it has a 680%d0\n", CPUType);
+	}
 	// FPUType: host_fpu_prepare (an FPU unless the host has none)
 	TwentyFourBitAddressing = false;
 	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0, FPU %s%s\n",

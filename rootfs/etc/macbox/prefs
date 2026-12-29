@@ -13,6 +13,10 @@ nosound false
 nogui true
 seriala none
 serialb none
+# A SCSI scanner (or printer) for the Mac: give a Mac SCSI ID (0-6) the
+# device's Linux node. Disks, CD drives and the DaynaPort are refused
+# (docs/scsi-passthrough.md). Find the node in dmesg ("scsi generic sgN").
+#scsi4 /dev/sg1
 # Ethernet through Basilisk's built-in user-mode NAT (no root setup):
 # Mac uses DHCP or 10.0.2.15 / gateway 10.0.2.2 / DNS 10.0.2.3.
 # Delete this line for no Ethernet.
@@ -26,7 +30,7 @@ ether slirp
 extfs ~/Mac
 bootdrive 0
 bootdriver 0
-# Sandbox (docs/sandbox.md). This is the console Mac, "main"; its XPRAM is
+# Sandbox (docs/sandbox.md). This is the Bluebox, "main"; its XPRAM is
 # in /var/lib/macbox/main/USER (%u = the user, %i = the instance), a folder
 # of the user's inside root's folders. "sandbox all" is the default: if this
 # kernel cannot apply a layer, the Mac does not start. "sandbox all

@@ -217,7 +217,7 @@ int main(void)
 
 	/* What a restricted connection may send at all. */
 	static const unsigned may[] = { DESK_NEW_WINDOW, DESK_DAMAGE, DESK_TITLE, DESK_DESTROY, DESK_EDIT,
-					DESK_CLIP_SET, DESK_CLIP_GET, DESK_RESTRICT };
+					DESK_MENU, DESK_CLIP_SET, DESK_CLIP_GET, DESK_RESTRICT };
 	int allowed = 0;
 	for (unsigned type = 0; type < 256; type++) {
 		int listed = 0;
@@ -226,6 +226,7 @@ int main(void)
 		if (!listed) CHECK(!desk_restrict_may(type), "a message that is not listed is refused");
 	}
 	CHECK(allowed == sizeof may / sizeof may[0], "the listed messages are allowed");
+	CHECK(desk_restrict_may(DESK_MENU), "its window's own menus are allowed (Expedition's File menu)");
 	CHECK(!desk_restrict_may(DESK_OPEN) && !desk_restrict_may(DESK_SHAPE) && !desk_restrict_may(DESK_PREVIEW) &&
 	      !desk_restrict_may(DESK_SELECT) && !desk_restrict_may(DESK_HELLO) && !desk_restrict_may(DESK_PALETTE) &&
 	      !desk_restrict_may(DESK_CLIP_WANT) && !desk_restrict_may(DESK_BOX_SETTINGS) && !desk_restrict_may(DESK_BOX_ROUTE) &&

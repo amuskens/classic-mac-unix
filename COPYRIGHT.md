@@ -26,7 +26,9 @@ Public License for more details.
 | `macbox/basilisk/font8x16.h` (glyphs from Linux `lib/fonts/font_8x16.c`) | GPL version 2 only | the Linux kernel authors |
 | `tools/speed/kflush-test.c` (a copy of `macos_flush_user_040()` from `patches/kernel/0100`) | GPL version 2 only (`GPL-2.0-only`), as the patch | Anders Muskens |
 | `tools/snowdrive/patches/` (patches to the Snow emulator) | the context lines are Snow's code, under the MIT licence; the changes are GPL version 2 or later | Thomas W. (Snow); Anders Muskens (the changes) |
+| `third_party/monocypher/` (Monocypher 4.0.2: Ed25519 for the update repository, docs/update-repo.md) | 2-clause BSD or CC0 1.0, at the user's choice; both compatible with the GPL version 2 | Loup Vaillant, Michael Savage, Fabio Scotoni and the Monocypher authors |
 | `desktop/src/finder_font_data.h` (derived from Liberation Sans) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/finder-sans.txt` |
+| `desktop/src/web_font_data.h` (Expedition Serif, Mono and Sans, derived from Liberation Serif, Mono and Sans 2.1.5) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/web-fonts.txt` |
 | `docs/branding/` (the Copland OS name, emblem, wordmark and desktop pictures) | not under the GPL: see [TRADEMARKS.md](TRADEMARKS.md) | Anders Muskens |
 
 Because MacBox contains GPL version 2-only material, MacBox as built is
@@ -36,6 +38,12 @@ this repository.
 
 The build downloads Linux, BusyBox and other programs. They keep their
 own licences.
+
+Some hardware facts come from other projects' source and are written
+down in our own words, with no code taken: the RasterOps ColorBoard 264
+register addresses in kernel patches 0220 and 0222 come from MAME's
+`src/devices/bus/nubus/nubus_cb264.cpp` (BSD-3-Clause, R. Belmont), as
+the patches say.
 
 ## Contributions
 

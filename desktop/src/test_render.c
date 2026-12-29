@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "rom_note.h"
 #include "launch_progress.h"
+#include "power_screen.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -189,6 +190,12 @@ static void check_consistent(const char *what)
 	free(before);
 }
 
+/* A chosen menu item blinks before its command runs (General Controls,
+ * Menu blinking); run the blink out. */
+static void blink_out(uint32_t *t)
+{
+	for (int i = 0; i < 7 && wm_timeout(*t) <= 42; i++) wm_tick(*t += 42);
+}
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 /* Rows of the Apple menu > Control Panels submenu opened at (205, 60). */
 static int panel_y(const char *name) { return 60 + 16 * wm_panel_row(name); }
@@ -1041,6 +1048,7 @@ static void test_paged_menu(const char *dir, uint32_t *clock)
 	move_to(x, up + 16, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(wm_front() == windows[11],
 	      "held arrow advances exactly one page before release");
 	for (int escape = 0; escape < 2; escape++) {
@@ -1179,7 +1187,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	const int chord = DESK_MOD_ALT | DESK_MOD_META;
 	uint8_t buf[160*90];
 	memset(buf, C_WHITE, sizeof buf);
-	Win *console = wm_create(160, 90, 60, 75, "Mac OS", DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *console = wm_create(160, 90, 60, 75, "Bluebox", DESK_WF_RAW | DESK_WF_NOCLOSE,
 	                         buf, 160, (struct Client *)12, WK_CLIENT);
 	Win *folder = wm_create(160, 90, 100, 110, "Home", DESK_WF_FINDER,
 	                        buf, 160, (struct Client *)13, WK_CLIENT);
@@ -1190,7 +1198,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	wm_key(28, 1, 0, 0, ++t);
 	wm_key(28, 1, 0, 0, ++t);
 	CHECK(!force_count && count_ev(dialog, DESK_EV_KEY, 28, 1) == 1,
-	      "empty Force Quit protects Finder dialogs, console Mac and snapshot jobs");
+	      "empty Force Quit protects Finder dialogs, Bluebox and snapshot jobs");
 	wm_key(28, 0, 0, 0, ++t);
 	Win *editor = wm_create(160, 90, 271, 126, "Editor", 0, buf, 160, (struct Client *)15, WK_CLIENT);
 	Win *second = wm_create(160, 90, 320, 175, "Second Window", 0, buf, 160, editor->cl, WK_CLIENT);
@@ -1414,6 +1422,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	shot(dir, "08o-recent-documents");
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 0 << 8 | 1) == 1,
 	      "a recent document goes to the Finder by kind, index and generation");
 	move_to(13, 10, &t);
@@ -1423,6 +1432,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	move_to(245, 76, &t);
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 1 << 8 | 0) == 1, "a recent application");
 	/* Submenus off: the row below Control Panels is a separator. */
 	CHECK(!panels_set_pref(P_SUBMENUS, 0) && !desk_prefs.v[P_SUBMENUS], "turn submenus off");
@@ -1946,11 +1956,12 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	wm_button(0, 0, ++t);
 	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
 	move_to(20, 40, &t);
-	/* The globe: the equator in the grid colour, the sea beside the
-	 * middle meridian. The tile rests seven pixels above the edge. */
+	/* The compass: a red north needle, white tail and blue dial.
+	 * The tile rests seven pixels above the edge. */
 	int top = H - 7 - 32, x0 = web_x - 16;
-	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
-	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	CHECK(pix[(top+13)*W + x0+20] == C_RED && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+19)*W + x0+20] == C_BLUE && pix[(top+16)*W + x0] == C_GRAY2,
+	      "Expedition compass in colour");
 	int saved_bits = gfx_screen_bits;
 	gfx_screen_bits = 1;
 	wm_redraw_all();
@@ -1958,8 +1969,8 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	for (int y = top; y < top+32; y++)
 		for (int x = x0; x < x0+32; x++)
 			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
-	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
-	      "Expedition globe in black and white");
+	CHECK(only_bw && pix[(top+13)*W + x0+20] == C_BLACK && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+7)*W + x0+16] == C_BLACK, "Expedition compass in black and white");
 	shot(dir, "12b-dock-expedition-1bit");
 	gfx_screen_bits = saved_bits;
 	wm_redraw_all();
@@ -2182,13 +2193,14 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	press_at(x+25,y+64,&t);
 	move_to(20,40,&t);
 	shot(dir,"08d-dock-settings");
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "visibility changes wait for Save");
 	press_at(x+288,y+189,&t);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "save any-window mode");
 	dock_prefs_init(502);
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "Dock preferences are per user, overlap by default");
 	dock_prefs_init(501);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "reload overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "reload any-window mode");
+	wm_set_dock_mode(DOCK_OVERLAP);
 	move_to(20,40,&t);
 	Win *w = wm_create(100,80,12,H-90,"Small",0,guest,W,NULL,WK_CLIENT);
 	CHECK(scr.pix[top] == C_BLACK, "window beside the Dock leaves it visible");
@@ -2339,7 +2351,7 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	CHECK(system->content.x0 == 80 && system->content.y0 == 80,
 	      "a smaller full-system Mac returns to a centered frame");
 	wm_destroy(system);
-	Win *mac = wm_create(320,210,140,130,"Mac OS",raw,guest,800,NULL,WK_CLIENT);
+	Win *mac = wm_create(320,210,140,130,"Bluebox",raw,guest,800,NULL,WK_CLIENT);
 	Rect saved = mac->content;
 	int x = saved.x0+28, y = saved.y0-11;
 	nev = 0;
@@ -2571,6 +2583,114 @@ static void pick_row(int title_x, int row, uint32_t *t)
 	wm_button(0, 0, ++*t);
 	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
 }
+/* A client's menu titled "File" goes into the desktop's File menu, its
+ * About item into the Apple menu; an Expedition window's File menu has
+ * the desktop's own New Window first (docs/sdk.md, "Menus"). */
+static void test_app_file_menu(const char *dir, Win *w, uint32_t *t)
+{
+	enum { FILE_X = 43, APPLE_X = 13 };
+	struct desk_menu f = {.h = {DESK_MENU, sizeof f, w->id}, .index = 1, .n = 5, .title = "File"};
+	f.items[0] = (struct desk_menu_item){"Save", 10, 'S', DESK_MI_ENABLED};
+	f.items[1] = (struct desk_menu_item){"Save As...", 11, 0, DESK_MI_ENABLED};
+	f.items[2] = (struct desk_menu_item){"-", 0, 0, 0};
+	f.items[3] = (struct desk_menu_item){"About Clock...", 12, 0, DESK_MI_ENABLED | DESK_MI_ABOUT};
+	f.items[4] = (struct desk_menu_item){"Dimmed", 13, 'D', 0};
+	wm_set_menu(w, &f);
+	CHECK(bar_ink_from(125) < 0, "a menu titled File takes no title of its own");
+	check_consistent("after a File menu");
+	/* Rows: Save, Save As..., -, Dimmed, -, Close Window, -, Quit. */
+	nev = 0;
+	move_to(FILE_X, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(FILE_X + 20, MENUBAR_H + 8, t);
+	shot(dir, "02d-app-file-menu");
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1, "the File menu's first row is the client's Save");
+	pick_row(FILE_X, 1, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 11, -1) == 1, "then its Save As...");
+	pick_row(FILE_X, 3, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 13, -1) && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 12, -1),
+	      "a dimmed File item sends nothing, and About is not in File");
+	int c0 = closes;
+	pick_row(FILE_X, 5, t);
+	CHECK(closes == c0 + 1, "Close Window follows the client's items and a separator");
+	pick_row(FILE_X, 7, t);
+	CHECK(closes == c0 + 2, "and Quit ends the menu");
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 2 && !count_ev(w, DESK_EV_KEY, 31, -1),
+	      "Command-S picks the File menu's Save once, and is not also a key");
+	/* The Apple menu: About Clock..., then About This Computer... */
+	int n0 = ncommands;
+	pick_row(APPLE_X, 0, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 12, -1) == 1 && ncommands == n0,
+	      "an About item heads the Apple menu and goes to the client");
+	pick_row(APPLE_X, 1, t);
+	CHECK(ncommands == n0 + 1 && commands[n0] == CMD_ABOUT, "About This Computer comes after it");
+	/* Command-N is the window's own unless it is Expedition's. */
+	n0 = ncommands;
+	wm_key(49, 1, 'n', DESK_MOD_META, ++*t);
+	wm_key(49, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(ncommands == n0 && count_ev(w, DESK_EV_KEY, 49, 1) == 1, "Command-N reaches a window that is not Expedition's");
+
+	/* An Expedition window: New Window first, started by the desktop. */
+	uint8_t *buf = calloc(200, 120);
+	Win *web = wm_create(200, 120, 60, 80, "A Page", DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, buf, 200, NULL, WK_CLIENT);
+	wm_select(web);
+	struct desk_menu g = f;
+	g.h.win = web->id;
+	g.items[4] = (struct desk_menu_item){"Mine", 14, 'N', DESK_MI_ENABLED};
+	wm_set_menu(web, &g);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(ncommands == n0 + 1 && commands[n0] == CMD_BROWSER && !count_ev(web, DESK_EV_MENU, -1, -1),
+	      "an Expedition window's File > New Window starts another Expedition");
+	pick_row(FILE_X, 1, t);
+	CHECK(count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1, "and its own items follow");
+	wm_key(49, 1, 'n', DESK_MOD_META, ++*t);
+	wm_key(49, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(ncommands == n0 + 2 && commands[n0 + 1] == CMD_BROWSER && !count_ev(web, DESK_EV_KEY, 49, -1) &&
+	      !count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 14, -1),
+	      "Command-N there is New Window, not the client's own item nor a key");
+	pick_row(FILE_X, 4, t);
+	CHECK(count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 14, -1) == 1, "the item that wanted Command-N still works from the menu");
+	check_consistent("Expedition's File menu");
+	/* Another native window in front: no New Window, no About. */
+	wm_destroy(web);
+	free(buf);
+	wm_select(w);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(ncommands == n0 && count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1,
+	      "with Expedition gone, the File menu is the front window's again");
+	/* The Finder in front: its own menus, none of the client's. */
+	uint8_t *fbuf = calloc(200, 120);
+	Win *fw = wm_create(200, 120, 80, 90, "Folder", DESK_WF_ZOOM | DESK_WF_FINDER, fbuf, 200, NULL, WK_CLIENT);
+	wm_select(fw);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(APPLE_X, 0, t);
+	pick_row(FILE_X, 0, t);
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(!count_ev(w, DESK_EV_MENU, -1, -1) && ncommands == n0 + 1 && commands[n0] == CMD_ABOUT &&
+	      count_ev(fw, DESK_EV_MENU, F_NEW_WINDOW, -1) == 1,
+	      "with the Finder in front, the Apple and File menus and keys are its own");
+	wm_destroy(fw);
+	free(fbuf);
+	wm_select(w);
+	f.n = 0;
+	wm_set_menu(w, &f);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(closes == c0 + 3, "without it, File is Close Window and Quit again");
+	check_consistent("after removing the File menu");
+}
+
 static void test_app_menus(const char *dir, Win *w, uint32_t *t)
 {
 	CHECK(bar_ink_from(125) < 0, "no application menu before the client sends one");
@@ -2627,6 +2747,7 @@ static void test_app_menus(const char *dir, Win *w, uint32_t *t)
 	wm_set_menu(w, &m);
 	CHECK(bar_ink_from(125) < 0, "n = 0 removes the menu");
 	check_consistent("after removing the menu");
+	test_app_file_menu(dir, w, t);
 	nev = 0;
 }
 
@@ -2651,6 +2772,65 @@ static void test_private_update(void)
 	wm_private_panel(NULL, (Rect){0});
 }
 
+/* Shut Down and Restart (power_screen.h): black and white on a 512x342
+ * 1-bit screen; the pole's step changes nothing outside the bar; as a
+ * full-screen private panel it covers everything, with no pattern. */
+static int power_restart, power_step;
+static void power_test_panel(Surface *s) { power_draw(s, power_restart, power_step); }
+static void test_power_screen(const char *dir)
+{
+	int bits = gfx_screen_bits;
+	gfx_screen_bits = 1;
+	enum { PW = 512, PH = 342 };
+	static uint8_t a[PW * PH], b[PW * PH], part[POWER_BAR_W * POWER_BAR_H];
+	Surface s;
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 0);
+	/* (the emblem's grays are the 1-bit display's dithers, as at startup) */
+	Rect emblem = rect_make((PW - 64) / 2, PH / 2 - 113, 66, 67);
+	int other = 0, black = 0;
+	for (int i = 0; i < PW * PH; i++) {
+		other += a[i] != C_WHITE && a[i] != C_BLACK && !rect_contains(emblem, i % PW, i / PW);
+		black += a[i] == C_BLACK;
+	}
+	CHECK(!other, "the shutdown screen is black and white outside the emblem (%d other pixels)", other);
+	CHECK(black > 500, "the shutdown screen shows its text and pole");
+	Rect bar = power_bar(PW, PH);
+	CHECK(bar.y1 < PH && bar.x0 >= 0, "the pole fits a 512x342 screen");
+	CHECK(gfx_text_width(power_text(0), 1) < PW && gfx_text_width(power_text(1), 1) < PW,
+	      "the shutdown text fits a 512x342 screen");
+	/* the next step drawn as wm_private_update does: the bar alone, in a
+	 * buffer of its size */
+	memcpy(b, a, sizeof b);
+	surface_init(&s, part - bar.y0 * POWER_BAR_W - bar.x0, PW, PH, POWER_BAR_W);
+	s.clip = bar;
+	power_draw(&s, 0, 1);
+	for (int y = 0; y < POWER_BAR_H; y++)
+		memcpy(b + (bar.y0 + y) * PW + bar.x0, part + y * POWER_BAR_W, POWER_BAR_W);
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 1);
+	CHECK(!memcmp(a, b, sizeof a), "a pole step repaints only the bar, and the same pixels");
+	power_draw(&s, 0, 2);
+	CHECK(memcmp(a, b, sizeof a), "the pole moves");
+	gfx_screen_bits = bits;
+
+	power_restart = 1;
+	power_step = 0;
+	wm_private_panel(power_test_panel, rect_make(0, 0, scr.w, scr.h));
+	static uint8_t want[800 * 600];
+	surface_init(&s, want, scr.w, scr.h, scr.w);
+	power_draw(&s, 1, 0);
+	/* (but for the pointer, drawn over it) */
+	Rect pointer = rect_make(wm_ptr_x - 20, wm_ptr_y - 20, 40, 40);
+	int wrong = 0;
+	for (int y = 0; y < scr.h; y++)
+		for (int x = 0; x < scr.w; x++)
+			wrong += scr.pix[y * scr.stride + x] != want[y * scr.w + x] && !rect_contains(pointer, x, y);
+	CHECK(!wrong && scr.w <= 800 && scr.h <= 600, "the restart screen covers the whole screen (%d pixels differ)", wrong);
+	shot(dir, "power_restart");
+	wm_private_panel(NULL, (Rect){0});
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2660,6 +2840,8 @@ int main(int argc, char **argv)
 	palette_init();
 	test_buttons();
 	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "the Dock hides by default when a window overlaps it");
+	wm_set_dock_mode(DOCK_WINDOWS);	/* older checks expect hiding for any window */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
@@ -2706,6 +2888,7 @@ int main(int argc, char **argv)
 		free(one);
 	}
 	test_private_update();
+	test_power_screen(dir);
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};
@@ -2783,6 +2966,7 @@ int main(int argc, char **argv)
 	move_to(55, 60, &t);
 	shot(dir, "02a-native-quit");
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(closes == 1 && closed_win == clock, "File > Quit closes the native window");
 	wm_key(16, 1, 'q', DESK_MOD_META, ++t);
 	wm_key(16, 0, 0, DESK_MOD_META, ++t);
@@ -2802,6 +2986,7 @@ int main(int argc, char **argv)
 	clock->edit_mask = DESK_EDIT_ALL | DESK_EDIT_COPY | DESK_EDIT_PASTE;
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 76, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "native Edit > Copy follows the selection");
 	wm_key(47, 1, 'v', DESK_MOD_META, ++t);
 	CHECK(!count_ev(clock, DESK_EV_MENU, F_PASTE, -1), "empty text disables Paste");
@@ -2819,6 +3004,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "stale Copy rechecked at dispatch");
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 156, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
 	test_app_menus(dir, clock, &t);
 	have_text = ncommands = nev = 0;
@@ -2826,7 +3012,7 @@ int main(int argc, char **argv)
 	check_consistent("after native Quit");
 	int MW = 320, MH = 240;
 	uint8_t *mbuf = calloc(MW, MH);
-	Win *mac = wm_create(MW, MH, 420, 200, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *mac = wm_create(MW, MH, 420, 200, "Bluebox", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
 			     mbuf, MW, NULL, WK_CLIENT);
 	CHECK(wm_front() == mac, "new window is in front");
 	/* the "Mac" draws: gray desktop and a menu bar, inverted palette order */
@@ -2845,7 +3031,8 @@ int main(int argc, char **argv)
 	wm_button(0, 1, t += 16);
 	move_to(40, 20 + 8, &t);
 	shot(dir, "03-menu");
-	wm_effects = 1;
+	/* The chosen item blinks also with effects off (low-overhead Macs). */
+	CHECK(!wm_effects, "menu flash checked with effects off");
 	uint8_t selected = pix[27*W+5];
 	wm_button(0, 0, t += 16);
 	for (int k = 0; k < 4; k++) {
@@ -2853,7 +3040,6 @@ int main(int argc, char **argv)
 		CHECK(wm_timeout(t) <= 42, "menu repaint scheduled");
 		wm_tick(t += 42);
 	}
-	wm_effects = 0;
 	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
@@ -3005,6 +3191,22 @@ int main(int argc, char **argv)
 	wm_mac_busy(mac, 0, t);
 	CHECK(mac->next_poll == mac->poll_earliest && (int32_t)(mac->next_poll - t) < 100,
 	      "an idle Mac is polled again at once (%d)", (int)(mac->next_poll - t));
+	/* ... and the polls stay quiet for QUIET_FRONT_HOLD after it (the
+	 * clock is not moved on: later tests depend on its phase) */
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t >= 1000,
+	      "an idle point inside a computation keeps the polls quiet (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1200;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t <= 300,
+	      "a quiet poll near the end of the hold waits only for its end (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1500;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000,
+	      "1.5 s after the idle point an idle Mac has its usual polls");
 	wm_mac_busy(mac, 1, t);
 	mac->next_poll = 0;
 	wm_tick(t += 100);
@@ -3014,6 +3216,15 @@ int main(int argc, char **argv)
 	CHECK(!mac->next_poll || (int32_t)(mac->next_poll - t) <= 17, "pointer motion overrides a quiet poll");
 	wm_tick(t += 20);
 	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "recent input polls at the usual rate");
+	/* the key that starts a computation: quiet again 0.7 s after it */
+	mac->last_input = t - 400;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front, "half a second after input keeps the usual polls");
+	mac->last_input = t - 800;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "a busy Mac is polled quietly 0.7 s after the key that started it");
 	/* animation: two polls in a row that change much of the window */
 	mac->last_input = t - 3000;
 	for (int i = 0; i < 3; i++) {
@@ -3094,6 +3305,7 @@ int main(int argc, char **argv)
 	move_to(scr.w - 60, 20 + k2 * 16 + 8, &t);
 	shot(dir, "07-windowmenu");
 	wm_button(0, 0, t += 16);
+	blink_out(&t);
 	CHECK(wm_front() == mac2, "window list brought \"second\" to the front");
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1, "the Mac that lost the front got the key-up");
 	CHECK(count_ev(mac3, DESK_EV_DEACTIVATE, -1, -1) == 1 && count_ev(mac2, DESK_EV_ACTIVATE, -1, -1) == 1,
@@ -3448,6 +3660,7 @@ int main(int argc, char **argv)
 			wm_redraw_all();
 		}
 		wm_button(0, 0, ++t);
+		blink_out(&t);
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
 	}
 	free(native_menu);
@@ -3457,6 +3670,7 @@ int main(int argc, char **argv)
 	move_to(205, 60, &t);
 	move_to(245, panel_y("Startup Disk"), &t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
 	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
@@ -3467,6 +3681,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Mission Control"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
@@ -3478,6 +3693,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Dock"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");

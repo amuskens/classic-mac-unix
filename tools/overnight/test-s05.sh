@@ -32,6 +32,7 @@ check "q610 no RAM caps" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND_CONSOLE_
 check "q610 idle prepare allowed" '[ "$(v /t/q/run/copland/macbox.env COPLAND_IDLE_PREPARE)" = 1 ]'
 check "q610 no grey override" '[ ! -s /t/q/run/copland/desk.env ]'
 check "q610 several Macs at once" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND_MACS_MAX)" ]'
+check "q610 tier normal, no swap file, indexer not paused" '[ "$(v /t/q/run/copland/macbox.env COPLAND_MEM_TIER)" = normal ] && [ "$(v /t/q/run/copland/macbox.env COPLAND_SWAP_MB)" = 0 ] && [ "$(v /t/q/run/copland/macbox.env COPLAND_INDEX_PAUSE)" = 0 ]'
 check "q610 hostname" '[ "$(cat /t/q/etc/hostname)" = q610-a ]'
 check "first boot clears Wi-Fi profiles" '[ ! -e /t/q/etc/bluescsi-wifi/0-0-4-0 ]'
 check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ]'
@@ -52,7 +53,7 @@ check "second boot keeps a chosen hostname" '[ "$(cat /t/q/etc/hostname)" = mine
 mk /t/c "Centris 610" 68040 68040 20 8 640x480 DAFB b
 COPLAND_TEST_ROOT=/t/c sh /S05 > /dev/null 2>&1
 check "Centris 610 ROM counts as q610" '[ "$(v /t/c/run/copland/machine CLASS)" = q610 ]'
-check "20 MB: console Mac 4 MB, app Macs 2 MB" '[ "$(v /t/c/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/c/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ]'
+check "20 MB: Bluebox 4 MB, app Macs 2 MB" '[ "$(v /t/c/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/c/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ]'
 
 mk /t/i "IIcx" 68030 68882 32 8 640x480 "Toby" c
 COPLAND_TEST_ROOT=/t/i sh /S05 > /dev/null 2>&1
@@ -69,16 +70,17 @@ check "keep-wifi keeps profiles" '[ -e /t/d/etc/bluescsi-wifi/0-0-4-0 ]'
 
 mk /t/s "PowerBook Duo 230" 68030 none 8 1 640x400 "GSC" e
 COPLAND_TEST_ROOT=/t/s sh /S05 > /dev/null 2>&1
-check "8 MB: no console Mac" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
+check "8 MB: no Bluebox" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
 check "1-bit Duo: no grey override" '! grep -q DESK_GRAYSCALE /t/s/run/copland/desk.env'
 
 # The owner's Macs (2026-12-21): a 12 MB Duo 230 has about 8 MB of
 # MemTotal, a 20 MB IIcx about 16 MB (3.5 to 4 MB go to the kernel)
 mk /t/d12 "PowerBook Duo 230" 68030 none 9 4 640x400 "GSC" h
 COPLAND_TEST_ROOT=/t/d12 sh /S05 > /dev/null 2>&1
-check "12 MB Duo: no console Mac, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "12 MB Duo: no Bluebox, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "12 MB Duo: no Finder indexer" 'grep -qx DESK_NO_INDEX=1 /t/d12/run/copland/desk.env'
 check "12 MB Duo: no print service or AppleTalk printers" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 0 ]'
+check "12 MB Duo: tier tiny, 16 MB of swap, 768 KB kept for the desktop" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MEM_TIER)" = tiny ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_SWAP_MB)" = 16 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MEM_RESERVE)" = 768 ]'
 check "12 MB Duo: 16 greys on the GSC panel" 'grep -qx DESK_GRAYSCALE=1 /t/d12/run/copland/desk.env'
 check "12 MB Duo: screen recorded" '[ "$(v /t/d12/run/copland/machine FB)" = 640x400 ] && [ "$(v /t/d12/run/copland/machine FB_BPP)" = 4 ] && [ "$(v /t/d12/run/copland/machine FB_NAME)" = GSC ]'
 mk /t/dk "PowerBook Duo 230" 68030 none 9 8 640x480 "Generic NuBus" k
@@ -89,10 +91,15 @@ COPLAND_TEST_ROOT=/t/dg sh /S05 > /dev/null 2>&1
 check "Duo, MiniDock monitor that macfb calls GSC: no grey override" '! grep -q DESK_GRAYSCALE /t/dg/run/copland/desk.env'
 mk /t/i20 "IIcx" 68030 68882 17 16 640x480 "Generic NuBus" m
 COPLAND_TEST_ROOT=/t/i20 sh /S05 > /dev/null 2>&1
-check "20 MB IIcx: console Mac 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "20 MB IIcx: Bluebox 4 MB, app Macs 2 MB, two at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 2 ]'
+check "20 MB IIcx: tier small, 16 MB of swap, indexer paused while a Mac starts" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MEM_TIER)" = small ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_SWAP_MB)" = 16 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_INDEX_PAUSE)" = 1 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MEM_RESERVE)" = 1024 ]'
 check "20 MB IIcx: Finder indexer kept" '! grep -q DESK_NO_INDEX /t/i20/run/copland/desk.env'
 check "20 MB IIcx: print services kept" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 1 ]'
 check "20 MB IIcx: Thousands on the TrueColor 24 recorded" '[ "$(v /t/i20/run/copland/machine FB_BPP)" = 16 ] && [ "$(v /t/i20/run/copland/machine FB_NAME)" = Generic_NuBus ]'
+# A 16 MB SE/30 has about 12 MB of MemTotal (Snow: 12392 KB): tier tiny
+mk /t/se16 "SE/30" 68030 68882 13 1 512x342 "SE/30" o
+COPLAND_TEST_ROOT=/t/se16 sh /S05 > /dev/null 2>&1
+check "16 MB SE/30: tier tiny, one 2 MB app Mac, no Bluebox" '[ "$(v /t/se16/run/copland/macbox.env COPLAND_MEM_TIER)" = tiny ] && [ "$(v /t/se16/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ] && [ "$(v /t/se16/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/se16/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
 mk /t/i32 "IIcx" 68030 68882 17 32 640x480 "Generic NuBus" n
 COPLAND_TEST_ROOT=/t/i32 sh /S05 > /dev/null 2>&1
 check "20 MB IIcx: Millions recorded" '[ "$(v /t/i32/run/copland/machine FB_BPP)" = 32 ] && [ "$(v /t/i32/run/copland/machine FB)" = 640x480 ]'

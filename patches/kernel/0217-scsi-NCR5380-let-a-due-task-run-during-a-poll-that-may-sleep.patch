@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: [PATCH] scsi: NCR5380: let a due task run during a poll that may
+ sleep
+
+On a Mac with an NCR 5380 (the IIcx, SE/30 and other Mac IIs, the Duo)
+mac_scsi drives every SCSI command from its work item, and waits for
+each phase of a command in NCR5380_poll_politely2(). The wait spins on
+the chip for poll_loops reads, calibrated to about 5 ms, before it
+starts to sleep a jiffy at a time. A BlueSCSI answers a disk read or a
+DaynaPORT (Wi-Fi) poll after an SD card or Wi-Fi chip access, so the
+spin often runs for milliseconds per command. m68k has no kernel
+preemption, so during the spin nothing else runs: on an idle IIcx
+desktop with BlueSCSI Wi-Fi and the file indexer, the
+"kworker/u4:1-ncr5380_0" worker was among the top tasks and the
+pointer stuttered.
+
+Where sleeping is allowed (wait not 0, so the host lock is not held:
+the existing code already sleeps there after the spin) call
+cond_resched() every 16 reads of the spin. A task that is due, such as
+the desktop server woken by an ADB interrupt, runs at once; with
+nothing due the spin goes on as before, so the disk keeps its speed.
+After the sleeping loop the registers are read once more, since time
+given to another task may have run past the deadline.
+
+The spin itself costs the same CPU time: only the latency for other
+tasks changes. Waits with interrupts off (wait 0: PIO bytes,
+pseudo-DMA DRQ) are unchanged.
+
+mac_scsi.poll_yield=0 on the command line, or 0 in
+/sys/module/mac_scsi/parameters/poll_yield, spins as before.
+
+---
+diff --git a/drivers/scsi/NCR5380.c b/drivers/scsi/NCR5380.c
+--- a/drivers/scsi/NCR5380.c
++++ b/drivers/scsi/NCR5380.c
+@@ -131,6 +131,16 @@
+ static unsigned int disconnect_mask = ~0;
+ module_param(disconnect_mask, int, 0444);
+ 
++/*
++ * Let another task run during the busy-wait of a poll that may sleep.
++ * Without kernel preemption (every m68k kernel) the worker otherwise
++ * keeps the CPU for the whole spin, about 5 ms, on each wait for a slow
++ * target. 0 spins as before.
++ */
++static bool poll_yield = true;
++module_param(poll_yield, bool, 0644);
++MODULE_PARM_DESC(poll_yield, "Yield the CPU while polling where sleeping is allowed (default 1)");
++
+ static int do_abort(struct Scsi_Host *, unsigned int);
+ static void do_reset(struct Scsi_Host *);
+ static void bus_reset_cleanup(struct Scsi_Host *);
+@@ -198,6 +208,10 @@
+  * Polls the chip in a reasonably efficient manner waiting for an
+  * event to occur. After a short quick poll we begin to yield the CPU
+  * (if possible). In irq contexts the time-out is arbitrarily limited.
++ *
++ * Where sleeping is allowed (@wait not 0) the quick poll also lets a
++ * task that is due run (poll_yield): without kernel preemption the
++ * poll otherwise holds the CPU for its whole length.
+  *
+  * Returns 0 if either or both event(s) occurred otherwise -ETIMEDOUT.
+  */
+@@ -209,6 +223,7 @@
+ {
+ 	unsigned long n = hostdata->poll_loops;
+ 	unsigned long deadline = jiffies + wait;
++	bool yield = wait && poll_yield;
+ 
+ 	do {
+ 		if ((NCR5380_read(reg1) & bit1) == val1)
+@@ -216,6 +231,8 @@
+ 		if ((NCR5380_read(reg2) & bit2) == val2)
+ 			return 0;
+ 		cpu_relax();
++		if (yield && !(n & 15))
++			cond_resched();
+ 	} while (n--);
+ 
+ 	if (!wait)
+@@ -230,6 +247,11 @@
+ 			return 0;
+ 	}
+ 
++	/* Another task may have run past the deadline during the quick poll */
++	if (yield && ((NCR5380_read(reg1) & bit1) == val1 ||
++	              (NCR5380_read(reg2) & bit2) == val2))
++		return 0;
++
+ 	return -ETIMEDOUT;
+ }
+ 

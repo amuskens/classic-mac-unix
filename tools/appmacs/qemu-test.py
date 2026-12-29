@@ -5,13 +5,13 @@
   python3 tools/appmacs/qemu-test.py [--out out/appmacs-test]
 
 One q800 boot with a root shell on the serial console ("rootshell"; no
-console Mac). sda is a 1 MB stand-in for the console Mac's disk, sdb the
+Bluebox). sda is a 1 MB stand-in for the Bluebox's disk, sdb the
 app base disk (out/appbase.dsk: System 7.5.3 with SimpleText in the System
 Folder) through a qcow2 overlay. Everything runs as user mac through
 "doas -n /usr/sbin/macbox-app", as documented. Checks:
 
   1. refusals: bad names, unknown apps, root without doas, profiles that
-     set instance, name the console Mac's disk or can be written by
+     set instance, name the Bluebox's disk or can be written by
      others, --screen for someone who is not on the console, a launch
      folder that is a link or belongs to another uid
   2. first launch on the screen (--screen --fg): a cold boot with the
@@ -195,7 +195,7 @@ try:
     note("== bad profiles, --screen off the console:\n" + out)
     step("profiles that set instance, use the console disk, are writable or name a user's disk: refused; "
          "--screen only for the console's user",
-         out.count("rc=1") == 5 and "must not set instance" in out and "console Mac's disk" in out
+         out.count("rc=1") == 5 and "must not set instance" in out and "Bluebox's disk" in out
          and "can be written by others" in out and "must belong to root" in out and "only the user logged in on the console" in out)
 
     out = sh(f"mkdir -p {TOP}/launch {TOP}/snap && ln -s /etc {TOP}/launch/SimpleText-1 && ls -l {TOP}/launch")

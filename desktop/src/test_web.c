@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include "finder.h"
 #include "web.h"
+#include "web_css.h"
 #include "web_confine.h"
 #include "web_local.h"
 
@@ -1981,7 +1982,7 @@ static void test_view(const char *pages, const char *pics)
 	CHECK(web.loading && !strcmp(web.req.url, "http://example.org/y") && web.req.at == 1, "a page that was not kept is fetched again: %s", web.req.url);
 	flags = web_page(&web, "http://example.org/y", "text/plain", strdup("plain"), 5, 0);
 	CHECK(web.hist_at == 1 && web.hist_n == 4 && web.doc.kind == 2, "it takes its old place");
-	flags = click(130, 12);	/* Home */
+	flags = click(109, 12);	/* Home */
 	CHECK(!(flags & WEB_GO) && web.hist_n == 3 && web.hist_at == 2 && !strcmp(web.url, "about:home"), "Home: %d entries", web.hist_n);
 
 	/* A page that only sends the reader on. */
@@ -2227,6 +2228,70 @@ static int as_drawn(void)
 	memcpy(now, pix, sizeof pix);
 	web_draw(&web, &surf);
 	return !memcmp(now, pix, sizeof pix);
+}
+
+/* Drive the icon toolbar through the same partial redraw path as the app. */
+static void test_toolbar(void)
+{
+	int saved_bits = gfx_screen_bits;
+	static uint8_t resting[sizeof pix];
+	for (int mono = 0; mono < 2; mono++) {
+		gfx_screen_bits = mono ? 1 : 8;
+		surface_init(&surf, pix, W, H, SW);
+		web_init(&web, 2 << 20);
+		web_resize(&web, W, H);
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-disabled-mono" : "toolbar-disabled");
+		CHECK(!present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0) && !web.pressed,
+		      "disabled Back cannot be pressed");
+		CHECK(!present(DESK_EV_MOUSE_DOWN, 49, 12, 0, 0, 0) && !web.pressed,
+		      "disabled Forward cannot be pressed");
+		web_open(&web, "https://example.org/one");
+		web_page(&web, "https://example.org/one", "text/plain", strdup("one"), 3, 0);
+		web_open(&web, "https://example.org/two");
+		web_page(&web, "https://example.org/two", "text/plain", strdup("two"), 3, 0);
+		CHECK(click(19, 12) & WEB_TITLE && !strcmp(web.url, "https://example.org/one"), "Back icon navigates");
+		CHECK(click(49, 12) & WEB_TITLE && !strcmp(web.url, "https://example.org/two"), "Forward icon navigates");
+		click(19, 12);
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-normal-mono" : "toolbar-normal");
+		memcpy(resting, pix, sizeof pix);
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		CHECK(web.pressed && web.press_in && memcmp(resting, pix, sizeof pix) && as_drawn(),
+		      "pressed toolbar artwork repaints consistently");
+		shot(mono ? "toolbar-pressed-mono" : "toolbar-pressed");
+		present(DESK_EV_MOUSE_MOVE, 200, 50, 0, 0, 0);
+		CHECK(!web.press_in && !memcmp(resting, pix, sizeof pix), "dragging out restores the raised button");
+		present(DESK_EV_MOUSE_MOVE, 19, 12, 0, 0, 0);
+		CHECK(web.press_in && as_drawn(), "dragging back in depresses the same button");
+		present(DESK_EV_MOUSE_UP, 109, 12, 0, 0, 0);
+		CHECK(!web.pressed && !strcmp(web.url, "https://example.org/one") && as_drawn(),
+		      "release over another button cancels without navigating");
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		send(DESK_EV_MOUSE_UP, 19, 12, 0, 0, DESK_CANCEL, 0);
+		CHECK(!web.pressed && !strcmp(web.url, "https://example.org/one"), "cancelled press does not navigate");
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		present(DESK_EV_DEACTIVATE, 0, 0, 0, 0, 0);
+		CHECK(!web.pressed && as_drawn(), "deactivation releases the toolbar");
+		CHECK(click(79, 12) & WEB_GO && web.loading, "Reload icon starts a request");
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-stop-mono" : "toolbar-stop");
+		if (mono) {
+			int bw = 1;
+			for (int y = 0; y < WEB_TOOLBAR_H; y++)
+				for (int x = 0; x < W; x++)
+					if (pix[y*SW+x] != C_BLACK && pix[y*SW+x] != C_WHITE) bw = 0;
+			CHECK(bw, "one-bit toolbar contains only black and white");
+		}
+		CHECK(click(79, 12) & WEB_STOP, "same button stops the request while loading");
+		web_stopped(&web);
+		web_draw(&web, &surf);
+		CHECK(!web.loading && click(109, 12) & WEB_TITLE && !strcmp(web.url, "about:home"), "Home icon navigates");
+		present(DESK_EV_MOUSE_DOWN, 140, 12, 0, 0, 0);
+		CHECK(web.focus == -1, "the expanded address field accepts clicks");
+		web_close(&web);
+	}
+	gfx_screen_bits = saved_bits;
 }
 
 /* Is every piece of text in view drawn inverted in `on` against `off`? */
@@ -3074,6 +3139,229 @@ static void test_start_order(void)
 	web_close(&web);
 }
 
+/* Expedition's File menu items (web_app.c sends them, the desktop puts
+ * them in its File menu and About in the Apple menu): each pick does what
+ * its key does, once; Save As is a field of its own with rules for the
+ * name; about:expedition is Expedition's own page. */
+static int menu(int item)
+{
+	struct desk_event e = { .kind = DESK_EV_MENU, .code = DESK_MENU_APP + item };
+	Rect damage;
+	return web_event(&web, &surf, &e, &damage);
+}
+static int save_name_ok(const char *typed, char *out, size_t size)
+{
+	snprintf(web.save_as, sizeof web.save_as, "%s", typed);
+	return web_save_as_name(&web, out, size);
+}
+static void test_menus(void)
+{
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	char name[WEB_SAVE_NAME];
+	/* a page to save */
+	char *page = strdup("<title>Quay</title><p>The quay.");
+	web_open(&web, "http://example.test/dir/quay.html");
+	web_page(&web, "http://example.test/dir/quay.html", "text/html", page, strlen(page), 0);
+	int flags = menu(WEB_MENU_LOCATION);
+	CHECK(flags & WEB_REDRAW && web.focus == -1 && web.select_all, "Open Location... is Command-L: the address, chosen");
+	key(1, 0);
+	CHECK((menu(WEB_MENU_SAVE) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "Save is Command-S");
+	CHECK((key(31, DESK_MOD_META) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "and Command-S still saves from the keyboard");
+	/* Save As: the field, with the name Save would use */
+	flags = menu(WEB_MENU_SAVE_AS);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3 && !strcmp(web.save_as, "quay.html") &&
+	      strstr(web.status, "Downloads/Expedition"), "Save As... opens a name field with Save's name: %s", web.save_as);
+	web_draw(&web, &surf);
+	shot("30-save-as");
+	CHECK(!(type("x") & (WEB_SAVE | WEB_SAVE_AS)) && !strcmp(web.save_as, "quay.htmlx"), "typing edits the name, saves nothing");
+	flags = key(14, 0);	/* Backspace */
+	flags = key(28, 0);	/* Return */
+	CHECK(flags & WEB_SAVE_AS && web.focus == -3, "Return asks to save under the name; the field stays until it is saved");
+	CHECK(web_save_as_name(&web, name, sizeof name) && !strcmp(name, "quay.html"), "under the name typed: %s", name);
+	web_saved_as(&web);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "once saved the address is back");
+	/* the rules for a name */
+	CHECK(!save_name_ok("", name, sizeof name) && strstr(web.status, "Type a name"), "an empty name is refused");
+	CHECK(!save_name_ok("   ", name, sizeof name), "and one of spaces");
+	CHECK(!save_name_ok("../x", name, sizeof name) && strstr(web.status, "/"), "a name with a / is refused");
+	CHECK(!save_name_ok("a/b", name, sizeof name), "anywhere in it");
+	CHECK(!save_name_ok(".profile", name, sizeof name) && strstr(web.status, "hidden"), "a hidden name is refused");
+	CHECK(!save_name_ok("..", name, sizeof name), "and so are . and ..");
+	CHECK(!save_name_ok("a\tb", name, sizeof name), "and control characters");
+	CHECK(save_name_ok("My page.html", name, sizeof name) && !strcmp(name, "My page.html"), "a plain name is taken as it is");
+	CHECK(save_name_ok("Caf\x8e", name, sizeof name) && !strcmp(name, "Caf\xc3\xa9"), "MacRoman becomes UTF-8: %s", name);
+	char small[4];
+	CHECK(!save_name_ok("abcdef", small, sizeof small), "a name too long for the buffer is refused");
+	/* Escape cancels, Shift-Command-S opens it too */
+	flags = key(31, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3, "Shift-Command-S is Save As");
+	key(1, 0);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "Esc cancels Save As");
+	/* a Save As field and a dot at the start: Return refuses, the field stays */
+	menu(WEB_MENU_SAVE_AS);
+	snprintf(web.save_as, sizeof web.save_as, ".x");
+	flags = key(28, 0);
+	CHECK(!(flags & WEB_SAVE_AS) && web.focus == -3 && strstr(web.status, "hidden"), "Return with a refused name says why and stays");
+	key(1, 0);
+	/* About */
+	flags = menu(WEB_MENU_ABOUT);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, WEB_ABOUT_PAGE) && has(&web.doc, "no JavaScript") && has(&web.doc, "confined") &&
+	      has(&web.doc, "libcurl " WEB_LIBCURL) && has(&web.doc, "Mbed TLS " WEB_MBEDTLS) && has(&web.doc, "zlib " WEB_ZLIB) &&
+	      has(&web.doc, "version 2 or later"), "About Expedition shows about:expedition");
+	CHECK(!strcmp(web_title(&web), "About Expedition"), "titled About Expedition: %s", web_title(&web));
+	CHECK(link_named("file:///usr/share/doc/curl/COPYING") >= 0, "with the licences in /usr/share/doc");
+	web_draw(&web, &surf);
+	shot("31-about");
+	/* a page from the network may link to it: it only shows itself */
+	page = strdup("<a href=\"about:expedition\">about</a>");
+	web_open(&web, "http://evil.test/");
+	web_page(&web, "http://evil.test/", "text/html", page, strlen(page), 0);
+	flags = web_open(&web, "about:expedition");
+	CHECK(!(flags & (WEB_GO | WEB_SAVE | WEB_SAVE_AS | WEB_BOOKMARKS | WEB_PREFS)) && !strcmp(web.url, WEB_ABOUT_PAGE),
+	      "a link to it changes nothing");
+	/* the versions are those the helper is built with */
+	FILE *f = fopen("../tools/linux-apps/git.sh", "r");
+	if (f) {
+		static char sh[16384];
+		size_t n = fread(sh, 1, sizeof sh - 1, f);
+		sh[n] = 0;
+		fclose(f);
+		CHECK(strstr(sh, "curl-" WEB_LIBCURL ".tar") && strstr(sh, "mbedtls-" WEB_MBEDTLS ".tar") &&
+		      strstr(sh, "zlib-" WEB_ZLIB ".tar"), "about:expedition names the libraries git.sh builds");
+	}
+	web_close(&web);
+}
+
+/* The faces: families from style sheets, <font face> and elements, and
+ * each face measured as it is drawn. */
+static int family_of(const WebItem *it) { return it ? it->style & WS_FAMILY : -1; }
+
+static void test_fonts(const char *pages)
+{
+	static const struct { const char *list; int fam; } lists[] = {
+		{ "Georgia, serif", FAM_SERIF }, { "\"Times New Roman\", Times", FAM_SERIF }, { "'Palatino Linotype'", FAM_SERIF },
+		{ "Garamond", FAM_SERIF }, { "Cambria", FAM_SERIF }, { "Book Antiqua", FAM_SERIF }, { "serif", FAM_SERIF },
+		{ "Noto Serif, Georgia", FAM_SERIF }, { "Consolas, monospace", FAM_MONO }, { "Courier New", FAM_MONO },
+		{ "ui-monospace, SFMono-Regular", FAM_MONO }, { "Lucida Console", FAM_MONO }, { "Menlo", FAM_MONO },
+		{ "Monaco", FAM_MONO }, { "Fira Code", FAM_MONO }, { "DejaVu Sans Mono", FAM_MONO },
+		{ "Arial, Helvetica, sans-serif", FAM_SANS }, { "Verdana", FAM_SANS }, { "system-ui", FAM_SANS },
+		{ "-apple-system, BlinkMacSystemFont, 'Segoe UI'", FAM_SANS }, { "Source Sans Pro", FAM_SANS },
+		{ "Unheard Of, Tahoma", FAM_SANS }, { "  TIMES  ,  arial", FAM_SERIF }, { "Fancy Script, cursive", -1 },
+		{ "", -1 }, { ",,,", -1 }, { "\"\"", -1 },
+	};
+	for (unsigned i = 0; i < sizeof lists / sizeof lists[0]; i++)
+		CHECK(css_family(lists[i].list) == lists[i].fam, "font-family %s: %d", lists[i].list, css_family(lists[i].list));
+
+	size_t n;
+	char *body = slurp(pages, "fonts.html", &n);
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+	WebDoc d;
+	web_parse(&d, "http://example.test/fonts.html", "text/html", body, n, 1 << 20, &ws);
+	static const struct { const char *text; int fam; } want[] = {
+		{ "Serif heading", WS_SERIF }, { "Serif body", WS_SERIF }, { "Bold serif", WS_SERIF }, { "Italic serif", WS_SERIF },
+		{ "Sans heading", 0 }, { "Sans body", 0 }, { "code words", WS_MONO }, { "kbd", WS_MONO }, { "samp", WS_MONO },
+		{ "tt words", WS_MONO }, { "var words", 0 }, { "Mono heading", WS_MONO }, { "Mono body", WS_MONO },
+		{ "Bold mono", WS_MONO }, { "pre text", WS_MONO }, { "Sans by its list", 0 }, { "Shorthand words", WS_SERIF },
+		{ "Spaced shorthand", WS_MONO }, { "Unknown family", WS_SERIF }, { "Font face words", WS_SERIF },
+		{ "Courier face", WS_MONO }, { "span words", WS_SERIF }, { "serif code", WS_MONO }, { "Proportional pre", WS_SERIF },
+	};
+	for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++)
+		CHECK(family_of(item_with(&d, want[i].text)) == want[i].fam, "\"%s\" in family %x: %x", want[i].text, want[i].fam,
+		      family_of(item_with(&d, want[i].text)));
+	const WebItem *it = item_with(&d, "Serif heading");
+	CHECK(it && it->style & WS_BIG && it->style & WS_BOLD, "the serif heading is big and bold");
+	it = item_with(&d, "Shorthand words");
+	CHECK(it && it->style & WS_BOLD && it->style & WS_ITALIC && !(it->style & WS_BIG), "font: italic bold 12px/1.5 ...");
+	it = item_with(&d, "pre text");
+	CHECK(it && it->style & WS_PRE, "<pre> is kept as written");
+	it = item_with(&d, "var words");
+	CHECK(it && it->style & WS_ITALIC, "<var> is slanted");
+
+	/* Measured as drawn: each fragment is as wide as its characters' advances
+	 * in its face, and drawing them moves the pen exactly that far. */
+	WebLayout l = { 0 };
+	web_layout(&l, &d, 560);
+	check_layout(&l, &d, 560, "fonts.html");
+	int bad = 0, faces = 0;
+	for (int i = 0; i < l.n_frags; i++) {
+		const WebFrag *f = &l.frags[i];
+		const WebItem *fi = &d.items[f->item];
+		if (f->asc < 0 || fi->kind != WI_TEXT) continue;
+		int face = web_face(fi->style), w = 0;
+		for (uint32_t k = 0; k < f->len; k++) w += l.cw[face][(unsigned char)d.pool[f->text + k]];
+		if (w != f->w) bad++;
+		if (web_face_bundled(face)) {
+			faces |= 1 << face;
+			uint8_t tmp[64 * 40];
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 64, 40, 64);
+			if (web_face_draw(&t, face, 3, 30, (const unsigned char *)d.pool + f->text, (int)f->len, 1, l.cw[face]) - 3 != w) bad++;
+		}
+	}
+	CHECK(!bad, "%d fragments measured otherwise than drawn", bad);
+	CHECK(faces == (1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10),
+	      "the page uses the faces it asks for: %x", faces);
+	/* <pre> in Mono: its columns line up by whole characters */
+	const WebFrag *a = frag_with(&l, &d, "pre text"), *b = frag_with(&l, &d, "columns");
+	CHECK(a && b && a->x == b->x && a->w == b->w && a->w == 34 * l.cw[8]['0'], "<pre> lines up in columns");
+	web_layout_free(&l);
+	web_doc_free(&d);
+
+	/* Every bundled face: the tables agree with the strike, Mono is of one
+	 * width, every character has ink but the blanks, and the ink stays in
+	 * the line that the layout gives the face. */
+	for (int face = 0; face < WEB_FACES; face++) {
+		if (!web_face_bundled(face)) continue;
+		uint8_t cw[256], tmp[80 * 60];
+		web_face_widths(face, cw);
+		int big = face & 2, asc = big ? 20 : 10, h = big ? 30 : 15, wide = 0, blank = 0, out = 0;
+		for (int c = 32; c < 256; c++) {
+			if (face >= 8 && cw[c] != cw['0']) wide++;
+			unsigned char ch = (unsigned char)c;
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 80, 60, 80);
+			web_face_draw(&t, face, 20, 20 + asc, &ch, 1, 1, cw);
+			int ink = 0;
+			for (int y = 0; y < 60; y++)
+				for (int x = 0; x < 80; x++)
+					if (tmp[y * 80 + x]) {
+						ink++;
+						/* accents on capitals may reach above the line */
+						if (y >= 20 + h || y < 20 - (big ? 8 : 4)) out++;
+					}
+			if (!ink && c != ' ' && c != 0xca) blank++;
+		}
+		CHECK(!wide && !blank && !out, "face %d: %d of other widths, %d blank, %d pixels off the line", face, wide, blank, out);
+	}
+
+	/* Plain text is in Mono */
+	static const char plain[] = "plain text\nin two lines\n";
+	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20, NULL);
+	it = item_with(&d, "plain text");
+	CHECK(d.kind == 2 && it && it->style & WS_MONO && it->style & WS_PRE, "plain text in Mono: kind %d", d.kind);
+	web_doc_free(&d);
+
+	if (shots) {
+		surface_init(&surf, pix, W, H, SW);
+		web_init(&web, 2 << 20);
+		web_resize(&web, W, H);
+		web_open(&web, "http://example.test/fonts.html");
+		web_page(&web, "http://example.test/fonts.html", "text/html", body, n, 0);
+		web_draw(&web, &surf);
+		shot("20-fonts");
+		web.sy = web.lay.height - (H - WEB_TOOLBAR_H - WEB_STATUS_H);
+		web_draw(&web, &surf);
+		shot("21-fonts-end");
+		body = NULL;
+		web_close(&web);
+	}
+	free(body);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -3092,11 +3380,14 @@ int main(int argc, char **argv)
 	test_reader_rules(argv[1]);
 	test_reading(argv[1], argv[2]);
 	test_view(argv[1], argv[2]);
+	test_toolbar();
 	test_browse(argv[1]);
 	test_select_edges();
 	test_files_edges();
 	test_together(argv[2]);
 	test_start_order();
+	test_menus();
+	test_fonts(argv[1]);
 	test_downloads();
 	test_ftp();
 	test_signin();
