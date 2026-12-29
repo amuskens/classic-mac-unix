@@ -2191,13 +2191,14 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	press_at(x+25,y+64,&t);
 	move_to(20,40,&t);
 	shot(dir,"08d-dock-settings");
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "visibility changes wait for Save");
 	press_at(x+288,y+189,&t);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "save any-window mode");
 	dock_prefs_init(502);
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "Dock preferences are per user, overlap by default");
 	dock_prefs_init(501);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "reload overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "reload any-window mode");
+	wm_set_dock_mode(DOCK_OVERLAP);
 	move_to(20,40,&t);
 	Win *w = wm_create(100,80,12,H-90,"Small",0,guest,W,NULL,WK_CLIENT);
 	CHECK(scr.pix[top] == C_BLACK, "window beside the Dock leaves it visible");
@@ -2669,6 +2670,8 @@ int main(int argc, char **argv)
 	palette_init();
 	test_buttons();
 	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "the Dock hides by default when a window overlaps it");
+	wm_set_dock_mode(DOCK_WINDOWS);	/* older checks expect hiding for any window */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
