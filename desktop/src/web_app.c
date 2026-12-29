@@ -195,33 +195,41 @@ static void save_prefs(void)
 	rename(tmp, path);
 }
 
-/* The page in view, into Expedition's folder in ~/Downloads under a name
- * not yet taken there. */
-static void save_page(void)
+/* The page in view, into Expedition's folder in ~/Downloads: under a name
+ * not yet taken there (Save), or under as (Save As), which must not be
+ * taken. 0 once saved. */
+static int save_page(const char *as)
 {
-	char name[96], dir[480], path[640], text[sizeof web.status];
+	char name[WEB_SAVE_NAME], dir[480], path[800], text[sizeof web.status];
 	size_t n = 0;
 	const char *data = web_saved(&web, &n, name, sizeof name);
-	if (!data) return;
+	if (!data) return -1;
+	if (as) snprintf(name, sizeof name, "%s", as);
 	const char *home = getenv("HOME");
 	if (!home || home[0] != '/' || strlen(home) > 400) {
 		web_set_status(&web, "There is no home folder to save in.");
-		return;
+		return -1;
 	}
 	snprintf(dir, sizeof dir, "%s/" WEB_SAVE_DIR, home);
 	const char *dot = strrchr(name, '.');
 	int stem = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
 	int fd = -1;
-	for (int i = 1; i < 100 && fd < 0; i++) {
+	for (int i = 1; i < (as ? 2 : 100) && fd < 0; i++) {
 		if (i == 1) snprintf(path, sizeof path, "%s/%s", dir, name);
 		else snprintf(path, sizeof path, "%s/%.*s %d%s", dir, stem, name, i, name + stem);
 		fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
 		if (fd < 0 && errno != EEXIST) break;
 	}
+	if (fd < 0 && as && errno == EEXIST) {
+		/* nothing is written over: the field stays open for another name */
+		snprintf(text, sizeof text, "Downloads/Expedition already has \"%.100s\". Type another name, or Esc.", as);
+		web_set_status(&web, text);
+		return -1;
+	}
 	if (fd < 0) {
 		snprintf(text, sizeof text, "Could not save in Downloads/Expedition: %s.", strerror(errno));
 		web_set_status(&web, text);
-		return;
+		return -1;
 	}
 	size_t done = 0;
 	while (done < n) {
@@ -232,10 +240,11 @@ static void save_page(void)
 	if (close(fd) || done < n) {
 		unlink(path);
 		web_set_status(&web, "Could not save: the disk may be full.");
-		return;
+		return -1;
 	}
 	snprintf(text, sizeof text, "Saved in Downloads/Expedition as \"%.100s\".", strrchr(path, '/') + 1);
 	web_set_status(&web, text);
+	return 0;
 }
 
 /* Downloads/Expedition/NAME, or NULL if there is no home folder. */
@@ -600,6 +609,17 @@ int desk_web_main(int argc, char **argv)
 	if (h > 440) h = 440;
 	win = desk_window(&c, w, h, -1, -1, WEB_NAME, DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER);
 	if (!win) return 1;
+	/* File: the desktop puts these in its own File menu, after its New
+	 * Window, and About in the Apple menu (docs/sdk.md, "Menus"). Sent
+	 * once: picks come back as DESK_EV_MENU, to web_event. */
+	static const DeskMenuItem file_menu[] = {
+		{"Open Location...", WEB_MENU_LOCATION, 'L', DESK_MI_ENABLED},
+		{"Save", WEB_MENU_SAVE, 'S', DESK_MI_ENABLED},
+		{"Save As...", WEB_MENU_SAVE_AS, 0, DESK_MI_ENABLED},
+		{"-"},
+		{"About Expedition...", WEB_MENU_ABOUT, 0, DESK_MI_ENABLED | DESK_MI_ABOUT},
+	};
+	desk_menu(win, 0, "File", file_menu, (int)(sizeof file_menu / sizeof file_menu[0]));
 	Surface *s = &win->s;
 	web_init(&web, memory_budget());
 	web_resize(&web, w, h);
@@ -635,11 +655,16 @@ int desk_web_main(int argc, char **argv)
 	Rect damage = rect_make(0, 0, 0, 0);
 	for (;;) {
 		/* Each answer may ask for more: a redirection, the next picture. */
-		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS | WEB_PREFS)) {
+		while (flags & (WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_SAVE_AS | WEB_BOOKMARKS | WEB_PREFS)) {
 			int now = flags;
-			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_BOOKMARKS | WEB_PREFS);
+			flags &= ~(WEB_STOP | WEB_GO | WEB_IMAGES | WEB_COPY | WEB_PASTE | WEB_SAVE | WEB_SAVE_AS | WEB_BOOKMARKS | WEB_PREFS);
 			if (now & WEB_SAVE) {
-				save_page();
+				save_page(NULL);
+				flags |= WEB_REDRAW;
+			}
+			if (now & WEB_SAVE_AS) {
+				char as[WEB_SAVE_NAME];
+				if (web_save_as_name(&web, as, sizeof as) && !save_page(as)) web_saved_as(&web);
 				flags |= WEB_REDRAW;
 			}
 			if (now & WEB_BOOKMARKS) save_bookmarks();

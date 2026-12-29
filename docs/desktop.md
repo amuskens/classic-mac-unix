@@ -988,6 +988,15 @@ it before it opens its window ([expedition.md](expedition.md),
   or Finder role, no Space of its own, and no second window that comes to
   the front by itself;
 * send `DAMAGE`, `TITLE`, `EDIT` and `DESTROY` for that window;
+* send `MENU`, the window's own menus, with the same checks as any
+  client's (`wm_set_menu`: bounded sizes, the desktop's Command keys taken
+  out). A window's menus show only while it is in front and a pick goes
+  back to that window alone, so they give a page that took the client
+  over nothing it could not already do in its window. Expedition uses
+  them for its File menu and its About item
+  ([sdk.md](sdk.md#menus)). File > New Window in front of Expedition's
+  window is the desktop's own: the client cannot ask for a program to be
+  started;
 * use the clipboard as above.
 
 Every other message gets `ERROR` with `EPERM` and is logged: `OPEN`,

@@ -28,6 +28,21 @@ but names no server (`node.js`): the search is the answer, not a page that
 says there is no such server. An address typed with its `http://` or
 `https://` is never searched for.
 
+The File menu has, while an Expedition window is in front:
+
+| File menu | key | what it does |
+|---|---|---|
+| New Window | Command-N | opens another Expedition window (the desktop starts it) |
+| Open Location... | Command-L | goes to the address field, its text chosen |
+| Save | Command-S | saves the page or file in Downloads/Expedition |
+| Save As... | Shift-Command-S | asks for a name in place of the address, then saves under it in Downloads/Expedition |
+| Close Window | Command-W | |
+| Quit | Command-Q | |
+
+**About Expedition...** is at the top of the Apple menu while its window
+is in front. It shows `about:expedition`: what Expedition is and does not
+do, that it is confined, and the libraries its helper uses.
+
 | action | keys | toolbar |
 |---|---|---|
 | go to the address field | Command-L | click the field |
@@ -45,7 +60,7 @@ says there is no such server. An address typed with its `http://` or
 | reader view, on and off | Command-E | |
 | the page in view through FrogFind | Shift-Command-E | |
 | pictures off and on | Command-I | |
-| save the page or file in Downloads/Expedition | Command-S | |
+| save the page or file in Downloads/Expedition, under another name | Command-S, Shift-Command-S | File menu |
 | stop a download (when no page is loading) | Command-. or Escape | |
 | close | Command-W | close box |
 
@@ -181,6 +196,24 @@ do](#what-a-page-that-took-over-can-still-do).
 `view-source:` before an address (Command-U) shows the page's HTML as
 text; Command-S saves that source the same way, and not if it was cut
 short.
+
+**Save As...** (Shift-Command-S) puts a name field where the address is,
+like the find field, holding the name Save would use. Return saves under
+the name typed, Esc puts the address back. It saves in
+`~/Downloads/Expedition` too, and only there: the confined process can
+write nowhere else, and its restricted connection gets no file dialog
+from the desktop (see [Confinement](#confinement)), so there is no
+folder to choose. A name may not be empty, have a `/` in it or begin
+with a dot. A name that is already in the folder is not written over:
+the status line says so and the field stays open for another name (move
+or remove the old file in Finder to use its name).
+
+The menus come from Expedition as an ordinary application menu titled
+File, which the desktop merges into its own File menu, with About marked
+for the Apple menu ([sdk.md](sdk.md#menus)). New Window is the desktop's
+own: Expedition cannot start a program, and is not asked to. The keys
+work the same from the address field. Under a desktop that does not take
+Expedition's menus the same keys still work in the window.
 
 ## Reading
 
@@ -690,6 +723,10 @@ the desktop takes from this connection:
   or raw-input window (what an app Mac has), no desktop or Finder window,
   no second window that comes to the front by itself;
 - drawing in that window, its title, its Edit menu state, closing it;
+- the window's own menus (its File items and About Expedition), shown
+  only while the window is in front, with picks going back to it alone.
+  File > New Window is the desktop's: Expedition cannot ask for a
+  program to be started;
 - the clipboard, only while the window is in front and the user has
   pressed a key or a mouse button in it since it came there: reading it
   (which is what Command-V does) and setting it, as plain text only.

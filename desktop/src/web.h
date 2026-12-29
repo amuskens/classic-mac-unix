@@ -26,6 +26,17 @@
 #define WEB_NAME "Expedition"
 #define WEB_URL_MAX 2048
 #define WEB_HOME "about:home"
+/* Expedition's own page about itself (File > About Expedition) */
+#define WEB_ABOUT_PAGE "about:expedition"
+/* what the helper is linked with (tools/linux-apps/git.sh) */
+#define WEB_LIBCURL "8.23.0"
+#define WEB_MBEDTLS "3.6.8"
+#define WEB_ZLIB "1.4"
+/* Expedition's menu items (web_app.c sends them, web_menu takes them):
+ * File's, and About, which the desktop puts in the Apple menu. */
+enum { WEB_MENU_LOCATION = 1, WEB_MENU_SAVE, WEB_MENU_SAVE_AS, WEB_MENU_ABOUT };
+/* the longest name Save As takes, in bytes of UTF-8 */
+#define WEB_SAVE_NAME 256
 /* FrogFind answers in plain HTML made for old computers, over plain
  * http: other search services turn away a browser that runs no scripts. */
 #define WEB_SEARCH "http://frogfind.com/"
@@ -345,13 +356,14 @@ typedef struct {
 	int hist_n, hist_at;
 	/* the address field, and whichever field has the keys */
 	char addr[WEB_URL_MAX];
-	int focus;		/* 0 none, -1 the address, -2 the find field, else 1 + a control */
+	int focus;		/* 0 none, -1 the address, -2 the find field, -3 Save As, else 1 + a control */
 	int caret, first, select_all;
 	/* Selected text, as offsets in doc.pool: from sel_a to sel_b,
 	 * whichever way round. Found text is selected. */
 	uint32_t sel_a, sel_b;
 	int selecting;		/* the button is down and choosing it */
 	char find[64];		/* the field shown in place of the address while focus is -2 */
+	char save_as[96];	/* the Save As field, in its place while focus is -3 */
 	/* bookmarks: lines of "address<Tab>title" */
 	char *bookmarks;
 	/* Names and passwords given on the sign-in page, for this run only:
@@ -400,7 +412,8 @@ enum {
 	WEB_IMAGES = 64,	/* pictures may be wanted: ask web_next_image */
 	WEB_SAVE = 128,		/* save web_saved in Downloads */
 	WEB_BOOKMARKS = 256,	/* the bookmarks changed: keep web_bookmarks */
-	WEB_PREFS = 512		/* the preferences changed: keep web_prefs */
+	WEB_PREFS = 512,	/* the preferences changed: keep web_prefs */
+	WEB_SAVE_AS = 1024	/* save web_saved under web_save_as_name, then web_saved_as */
 };
 
 /* A paragraph for the top of the home page, or NULL: the application's
@@ -469,6 +482,12 @@ int web_home_again(Web *w);
 /* The page shown, to be saved after WEB_SAVE, and a file name for it; or
  * NULL with the reason in the status line. */
 const char *web_saved(Web *w, size_t *n, char *name, size_t size);
+/* After WEB_SAVE_AS: the name typed in the Save As field, as UTF-8, or 0
+ * with the reason in the status line (empty, a '/', a leading '.').
+ * web_saved_as closes the field once the page is saved; until then it
+ * stays open, for another name. */
+int web_save_as_name(Web *w, char *out, size_t size);
+void web_saved_as(Web *w);
 
 /* -------------------------------------------- fetching (web_fetch.c) */
 
