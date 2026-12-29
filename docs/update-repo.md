@@ -195,7 +195,7 @@ The client has to rewrite them (as `scripts/penguin-setup.py` does on the
 build machine) before an image unit can be installed. Until then only
 system sets are installed.
 
-Package (the format is fixed now; installing comes later):
+Package (the format is fixed now; installing comes later, [update-packages.md](update-packages.md)):
 
 ```
 copland-manifest 1
