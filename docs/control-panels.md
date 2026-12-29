@@ -21,6 +21,59 @@ Settings live in `/var/lib/macbox-settings`
 by user and profile or installation. They persist on a writable Linux
 disk. A disposable QEMU overlay loses changes when discarded.
 
+## Startup extensions
+
+An installed application runs in a private MacBox with its own System
+Folder. To see which extensions load when it starts, select the
+application in Linux Finder, choose File > MacBox Settings and click
+**Extensions...** on the System row. The button is dimmed while **Use main
+Mac** is selected, because that application then uses the main Mac's System
+Folder. Application profiles and the system defaults have no Extensions
+button. Their System disk is shared and frozen.
+
+The list shows the files in the System Folder's Extensions folder.
+Select one and click **-** (or press Delete) to move it to Extensions
+(Disabled). Nothing is deleted. **+** offers two kinds of item:
+
+* the extensions in Extensions (Disabled), including those that Apple's
+  Minimal System and `build753.sh` left disabled
+  ([Component sets](system753.md#component-sets));
+* extensions in the `Extensions` folder of your Mac folder
+  (`~/Mac/Extensions`), shown as "NAME (Mac folder)". Copy one there from
+  any Mac through its shared folder so that both forks and its Finder
+  information come along. **+** copies it into the System Folder and
+  leaves the original in place.
+
+Only startup code and the files that the Chooser and the Toolbox look for
+can be added this way. These types are accepted: `INIT`, `appe`, `thng`,
+`shlb`, `libr`, `RDEV`, `PRER`, `PRES`, `adev`, `ddev`, `scri`, `fext`
+and `ostl`, up to 8 MB. Applications and control panels are refused.
+
+Each change is written straight away and takes effect the next time the
+application starts. Save and Cancel in the settings do not undo it. While
+the application's Mac is running, its disk is in use: the panel asks you
+to quit it, then lists the extensions again when you come back to the
+window. An extension that loads at startup takes System heap, so the
+application may need more memory (set Memory above).
+
+`/usr/bin/macbox-extensions` does the work as the desktop user, using
+libhfs on the installation's disk (the fixed System 7 base plus the user's
+`system.delta`, [snapshots.md](snapshots.md#5-copy-on-write-disk-overlay-disk_overlaycpp)).
+The desktop server opens the base read-only and parses no HFS itself.
+libhfs's writes stay in memory until it has unmounted cleanly and a second
+mount from memory shows every change. Only then do the blocks go to the
+delta: the data first, then the bitmap bits that publish new blocks.
+A change that is refused writes nothing. A power cut during those few
+writes can leave the catalog half-updated, the same risk as a power cut
+while Mac OS moves a file. The helper also
+clears an in-place snapshot's mark, and `macbox-local` already discards
+that snapshot when the delta changes, so a hidden boot's snapshot never
+resumes on the changed disk.
+
+Test the helper with `macbox/extensions/test.sh` (Docker, a made-up
+volume) and the panel with `make -C desktop test` (`test_boxsettings`,
+with a stand-in for the helper).
+
 ## CPU priority
 
 * **Automatic** favors the front MacBox when Linux reports up to 64 MB of
@@ -516,6 +569,7 @@ shared Finder launch and document reopen. Screenshots are in
 | Wi-Fi, routes, DNS, physical display, clock | Linux system | No direct hardware edits | Live where supported |
 | Keyboard, mouse, sound volume | Linux desktop | Layout, speed or lower volume where the device bridge supports it | Live where supported |
 | Screen depth, virtual screen dimensions | Desktop defaults | Supported values for the guest | Next launch |
-| System version, ROM, extensions, RAM | Trusted environment profile | Compatible profile and bounded RAM | Next launch |
+| System version, ROM, RAM | Trusted environment profile | Compatible profile and bounded RAM | Next launch |
+| Extensions of a private installation | The user's private System Folder | [Startup extensions](#startup-extensions) | Next launch |
 | Network, sound, clipboard, shared folders | Linux permissions | Deny or narrow the allowed access | Before granting access |
 | Preferences specific to a classic extension | Guest System Folder | Private guest preferences | As required by Mac OS |
