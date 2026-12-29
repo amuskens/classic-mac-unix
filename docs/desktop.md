@@ -1812,15 +1812,16 @@ addresses, login options, EtherTalk setup and limitations.
 
 ## Dock, Spaces and Window Overview
 
-By default the Dock is visible on an empty Space. Opening or restoring a
-window, including a Finder folder, hides it so windows can use the bottom
-of the screen. Closing or minimizing the last window brings it back. A
-MacBox with no visible windows leaves the Dock visible on an empty desktop.
+By default the Dock hides only when a window overlaps it: a window must
+cover a third of the Dock's height. Moving the window away, minimizing it
+or closing it brings the Dock back.
 
 In [Control Panels > Dock](control-panels.md#dock), choose to hide the
-Dock only when a window overlaps it, keep it visible, turn it off, or use
-the default behavior. Save stores the choice for your account. A window
-must cover a third of the Dock's height before it hides the Dock. With
+Dock whenever any window is open (a Finder folder included, so windows
+can use the bottom of the screen), keep it visible, turn it off, or keep
+the default. Save stores the choice for your account. With the any-window
+mode, a MacBox with no visible windows leaves the Dock visible on an
+empty desktop. With
 the Dock off, minimize animates to the Application menu, and the
 [Opening dialog](#the-opening-dialog) sits at the bottom of the screen
 instead of above the Dock.

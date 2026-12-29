@@ -277,13 +277,14 @@ Open **Apple menu > Control Panels > Dock**, select a visibility option
 and click **Save**. The change applies immediately and is saved for your
 account.
 
-- **Hide when any window is open** is the default. The Dock returns when
-  you minimize or close the last window on the current Space.
-- **Hide only when a window overlaps the Dock** leaves the Dock visible
-  until a window covers at least a third of its height. A window edge
-  that only grazes the Dock leaves it in place. Moving the window away
-  reveals the Dock again. Windows beside the Dock can still use the
-  bottom edge.
+- **Hide only when a window overlaps the Dock** is the default. The Dock
+  stays visible until a window covers at least a third of its height. A
+  window edge that only grazes the Dock leaves it in place. Moving the
+  window away reveals the Dock again. Windows beside the Dock can still
+  use the bottom edge.
+- **Hide when any window is open** hides the Dock whenever a window is
+  open. The Dock returns when you minimize or close the last window on
+  the current Space.
 - **Always show the Dock** turns off automatic hiding on the desktop.
   Fullscreen Macs and Mission Control still use the entire display.
 - **Turn off the Dock** removes it. Windows zoom to the full screen, and

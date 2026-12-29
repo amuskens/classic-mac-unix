@@ -3,7 +3,7 @@
 #define PINS 12
 static struct desk_dock_item pinned[PINS];
 static int npins, overview, reveal, hover = -1;
-static int autohide = DOCK_WINDOWS, last_hiding = DOCK_WINDOWS;
+static int autohide = DOCK_OVERLAP, last_hiding = DOCK_OVERLAP;
 static Rect dock_footprint;
 static int dock_screen_width;
 static void paint(Rect r);
