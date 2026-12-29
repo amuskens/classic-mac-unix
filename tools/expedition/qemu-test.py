@@ -126,7 +126,9 @@ class Handler(SimpleHTTPRequestHandler):
                 for _ in range(SLOW_CHUNKS):
                     self.wfile.write(b"s" * SLOW_CHUNK)
                     self.wfile.flush()
-                    time.sleep(0.25)
+                    # (the second, which pages are opened beside, slower:
+                    # about half a minute, so that it is still coming)
+                    time.sleep(0.75 if "-2" in self.path else 0.25)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
