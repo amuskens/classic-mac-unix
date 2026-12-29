@@ -50,16 +50,24 @@ int web_confine_state(void);
  * page; NULL when it is. */
 const char *web_confine_notice(void);
 
-/* Start the helper for one address through the starter: out becomes its
- * standard output and in, if not -1, its standard input (-p). cookies is
- * one of WEB_NO_COOKIES, WEB_COOKIES and WEB_COOKIES_HOST (web.h): the
- * starter turns it into the helper's -j and -s itself, with the jar it
- * was given at the start. The helper of the fetch before is ended. 0 or
- * -1. */
-int web_launch(const char *url, const char *accept, int cookies, int in, int out);
-/* Wait for that helper, ending it first if kill_it. Its wait status, or
- * -1. */
-int web_launch_reap(int kill_it);
+/* The starter runs at most two helpers: one for a page or its pictures
+ * and style sheets, and one for a download, which goes on while pages
+ * are read. */
+enum { WEB_SLOT_PAGE, WEB_SLOT_DOWNLOAD, WEB_SLOTS };
+/* Start the helper for one address through the starter, in slot: out
+ * becomes its standard output and in, if not -1, its standard input, with
+ * a name and a password first if auth (-u) and a form's body if post (-p).
+ * cookies is one of WEB_NO_COOKIES, WEB_COOKIES and WEB_COOKIES_HOST
+ * (web.h): the starter turns it into the helper's -j and -s itself, with
+ * the jar it was given at the start. The helper that was in that slot
+ * before is ended. 0 or -1. */
+int web_launch(int slot, const char *url, const char *accept, int cookies, int post, int auth, int in, int out);
+/* Wait for the helper in slot, ending it first if kill_it. Its wait
+ * status, or -1. */
+int web_launch_reap(int slot, int kill_it);
+/* The page's helper becomes the download's: a page turned out to be a
+ * file to keep. One already in the download slot is ended. 0 or -1. */
+int web_launch_keep(void);
 
 /* deskweb --confine-test [landlock|seccomp|desk] */
 int web_confine_test(int argc, char **argv);

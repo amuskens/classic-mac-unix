@@ -13,39 +13,39 @@
 
 enum {
 	LINE_H = FONT_HEIGHT + 2, ASC = FONT_ASCENT + 1,
-	FIELD_H = 18, FIELD_ASC = 13, TOGGLE = 16, GAP_W = 14, MIN_LINE = 80
+	FIELD_H = 18, FIELD_ASC = 13, TOGGLE = 16, GAP_W = 14, MIN_LINE = 80,
+	SLANT_W = 512		/* the widest piece of slanted text drawn at once */
 };
 
+/* The advance of each character in each face, once for each layout:
+ * measuring and drawing both go by these tables. */
 static void widths(WebLayout *l)
 {
 	l->rom = gfx_rom_fonts();
 	memset(l->cw, 0, sizeof l->cw);
-	for (int b = 0; b < 2; b++)
+	for (int f = 0; f < WEB_FACES; f++) {
+		if (web_face_bundled(f)) {
+			web_face_widths(f, l->cw[f]);
+			continue;
+		}
 		for (int c = 32; c < 256; c++) {
 			char ch = (char)(l->rom ? c : doc_ascii(c));
-			l->cw[b][c] = (uint8_t)gfx_text_width_n(&ch, 1, b);
+			l->cw[f][c] = (uint8_t)gfx_text_width_n(&ch, 1, f & 1);
 		}
+	}
 }
 
+/* Big text has lines twice as tall. */
 static inline int scale_of(int style) { return style & WS_BIG ? 2 : 1; }
 
-/* The width of a cell of <pre> text. The desktop has no fixed-width
- * font: each character is centred in a cell a digit wide, where the few
- * wider letters (m, W) touch their neighbours. */
-static int cell_of(const WebLayout *l, int style)
-{
-	const uint8_t *cw = l->cw[!!(style & WS_BOLD)];
-	int w = (cw['0'] > cw['n'] ? cw['0'] : cw['n']) + 1;
-	return (w > 4 ? w : 6) * scale_of(style);
-}
+static inline const uint8_t *cw_of(const WebLayout *l, int style) { return l->cw[web_face(style)]; }
 
 static int text_w(const WebLayout *l, const char *t, int n, int style)
 {
-	if (style & WS_PRE) return n * cell_of(l, style);
-	const uint8_t *cw = l->cw[!!(style & WS_BOLD)];
+	const uint8_t *cw = cw_of(l, style);
 	int w = 0;
 	for (int i = 0; i < n; i++) w += cw[(unsigned char)t[i]];
-	return w * scale_of(style);
+	return w;
 }
 
 static int str_w(const WebLayout *l, const char *t, int bold)
@@ -233,8 +233,8 @@ static void place_text(Lay *L, int idx)
 	const WebItem *it = &L->d->items[idx];
 	const unsigned char *t = (const unsigned char *)L->d->pool + it->text;
 	int n = (int)it->len, sc = scale_of(it->style);
-	const uint8_t *cw = L->l->cw[!!(it->style & WS_BOLD)];
-	int h = LINE_H * sc, asc = ASC * sc, spw = cw[' '] * sc;
+	const uint8_t *cw = cw_of(L->l, it->style);
+	int h = LINE_H * sc, asc = ASC * sc, spw = cw[' '];
 	int pos = 0;
 	int seg = -1, seg_x = 0;	/* the fragment in hand: where its text starts, and its x */
 	int last = -1, last_x = 0;	/* the last word in it that a line may break before */
@@ -245,7 +245,6 @@ static void place_text(Lay *L, int idx)
 		while (sp < n && t[sp] == ' ') sp++;
 		int we = sp;
 		while (we < n && t[we] != ' ') ww += cw[t[we++]];
-		ww *= sc;
 		int glued = sp == 0 && L->word >= 0;
 		int sw = L->x == L->left ? 0 : (sp - pos) * spw;
 		if (L->x > L->left && L->x + sw + ww > L->right) {
@@ -266,8 +265,8 @@ static void place_text(Lay *L, int idx)
 		/* A word wider than a whole line is cut where the line ends. */
 		while (L->x == L->left && ww > L->right - L->x && we - sp > 1) {
 			int k = sp, w = 0;
-			while (k < we - 1 && w + cw[t[k]] * sc <= L->right - L->x) w += cw[t[k++]] * sc;
-			if (k == sp) w = cw[t[k++]] * sc;
+			while (k < we - 1 && w + cw[t[k]] <= L->right - L->x) w += cw[t[k++]];
+			if (k == sp) w = cw[t[k++]];
 			add_frag(L, idx, L->x, w, h, asc, it->text + sp, (uint32_t)(k - sp));
 			new_line(L, it);
 			ww -= w;
@@ -299,25 +298,29 @@ static void place_text(Lay *L, int idx)
 	}
 }
 
+/* Text kept as written: a line too long for the window is cut where it
+ * ends, at whatever character that is. */
 static void place_pre(Lay *L, int idx)
 {
 	const WebItem *it = &L->d->items[idx];
-	int n = (int)it->len, sc = scale_of(it->style), cell = cell_of(L->l, it->style), pos = 0;
+	const unsigned char *t = (const unsigned char *)L->d->pool + it->text;
+	const uint8_t *cw = cw_of(L->l, it->style);
+	int n = (int)it->len, sc = scale_of(it->style), pos = 0;
 	begin(L, it);
 	L->word = -1;
 	while (pos < n) {
-		int fit = (L->right - L->x) / cell;
-		if (fit <= 0) {
+		int k = pos, w = 0;
+		while (k < n && L->x + w + cw[t[k]] <= L->right) w += cw[t[k++]];
+		if (k == pos) {
 			if (L->x > L->left) {
 				new_line(L, it);
 				continue;
 			}
-			fit = 1;
+			w = cw[t[k++]];
 		}
-		int k = n - pos < fit ? n - pos : fit;
-		add_frag(L, idx, L->x, k * cell, LINE_H * sc, ASC * sc, it->text + (uint32_t)pos, (uint32_t)k);
-		L->x += k * cell;
-		pos += k;
+		add_frag(L, idx, L->x, w, LINE_H * sc, ASC * sc, it->text + (uint32_t)pos, (uint32_t)(k - pos));
+		L->x += w;
+		pos = k;
 		if (pos < n) new_line(L, it);
 	}
 	L->word = -1;
@@ -557,22 +560,22 @@ static void measure(Lay *L, int from, int to, int base, int depth, int *mn, int 
 		case WI_TEXT: {
 			if (it->text + it->len > d->pool_n) break;
 			const unsigned char *t = (const unsigned char *)d->pool + it->text;
-			int n = (int)it->len, sc = scale_of(it->style);
+			int n = (int)it->len;
 			if (it->style & WS_PRE) {
 				w = text_w(L->l, (const char *)t, n, it->style);
 				line += w;
 				if (line + ind > lo) lo = line + ind > 400 ? 400 : line + ind;
 				break;
 			}
-			const uint8_t *cw = L->l->cw[!!(it->style & WS_BOLD)];
+			const uint8_t *cw = cw_of(L->l, it->style);
 			for (int k = 0; k < n;) {
 				int ww = 0;
 				if (t[k] == ' ') {
-					line += cw[' '] * sc;
+					line += cw[' '];
 					k++;
 					continue;
 				}
-				while (k < n && t[k] != ' ') ww += cw[t[k++]] * sc;
+				while (k < n && t[k] != ' ') ww += cw[t[k++]];
 				line += ww;
 				if (ww + ind > lo) lo = ww + ind;
 			}
@@ -907,19 +910,35 @@ static uint8_t item_ink(const WebDoc *d, const WebItem *it)
 }
 static uint8_t soft_ink(void) { return gfx_screen_bits == 1 ? C_BLACK : C_GRAY4; }
 
-/* Slanted type: the text is set upright aside and copied row by row,
- * the upper rows further to the right. */
-static void draw_slanted(Surface *s, int x, int base, const char *buf, int w, uint8_t ink, int bold, int sc)
+/* Upright text, n characters of it (at most 63 in the desktop's font). */
+static void draw_upright(const WebLayout *l, Surface *s, int x, int base, const unsigned char *t, int n, int style, uint8_t ink)
 {
-	enum { TW = 512, TH = 2 * LINE_H };
+	int face = web_face(style);
+	if (web_face_bundled(face)) {
+		web_face_draw(s, face, x, base, t, n, ink, l->cw[face]);
+		return;
+	}
+	char buf[64];
+	if (n > (int)sizeof buf - 1) n = (int)sizeof buf - 1;
+	for (int i = 0; i < n; i++) buf[i] = (char)(l->rom ? t[i] : doc_ascii(t[i]));
+	buf[n] = 0;
+	gfx_text_scaled(s, x, base, buf, ink, face & 1, 1);
+}
+
+/* Slanted type: the text is set upright aside and copied row by row,
+ * the upper rows further to the right. PAD rows above the line leave
+ * room for accents on big capitals. */
+static void draw_slanted(const WebLayout *l, Surface *s, int x, int base, const unsigned char *t, int n, int w, int style, uint8_t ink)
+{
+	enum { TW = SLANT_W, PAD = 6, TH = 2 * LINE_H + PAD };
 	static uint8_t tmp[TW * TH];
-	int h = LINE_H * sc, asc = ASC * sc;
-	Surface t;
+	int sc = scale_of(style), h = LINE_H * sc + PAD, asc = ASC * sc + PAD;
+	Surface up;
 	if (w > TW) w = TW;
 	if (w <= 0) return;
 	for (int r = 0; r < h; r++) memset(tmp + r * TW, 0, (size_t)w);
-	surface_init(&t, tmp, w, h, TW);
-	gfx_text_scaled(&t, 0, asc, buf, 1, bold, sc);
+	surface_init(&up, tmp, w, h, TW);
+	draw_upright(l, &up, 0, asc, t, n, style, 1);
 	for (int r = 0; r < h; r++) {
 		int y = base - asc + r, shift = (asc - r + 1) / 4;
 		if (y < s->clip.y0 || y >= s->clip.y1) continue;
@@ -934,32 +953,18 @@ static void draw_slanted(Surface *s, int x, int base, const char *buf, int w, ui
 
 static void draw_text(const WebLayout *l, Surface *s, int x, int base, const unsigned char *t, int n, int style, uint8_t ink)
 {
-	int bold = !!(style & WS_BOLD), sc = scale_of(style);
-	const uint8_t *cw = l->cw[bold];
-	char buf[64];
-	if (style & WS_PRE) {
-		int cell = cell_of(l, style);
-		buf[1] = 0;
-		for (int i = 0; i < n; i++, x += cell) {
-			if (t[i] == ' ' || x + cell <= s->clip.x0 || x >= s->clip.x1) continue;
-			buf[0] = (char)(l->rom ? t[i] : doc_ascii(t[i]));
-			gfx_text_scaled(s, x + (cell - cw[t[i]] * sc) / 2, base, buf, ink, bold, sc);
-		}
-		return;
-	}
-	int max = style & WS_ITALIC ? 40 : (int)sizeof buf - 1;
+	const uint8_t *cw = cw_of(l, style);
+	/* in pieces that the desktop's font and the slanting can take */
+	int room = style & WS_ITALIC ? SLANT_W - 8 : 1 << 30;
 	for (int i = 0; i < n;) {
 		int k = 0, w = 0;
-		while (i < n && k < max) {
-			w += cw[t[i]] * sc;
-			buf[k++] = (char)(l->rom ? t[i] : doc_ascii(t[i]));
-			i++;
+		while (i + k < n && k < 63 && (!k || w + cw[t[i + k]] <= room)) w += cw[t[i + k++]];
+		/* the bundled faces reach a pixel or two before the pen */
+		if (x - 4 < s->clip.x1 && x + w + 4 > s->clip.x0) {
+			if (style & WS_ITALIC) draw_slanted(l, s, x, base, t + i, k, w + 2, style, ink);
+			else draw_upright(l, s, x, base, t + i, k, style, ink);
 		}
-		buf[k] = 0;
-		if (x < s->clip.x1 && x + w + 4 > s->clip.x0) {
-			if (style & WS_ITALIC) draw_slanted(s, x, base, buf, w + 2, ink, bold, sc);
-			else gfx_text_scaled(s, x, base, buf, ink, bold, sc);
-		}
+		i += k;
 		x += w;
 	}
 }
@@ -1124,7 +1129,7 @@ void web_layout_draw(const WebLayout *l, const WebDoc *d, Surface *s, int ox, in
 	for (int i = line_at(l, clip.y0 - oy); i < l->n_lines && l->lines[i].y < clip.y1 - oy; i++)
 		for (int k = (int)l->lines[i].first; k < line_end(l, i); k++) {
 			const WebFrag *f = &l->frags[k];
-			if (ox + f->x < clip.x1 && ox + f->x + f->w + 4 > clip.x0 && oy + f->y < clip.y1 && oy + f->y + web_frag_h(f) + 2 > clip.y0)
+			if (ox + f->x - 4 < clip.x1 && ox + f->x + f->w + 4 > clip.x0 && oy + f->y < clip.y1 && oy + f->y + web_frag_h(f) + 2 > clip.y0)
 				draw_frag(l, d, s, f, ox, oy, m);
 		}
 }

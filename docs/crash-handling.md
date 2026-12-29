@@ -458,6 +458,40 @@ Mac without a card there): "The application "unknown" has unexpectedly
 quit, because an error of type 1 occurred." (out/t/app1/b1.png), the
 Finder goes on.
 
+### Interrupts on a 68030 page-fault frame
+
+The same rule holds for the Mac's interrupt signal, SIG_IRQ, which no
+fault raises. Linux delivers it on the way back from whatever exception
+returns to user mode, and on a 68030 that is often a page fault: every
+first touch of a page of Mac RAM, and every page the kernel reclaimed and
+reads in again, is a bus error with a format $A or $B frame. A 68882 that
+lets the CPU take an interrupt while it is busy leaves format $9. The
+kernel's virq declines frames other than format 0, so the signal reaches
+`sigirq_handler`, which pushed the level-1 frame on the Mac stack and moved
+the PC to the Mac's handler. RTE from $A/$B ignores the new PC and
+continues the interrupted instruction, so the Mac went on 8 bytes lower,
+at virtual IPL 1, with the frame on top of its stack. On a real IIcx
+(2026-12-29) both Macs then crashed soon after the Linux drivers were
+installed. The app Mac's next RTS popped the frame's SR word and PC high
+word: "bus error at pc 0028502a, address 20080020" (SR $2008, ROM at
+$200000), then the ROM's boot-time bus error handler ran its diagnostics
+into the ASC (SIGSEGV at 0x50f14800). The box Mac had $20040050 in D0 (SR
+$2004, ROM at $500000) and ended in an RTE to garbage with A7 = 0.
+
+`sigirq_handler` now leaves the interrupt pending on frames $9, $A and $B
+(`macbox_frame_redirectable()`, `buserr_frame.h`). The next tick, trap or
+IPL drop takes it, as when A7 is off the Mac stack. The first such signal
+is logged once ("interrupt on a format $B frame left pending"), and a
+crash report counts them (`irq-deferred`). The 68040 never saves these
+formats, so the Quadra is unchanged. Snow and QEMU restart every frame at
+its PC and cannot show the bug. `tools/crashtest/irq-frame-test.c` checks
+the CPU without a Mac: a 1 ms timer signal moves the PC while the program
+touches fresh pages, once also on $A/$B ("keep") and once only where
+`buserr_frame.h` allows ("fix"). It counts moves that RTE ignored;
+"fix" must lose none. The boot word `MACBOX_MAC_CPU=2|3|4` tells the
+Mac a different CPUType than the host has (default: the host's), so its
+68030 code paths can run under QEMU's 68040 too.
+
 ## Other changes in this round
 
 - **QuitEmulator race**: the input thread's tick watchdog could

@@ -517,7 +517,12 @@ static int serve(const struct adapter *a)
 	const int base_idle = pace.idle_max, base_standby = pace.standby_ms;
 	const int quiet_ms = setting("BLUESCSI_WIFI_QUIET_MS", 0, 5000, 1000);
 	pace.quiet_standby = setting("BLUESCSI_WIFI_QUIET_STANDBY_MS", 1000, 60000, WIFI_QUIET_STANDBY);
-	int quiet = 0;
+	/* desk's input hint (/run/desk/input, desktop/src/input_hint.h):
+	 * while someone types or moves the mouse, idle reads come at the
+	 * quiet rate too. Looked at before each read, since a burst of input
+	 * is shorter than the 3 s between status reads. Each read is a SCSI
+	 * command that the CPU drives on an NCR 5380 Mac. */
+	int quiet = 0, input = 0, eased = 0;
 	while (!stop) {
 		int status;
 		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
@@ -537,8 +542,9 @@ static int serve(const struct adapter *a)
 			int q = quiet_ms && access("/run/desk/quiet", F_OK) == 0;
 			if (q != quiet) {
 				quiet = q;
-				wifi_poll_quiet(&pace, quiet, quiet_ms, base_idle, base_standby);
-				if (pace.idle_max != base_idle)
+				eased = quiet || input;
+				wifi_poll_quiet(&pace, eased, quiet_ms, base_idle, base_standby);
+				if (quiet && pace.idle_max != base_idle)
 					fprintf(stderr, "BlueSCSI: %s a Mac is in front: idle reads every %d ms at most\n",
 					        iface, pace.idle_max);
 				else if (!pace.old && quiet_ms > base_idle && !quiet)
@@ -559,6 +565,13 @@ static int serve(const struct adapter *a)
 		strcpy(flags.ifr_name, iface);
 		if (!link_up || ioctl(net, SIOCGIFFLAGS, &flags) || !(flags.ifr_flags & IFF_RUNNING))
 			rx = now() + (link_up ? 20 : 200);
+		if (now() >= rx && quiet_ms) {
+			input = access("/run/desk/input", F_OK) == 0;
+			if ((quiet || input) != eased) {
+				eased = quiet || input;
+				wifi_poll_quiet(&pace, eased, quiet_ms, base_idle, base_standby);
+			}
+		}
 		if (now() >= rx) {
 			lease();
 			/* Firmware stops after crossing 3048 frame bytes. Allow

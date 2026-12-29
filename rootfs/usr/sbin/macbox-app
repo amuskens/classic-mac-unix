@@ -331,7 +331,7 @@ if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
         *) for v in $(grep -E '^MACBOX_(TT|KFLUSH)=[01]$' /run/macbox-switches || :); do export "$v"; done;;
     esac
 fi
-desk=
+desk= scanner=
 if [ -z "$screen" ] && [ -S /run/desk/socket ] && [ ! -L /run/desk ] &&
    [ "$(stat -c %u /run/desk)" = 0 ] && [ "$(stat -c %u /run/desk/socket)" = "$uid" ]; then
     desk=1
@@ -363,6 +363,10 @@ if [ -n "$desk" ]; then
         size=$(su "$caller" -c "/usr/bin/desk app-size $conf") || size=0:0
     fi
     settings=$(/usr/bin/desk box-resolve "$uid" "p-$app" 0 "$size") || die "invalid MacBox settings"
+    # The scanner chosen in MacBox Settings, if it is connected: "--scsiN
+    # /dev/sgM" (docs/scsi-passthrough.md). Only the user's own launches
+    # get it, never the shared snapshot's cold boot.
+    scanner=$(/usr/bin/desk box-scanner "$uid" "p-$app") || scanner=
     # "RAM DEPTH tt": sized for the TT window; only then may macbox take a
     # window at physical 0 (docs/quadra-mmu.md)
     case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
@@ -578,7 +582,7 @@ clone() {
         export MACBOX_APP_NAP=1
     fi
     echo "macbox-app: $id: from the snapshot $snap"
-    macbox_run $common --instance "app$uid" --restore "$snap" --snapshot-ctl "$ctl"
+    macbox_run $common $scanner --instance "app$uid" --restore "$snap" --snapshot-ctl "$ctl"
 }
 
 # The clone could not start because of its snapshot: macbox exited 1
@@ -647,7 +651,7 @@ launch() {
             # another launch takes the snapshot: a plain cold boot
             echo "macbox-app: $id: cold boot (another launch takes the snapshot)"
             [ -z "$opendoc" ] || export MACBOX_OPEN_DOC="$opendoc"
-            macbox_run $common --instance "$id" --snapshot-ctl "$ctl"
+            macbox_run $common $scanner --instance "$id" --snapshot-ctl "$ctl"
             st=$?
         else
             take_snapshot

@@ -183,6 +183,10 @@ struct desk_edit_state {
  * with code DESK_MENU_APP + the item's cmd. key: Command and that letter
  * or digit (upper case). The desktop ignores the keys of its own commands
  * (DESK_MENU_RESERVED), and the menus of Finder windows and Macs.
+ * A menu titled "File" is not a title of its own: its items go at the top
+ * of the desktop's File menu, above Close Window and Quit. An item with
+ * DESK_MI_ABOUT goes at the top of the Apple menu instead of in its menu
+ * (an older desktop shows it where it was sent). docs/sdk.md, "Menus".
  */
 #define DESK_MENUS 3
 #define DESK_MENU_ITEMS 20
@@ -190,7 +194,7 @@ struct desk_edit_state {
 #define DESK_MENU_TITLE 16
 #define DESK_MENU_APP 0x4000
 #define DESK_MENU_RESERVED "QWZXCVA"
-enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2 };
+enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2, DESK_MI_ABOUT = 4 };
 struct desk_menu_item {
 	char label[DESK_MENU_LABEL];	/* MacRoman; "-" is a separator line */
 	uint16_t cmd;			/* 0 .. DESK_MENU_APP - 1 */

@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Build, sign and check a Copland update repository (docs/update-repo.md).
+
+The repository is a folder of static files that any HTTP(S) server can
+serve. Keys stay outside it: never put a secret key into the repository
+folder or into git.
+
+  copland-repo keygen DIR NAME [--days N]       make DIR/NAME.sec and DIR/NAME.pub
+  copland-repo init REPO [--name NAME]
+  copland-repo channel REPO CHANNEL --profile portable|quadra [--machines "..."]
+  copland-repo add-system REPO --channel C --image HDA [--kernel F] [--kernel-config F] [--build TEXT]
+  copland-repo add-image REPO --channel C --image HDA --name NAME
+  copland-repo add-package REPO --channel C --name N --version V
+               (--tree DIR | --file F --path usr/bin/N) [--depends "a b"] [--summary TEXT]
+  copland-repo endorse REPO --channel C PUBFILE   carry a new key in the index
+  copland-repo revoke REPO --channel C KEYID      revoke a key for good
+  copland-repo publish REPO --channel C --key SECRET [--key SECRET ...] [--days 30]
+  copland-repo check REPO --keys PUBFILE [--keys ...] [--channel C] [--deep]
+  copland-repo list REPO
+  copland-repo gc REPO [--dry-run]
+"""
+import argparse
+import fnmatch
+import gzip
+import hashlib
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import ext2read  # noqa: E402
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+~_-]{0,63}$")
+PROFILES = ("portable", "quadra")
+KEEP_LIST = HERE / "keep.list"
+CHUNK = 1 << 20
+
+
+def die(msg):
+    sys.exit(f"copland-repo: {msg}")
+
+
+def note(msg):
+    print(f"copland-repo: {msg}", file=sys.stderr)
+
+
+# ------------------------------------------------------------- copland-sig
+
+def sig_tool():
+    """The host build of copland-sig, rebuilt when its sources change."""
+    exe = Path(os.environ.get("COPLAND_SIG", ROOT / "out/update/copland-sig"))
+    if "COPLAND_SIG" in os.environ:
+        return str(exe)
+    srcs = [HERE / "copland-sig.c", *(ROOT / "third_party/monocypher").glob("*.[ch]")]
+    if not exe.exists() or any(s.stat().st_mtime > exe.stat().st_mtime for s in srcs):
+        subprocess.run(["sh", str(HERE / "build.sh"), str(exe)], check=True)
+    return str(exe)
+
+
+def sig(*args, capture=True):
+    r = subprocess.run([sig_tool(), *map(str, args)], capture_output=capture, text=True)
+    if r.returncode:
+        die((r.stderr or "").strip() or f"copland-sig {args[0]} failed")
+    return r.stdout
+
+
+# ------------------------------------------------------------ the store
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(CHUNK):
+            h.update(b)
+    return h.hexdigest()
+
+
+def object_path(repo, digest):
+    return Path(repo) / "objects" / "sha256" / digest[:2] / digest
+
+
+def store(repo, src):
+    """Copies a file into the object store; returns (sha256, size)."""
+    digest = sha256_file(src)
+    size = os.path.getsize(src)
+    dst = object_path(repo, digest)
+    if dst.exists():
+        if sha256_file(dst) != digest:
+            die(f"object {digest} in the store is damaged: remove it and run again")
+        return digest, size
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+    return digest, size
+
+
+def store_bytes(repo, data, work):
+    p = Path(work) / f"blob-{hashlib.sha256(data).hexdigest()}"
+    p.write_bytes(data)
+    return store(repo, p)
+
+
+def gzip_file(src, dst):
+    """Deterministic gzip -9: no name, no time in the header."""
+    with open(src, "rb") as i, open(dst, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0) as o:
+            while b := i.read(CHUNK):
+                o.write(b)
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------- the keep list
+
+def keep_rules():
+    rules = []
+    for line in KEEP_LIST.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cls, pat = line.split(None, 1)
+        rules.append((cls, pat))
+    return rules
+
+
+def classify(path, rules):
+    """The keep.list class of a root-relative path, or "system"."""
+    for cls, pat in rules:
+        if fnmatch.fnmatchcase(path, pat):   # "*" matches "/", as in sh case
+            return cls
+    return "system"
+
+
+# --------------------------------------------------------- disk images
+
+def find_parts(hda):
+    with open(hda, "rb") as f:
+        parts = ext2read.partitions(f)
+    roots = [p for p in parts if p["type"] == "Apple_UNIX_SVR2"]
+    boots = [p for p in parts if p["type"] == "Apple_HFS" and p["name"].startswith("Linux Boot")]
+    if len(roots) != 1 or len(boots) != 1:
+        die(f"{hda}: not a Copland image (needs one Apple_UNIX_SVR2 root and one Linux Boot partition)")
+    return parts, roots[0], boots[0]
+
+
+def extract_partition(hda, part, dst):
+    with open(hda, "rb") as i, open(dst, "wb") as o:
+        i.seek(part["start"] * 512)
+        left = part["blocks"] * 512
+        while left:
+            b = i.read(min(CHUNK, left))
+            if not b:
+                die(f"{hda}: partition {part['number']} runs past the end of the image")
+            o.write(b)
+            left -= len(b)
+
+
+def hfs_get(volume, name, dst, work):
+    """Copies one file (data fork) out of an HFS volume with hfsutils."""
+    home = Path(work) / "hfshome"
+    home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home))
+    try:
+        subprocess.run(["hmount", str(volume)], env=env, check=True, capture_output=True)
+        r = subprocess.run(["hcopy", "-r", f":{name}", str(dst)], env=env, capture_output=True, text=True)
+        if r.returncode:
+            die(f"cannot read {name} from the Linux Boot volume: {r.stderr.strip()}")
+    except FileNotFoundError:
+        die("hfsutils (hmount, hcopy) are needed to read the Linux Boot volume; or pass --kernel")
+    finally:
+        subprocess.run(["humount"], env=env, capture_output=True)
+
+
+def hfs_list(volume, work):
+    home = Path(work) / "hfshome"
+    home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home))
+    try:
+        subprocess.run(["hmount", str(volume)], env=env, check=True, capture_output=True)
+        r = subprocess.run(["hls", "-1a", ":"], env=env, check=True, capture_output=True, text=True)
+        return [n for n in r.stdout.splitlines() if n]
+    finally:
+        subprocess.run(["humount"], env=env, capture_output=True)
+
+
+def looks_like_apple_content(path, data_head):
+    """True for files that should never leave the owner's machine: HFS
+    volumes (Mac OS, MacBox disks), ROM images."""
+    base = path.rsplit("/", 1)[-1]
+    if base == "ROM" or base.lower().endswith(".rom"):
+        return True
+    return len(data_head) >= 1026 and data_head[1024:1026] in (b"BD", b"H+")
+
+
+class RootTree:
+    """The ext2 root of an image as a tar and a file list, with what the
+    keep list excludes left out. With identity=True the identity class
+    stays in (a whole image needs its own boot-cmdline)."""
+
+    def __init__(self, image, offset, work, identity=False):
+        self.path, self.offset, self.work, self.identity = image, offset, Path(work), identity
+
+    def build(self, tar_out, list_out):
+        rules = keep_rules()
+        allowed = {"system", "identity"} if self.identity else {"system"}
+        skipped = {}
+        seen = {}              # inode -> first path, for hard links
+        listing = []
+        count = 0
+        with open(self.path, "rb") as f, open(tar_out, "wb") as raw:
+            fs = ext2read.Ext2(f, self.offset)
+            self.label = fs.label
+            gz = gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0)
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar:
+                for path, n in fs.walk():
+                    if path == "":
+                        continue
+                    cls = classify(path, rules)
+                    if cls not in allowed:
+                        skipped[cls] = skipped.get(cls, 0) + 1
+                        continue
+                    if "\t" in path or "\n" in path:
+                        die(f"root: a file name with a tab or newline: {path!r}")
+                    ti = tarfile.TarInfo(path)
+                    ti.mode = n.mode & 0o7777
+                    ti.uid, ti.gid, ti.mtime = n.uid, n.gid, n.mtime
+                    ti.uname = ti.gname = ""
+                    kind = stat.S_IFMT(n.mode)
+                    if kind == stat.S_IFDIR:
+                        ti.type = tarfile.DIRTYPE
+                        tar.addfile(ti)
+                        listing.append(("d", n, "-", path, ""))
+                    elif kind == stat.S_IFLNK:
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = fs.symlink(n)
+                        if "\t" in ti.linkname or "\n" in ti.linkname:
+                            die(f"root: a link target with a tab or newline: {path}")
+                        tar.addfile(ti)
+                        listing.append(("l", n, "-", path, ti.linkname))
+                    elif kind == stat.S_IFREG:
+                        if n.links > 1 and n.ino in seen:
+                            ti.type = tarfile.LNKTYPE
+                            ti.linkname = seen[n.ino][0]
+                            tar.addfile(ti)
+                            listing.append(("f", n, seen[n.ino][1], path, ""))
+                            continue
+                        tmp = self.work / "file"
+                        h = hashlib.sha256()
+                        head = b""
+                        with open(tmp, "wb") as o:
+                            for c in fs.chunks(n):
+                                if len(head) < 1026:
+                                    head += c[:1026 - len(head)]
+                                h.update(c)
+                                o.write(c)
+                        if looks_like_apple_content(path, head):
+                            die(f"root: /{path} looks like a Mac OS volume or a ROM. Such files never go "
+                                f"into a repository: add it to tools/update/keep.list as 'local'")
+                        ti.size = n.size
+                        with open(tmp, "rb") as i:
+                            tar.addfile(ti, i)
+                        digest = h.hexdigest()
+                        seen[n.ino] = (path, digest)
+                        listing.append(("f", n, digest, path, ""))
+                    elif kind in (stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO):
+                        ti.type = {stat.S_IFCHR: tarfile.CHRTYPE, stat.S_IFBLK: tarfile.BLKTYPE,
+                                   stat.S_IFIFO: tarfile.FIFOTYPE}[kind]
+                        if kind != stat.S_IFIFO:
+                            import struct
+                            b0, b1 = struct.unpack_from("<II", n.raw, 40)
+                            dev = b0 if b0 else b1
+                            if b0:
+                                ti.devmajor, ti.devminor = (dev >> 8) & 0xff, dev & 0xff
+                            else:
+                                ti.devmajor = (dev & 0xfff00) >> 8
+                                ti.devminor = (dev & 0xff) | ((dev >> 12) & 0xfff00)
+                        tar.addfile(ti)
+                        listing.append(({tarfile.CHRTYPE: "c", tarfile.BLKTYPE: "b"}.get(ti.type, "p"),
+                                         n, "-", path, f"{ti.devmajor}:{ti.devminor}"))
+                    else:
+                        die(f"root: /{path} has an unknown file type")
+                    count += 1
+            gz.close()
+        lines = ["# type\tmode\tuid\tgid\tsize\tsha256\tpath\ttarget"]
+        for kind, n, digest, path, target in listing:
+            size = n.size if kind == "f" else 0
+            lines.append(f"{kind}\t{n.mode & 0o7777:04o}\t{n.uid}\t{n.gid}\t{size}\t{digest}\t{path}\t{target}")
+        data = ("\n".join(lines) + "\n").encode()
+        with open(list_out, "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0) as o:
+                o.write(data)
+        self.skipped = skipped
+        self.count = count
+        return self
+
+
+def read_root_file(image, offset, want):
+    with open(image, "rb") as f:
+        fs = ext2read.Ext2(f, offset)
+        for path, n in fs.walk():
+            if path == want and stat.S_ISREG(n.mode):
+                return b"".join(fs.chunks(n))
+    return None
+
+
+def initrd_members(path):
+    """Names in a gzipped newc cpio, with no external tools."""
+    names = []
+    with gzip.open(path, "rb") as f:
+        data = f.read()
+    pos = 0
+    while pos + 110 <= len(data):
+        if data[pos:pos + 6] not in (b"070701", b"070702"):
+            break
+        fsize = int(data[pos + 54:pos + 62], 16)
+        nsize = int(data[pos + 94:pos + 102], 16)
+        name = data[pos + 110:pos + 110 + nsize - 1].decode("latin-1")
+        if name == "TRAILER!!!":
+            break
+        names.append(name.lstrip("./"))
+        pos = (pos + 110 + nsize + 3) & ~3
+        pos = (pos + fsize + 3) & ~3
+    return names
+
+
+# ------------------------------------------------------------- channels
+
+def channel_dir(repo, ch):
+    if not NAME_RE.match(ch):
+        die(f"bad channel name {ch!r}: lower-case letters, digits, '.', '_' and '-'")
+    d = Path(repo) / "channels" / ch
+    if not (d / "draft").exists():
+        die(f"no channel {ch} in {repo}: run 'copland-repo channel' first")
+    return d
+
+
+def read_draft(d):
+    return [l for l in (d / "draft").read_text().splitlines() if l.strip()]
+
+
+def write_draft(d, lines):
+    order = {"profile": 0, "machines": 1, "summary": 2, "key": 3, "revoke": 4,
+             "system": 5, "image": 6, "package": 7}
+    lines = sorted(set(lines), key=lambda l: (order.get(l.split()[0], 9), l))
+    write_atomic(d / "draft", "".join(l + "\n" for l in lines))
+
+
+def draft_value(lines, key):
+    for l in lines:
+        w = l.split()
+        if w[0] == key:
+            return w[1:]
+    return None
+
+
+def next_number(previous):
+    """Serials and system numbers: always up, and still up after the
+    repository folder was lost, because they follow the clock."""
+    return max(previous + 1, int(time.time()))
+
+
+def repo_name(repo):
+    f = Path(repo) / "repo.conf"
+    if not f.exists():
+        die(f"{repo} is not a Copland repository: run 'copland-repo init' first")
+    for line in f.read_text().splitlines():
+        w = line.split()
+        if w and w[0] == "name":
+            return w[1]
+    return "copland"
+
+
+def manifest_text(fields):
+    return "copland-manifest 1\n" + "".join(f + "\n" for f in fields)
+
+
+def store_manifest(repo, fields, work):
+    data = manifest_text(fields).encode()
+    return store_bytes(repo, data, work)
+
+
+# ------------------------------------------------------------ commands
+
+def cmd_keygen(a):
+    d = Path(a.dir)
+    try:
+        d.resolve().relative_to(ROOT.resolve())
+        inside = not str(d.resolve()).startswith(str((ROOT / "out").resolve()))
+    except ValueError:
+        inside = False
+    if inside:
+        die("keep secret keys outside the git tree (out/ is fine for test keys)")
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    if not NAME_RE.match(a.name):
+        die("bad key name")
+    keyid = sig("keygen", d / f"{a.name}.sec", d / f"{a.name}.pub", "--days", a.days, "--name", a.name).strip()
+    print(f"key {keyid}: secret {d / (a.name + '.sec')} (keep it private, back it up), "
+          f"public {d / (a.name + '.pub')}")
+
+
+def cmd_init(a):
+    r = Path(a.repo)
+    r.mkdir(parents=True, exist_ok=True)
+    (r / "objects" / "sha256").mkdir(parents=True, exist_ok=True)
+    (r / "channels").mkdir(exist_ok=True)
+    if not NAME_RE.match(a.name):
+        die("bad repository name")
+    if not (r / "repo.conf").exists():
+        write_atomic(r / "repo.conf", f"copland-repo 1\nname {a.name}\n")
+    print(r)
+
+
+def cmd_channel(a):
+    repo_name(a.repo)
+    if not NAME_RE.match(a.channel):
+        die("bad channel name")
+    d = Path(a.repo) / "channels" / a.channel
+    d.mkdir(parents=True, exist_ok=True)
+    lines = read_draft(d) if (d / "draft").exists() else []
+    old = draft_value(lines, "profile")
+    if old and old[0] != a.profile:
+        die(f"channel {a.channel} already has profile {old[0]}")
+    lines = [l for l in lines if l.split()[0] not in ("profile", "machines")]
+    lines.append(f"profile {a.profile}")
+    if a.machines:
+        m = a.machines.split()
+        if not all(NAME_RE.match(x) for x in m):
+            die("bad --machines")
+        lines.append("machines " + " ".join(m))
+    write_draft(d, lines)
+    print(f"channel {a.channel}: profile {a.profile}")
+
+
+def check_profile(profile, kernel_config):
+    if not kernel_config:
+        return
+    cfg = Path(kernel_config).read_text().splitlines()
+    has030 = "CONFIG_M68030=y" in cfg
+    if profile == "portable" and not has030:
+        die("the kernel has no 68030 support: a quadra-profile build cannot go on a portable channel")
+    if profile == "quadra" and has030:
+        note("a portable kernel on a quadra channel: it runs, but slower than the quadra build")
+
+
+def system_number(lines):
+    nums = [int(l.split()[1]) for l in lines if l.startswith("system ")]
+    return max(nums, default=0)
+
+
+def build_id_of(image, offset, fallback):
+    b = read_root_file(image, offset, "etc/copland/build")
+    text = b.decode("utf-8", "replace").strip() if b else ""
+    return fallback or text or "unknown"
+
+
+def cmd_add_system(a):
+    d = channel_dir(a.repo, a.channel)
+    lines = read_draft(d)
+    profile = draft_value(lines, "profile")[0]
+    check_profile(profile, a.kernel_config)
+    hda = Path(a.image)
+    _, rootp, bootp = find_parts(hda)
+    with tempfile.TemporaryDirectory(dir=ROOT / "out" if (ROOT / "out").is_dir() else None) as w:
+        w = Path(w)
+        extract_partition(hda, bootp, w / "boot.hfs")
+        kernel = w / "vmlinux"
+        if a.kernel:
+            shutil.copyfile(a.kernel, kernel)
+        else:
+            hfs_get(w / "boot.hfs", "vmlinux", kernel, w)
+        if open(kernel, "rb").read(4) != b"\x7fELF":
+            die("the kernel is not an ELF file")
+        tree = RootTree(hda, rootp["start"] * 512, w).build(w / "root.tar.gz", w / "files.gz")
+        gzip_file(kernel, w / "kernel.gz")
+        k_sha, k_size = store(a.repo, w / "kernel.gz")
+        r_sha, r_size = store(a.repo, w / "root.tar.gz")
+        f_sha, f_size = store(a.repo, w / "files.gz")
+        seq = next_number(system_number(lines))
+        build = build_id_of(hda, rootp["start"] * 512, a.build)
+        if not re.match(r"^[ -~]{1,200}$", build):
+            die("bad build id")
+        fields = [
+            "kind system",
+            f"seq {seq}",
+            f"profile {profile}",
+            f"build {build}",
+            f"date {int(time.time())}",
+            f"part kernel {k_sha} {k_size} gzip {sha256_file(kernel)} {os.path.getsize(kernel)}",
+            f"part root {r_sha} {r_size} tar.gz",
+            f"part files {f_sha} {f_size} gzip",
+        ]
+        m_sha, m_size = store_manifest(a.repo, fields, w)
+    lines = [l for l in lines if not l.startswith("system ")]
+    lines.append(f"system {seq} {m_sha} {m_size}")
+    write_draft(d, lines)
+    left_out = ", ".join(f"{v} {k}" for k, v in sorted(tree.skipped.items()))
+    print(f"system {seq} ({build}) for channel {a.channel}: manifest {m_sha}")
+    print(f"  kernel {k_size} bytes, root {r_size} bytes ({tree.count} entries; left out: {left_out or 'none'})")
+    print("  run 'copland-repo publish' to sign the channel index")
+
+
+def cmd_add_image(a):
+    """A whole image without anything of Apple's: the partition layout,
+    the Linux Boot volume and the root. The Mac takes the driver, the Mac
+    OS volumes and the owner-made files from its own running disk."""
+    d = channel_dir(a.repo, a.channel)
+    if not NAME_RE.match(a.name):
+        die("bad image name")
+    lines = read_draft(d)
+    profile = draft_value(lines, "profile")[0]
+    check_profile(profile, a.kernel_config)
+    hda = Path(a.image)
+    parts, rootp, bootp = find_parts(hda)
+    with tempfile.TemporaryDirectory(dir=ROOT / "out" if (ROOT / "out").is_dir() else None) as w:
+        w = Path(w)
+        layout = []
+        for p in parts:
+            if p["type"] == "Apple_partition_map":
+                src = "map"
+            elif p is bootp:
+                src = "repo boot"
+            elif p is rootp:
+                src = "repo root"
+            elif p["type"].startswith("Apple_Driver") or p["type"] == "Apple_Patches":
+                src = "local driver"
+            elif p["type"] == "Apple_HFS" and p["name"] == "MacOS":
+                src = "local macos"
+            elif p["type"] == "Linux_macbox":
+                src = "local macbox"
+            else:
+                src = "local other"
+            layout.append(f"{p['number']}\t{p['type']}\t{p['name']}\t{p['start']}\t{p['blocks']}\t{src}")
+        with open(hda, "rb") as f:
+            f.seek(0)
+            b0 = f.read(512)
+        total = int.from_bytes(b0[4:8], "big")
+        layout_text = (f"copland-layout 1\nblocks {total}\ndrivers {int.from_bytes(b0[16:18], 'big')}\n"
+                       + "".join(l + "\n" for l in layout))
+        extract_partition(hda, bootp, w / "boot.hfs")
+        names = hfs_list(w / "boot.hfs", w)
+        for n in names:
+            if n not in ("Penguin", "vmlinux", "initrd.gz"):
+                die(f"Linux Boot holds {n!r}: only Penguin, vmlinux and initrd.gz may go into a repository")
+        if "initrd.gz" in names:
+            hfs_get(w / "boot.hfs", "initrd.gz", w / "initrd.gz", w)
+            bad = [m for m in initrd_members(w / "initrd.gz")
+                   if classify(m, keep_rules()) == "local" or looks_like_apple_content(m, b"")]
+            if bad:
+                die(f"the rescue initrd.gz on Linux Boot holds {bad[0]}: build with NO_ROM=1 "
+                    "(scripts/build.sh, make-universal.sh --no-rom) for an image unit")
+        rootname = rootp["name"]
+        tree = RootTree(hda, rootp["start"] * 512, w, identity=True).build(w / "root.tar.gz", w / "files.gz")
+        gzip_file(w / "boot.hfs", w / "boot.hfs.gz")
+        b_sha, b_size = store(a.repo, w / "boot.hfs.gz")
+        r_sha, r_size = store(a.repo, w / "root.tar.gz")
+        f_sha, f_size = store(a.repo, w / "files.gz")
+        l_sha, l_size = store_bytes(a.repo, layout_text.encode(), w)
+        prev = [int(l.split()[2]) for l in lines if l.startswith(f"image {a.name} ")]
+        seq = next_number(max(prev, default=0))
+        build = build_id_of(hda, rootp["start"] * 512, a.build)
+        fields = [
+            "kind image",
+            f"name {a.name}",
+            f"seq {seq}",
+            f"profile {profile}",
+            f"build {build}",
+            f"date {int(time.time())}",
+            f"rootname {rootname}",
+            f"rootsize {rootp['blocks'] * 512}",
+            f"part layout {l_sha} {l_size}",
+            f"part boot {b_sha} {b_size} gzip {sha256_file(w / 'boot.hfs')} {os.path.getsize(w / 'boot.hfs')}",
+            f"part root {r_sha} {r_size} tar.gz",
+            f"part files {f_sha} {f_size} gzip",
+            "local driver macos macbox",
+        ]
+        m_sha, m_size = store_manifest(a.repo, fields, w)
+    lines = [l for l in lines if not l.startswith(f"image {a.name} ")]
+    lines.append(f"image {a.name} {seq} {m_sha} {m_size}")
+    write_draft(d, lines)
+    print(f"image {a.name} {seq} for channel {a.channel}: manifest {m_sha} (boot {b_size}, root {r_size} bytes)")
+
+
+def cmd_add_package(a):
+    d = channel_dir(a.repo, a.channel)
+    if not NAME_RE.match(a.name) or not VERSION_RE.match(a.version):
+        die("bad package name or version")
+    deps = a.depends.split() if a.depends else []
+    if not all(NAME_RE.match(x) for x in deps):
+        die("bad --depends")
+    if bool(a.tree) == bool(a.file):
+        die("give --tree DIR or --file F --path P")
+    lines = read_draft(d)
+    rules = keep_rules()
+    with tempfile.TemporaryDirectory() as w:
+        w = Path(w)
+        tarp = w / "payload.tar.gz"
+        entries = []
+        with open(tarp, "wb") as raw:
+            gz = gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0)
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar:
+                def add(src, rel):
+                    if rel.startswith("/") or ".." in rel.split("/") or classify(rel, rules) != "system":
+                        die(f"a package may not install {rel}")
+                    head = open(src, "rb").read(1026) if os.path.isfile(src) and not os.path.islink(src) else b""
+                    if looks_like_apple_content(rel, head):
+                        die(f"{rel} looks like Mac OS software or a ROM")
+                    ti = tar.gettarinfo(src, rel)
+                    ti.uid = ti.gid = 0
+                    ti.uname = ti.gname = ""
+                    ti.mtime = int(time.time()) if not a.tree else ti.mtime
+                    if ti.isfile():
+                        with open(src, "rb") as i:
+                            tar.addfile(ti, i)
+                        entries.append(rel)
+                    else:
+                        tar.addfile(ti)
+                if a.file:
+                    if not a.path:
+                        die("--file needs --path")
+                    add(a.file, a.path.strip("/"))
+                else:
+                    base = Path(a.tree)
+                    for p in sorted(base.rglob("*")):
+                        add(str(p), str(p.relative_to(base)))
+            gz.close()
+        p_sha, p_size = store(a.repo, tarp)
+        fields = [
+            "kind package",
+            f"name {a.name}",
+            f"version {a.version}",
+            f"profile {draft_value(lines, 'profile')[0]}",
+            f"date {int(time.time())}",
+        ]
+        if deps:
+            fields.append("depends " + " ".join(deps))
+        if a.summary:
+            if not re.match(r"^[ -~]{1,120}$", a.summary):
+                die("bad --summary")
+            fields.append(f"summary {a.summary}")
+        fields.append(f"part payload {p_sha} {p_size} tar.gz")
+        fields += [f"file {e}" for e in entries]
+        m_sha, m_size = store_manifest(a.repo, fields, w)
+    lines = [l for l in lines if not l.startswith(f"package {a.name} ")]
+    lines.append(f"package {a.name} {a.version} {m_sha} {m_size}")
+    write_draft(d, lines)
+    print(f"package {a.name} {a.version} for channel {a.channel}: manifest {m_sha}")
+
+
+def pub_line(pubfile):
+    lines = [l for l in Path(pubfile).read_text().splitlines() if l.strip() and not l.startswith("#")]
+    if len(lines) != 1 or not re.match(r"^key [0-9a-f]{64} [0-9]{1,18}( \S+)?$", lines[0]):
+        die(f"{pubfile}: not a Copland update public key")
+    return lines[0]
+
+
+def cmd_endorse(a):
+    d = channel_dir(a.repo, a.channel)
+    w = pub_line(a.pubfile).split()
+    lines = [l for l in read_draft(d) if not (l.startswith("key ") and l.split()[1] == w[1])]
+    if any(l == f"revoke {w[1][:16]}" for l in lines):
+        die("that key is revoked")
+    lines.append(" ".join(w[:3]))
+    write_draft(d, lines)
+    print(f"channel {a.channel}: the next index carries key {w[1][:16]} (expires {time.ctime(int(w[2]))})")
+
+
+def cmd_revoke(a):
+    d = channel_dir(a.repo, a.channel)
+    if not re.match(r"^[0-9a-f]{16}$", a.keyid):
+        die("KEYID: the 16 hex digits copland-repo keygen printed")
+    lines = [l for l in read_draft(d) if not (l.startswith("key ") and l.split()[1][:16] == a.keyid)]
+    lines.append(f"revoke {a.keyid}")
+    write_draft(d, lines)
+    print(f"channel {a.channel}: key {a.keyid} is revoked from the next index on")
+
+
+def parse_index(text):
+    head, body = {}, []
+    lines = text.splitlines()
+    if not lines or lines[0] != "copland-index 1":
+        die("not a Copland index")
+    for l in lines[1:]:
+        w = l.split()
+        if w and w[0] in ("repo", "channel", "serial", "date", "expires"):
+            head[w[0]] = w[1]
+        else:
+            body.append(l)
+    return head, body
+
+
+def cmd_publish(a):
+    d = channel_dir(a.repo, a.channel)
+    lines = read_draft(d)
+    prev = 0
+    if (d / "index").exists():
+        prev = int(parse_index((d / "index").read_text())[0].get("serial", 0))
+    serial = next_number(prev)
+    now = int(time.time())
+    if not 1 <= a.days <= 3650:
+        die("--days 1 to 3650")
+    head = ["copland-index 1", f"repo {repo_name(a.repo)}", f"channel {a.channel}",
+            f"serial {serial}", f"date {now}", f"expires {now + a.days * 86400}"]
+    text = "".join(l + "\n" for l in head + lines)
+    with tempfile.TemporaryDirectory() as w:
+        idx = Path(w) / "index"
+        idx.write_text(text)
+        sigs = "".join(sig("sign", k, idx) for k in a.key)
+        # refuse to publish what a client with these keys would refuse
+        ring = Path(w) / "ring"
+        ring.write_text("".join(sig_line_key(k) for k in a.key))
+        sig_file = Path(w) / "index.sig"
+        sig_file.write_text(sigs)
+        sig("accept", "--keys", ring, "--channel", a.channel, "--no-write", idx, sig_file)
+    # The signature first, then the index: a client that reads the two
+    # in between sees a mismatch and tries again.
+    write_atomic(d / "index.sig", sigs)
+    write_atomic(d / "index", text)
+    print(f"channel {a.channel}: index serial {serial}, expires {time.strftime('%Y-%m-%d', time.gmtime(now + a.days * 86400))}, "
+          f"signed by {', '.join(s.split()[1] for s in sigs.splitlines())}")
+
+
+def sig_line_key(secret):
+    """The keyring line for a secret key: its .pub beside it (with the
+    expiry the key was made with), or the bare public key."""
+    pub = sig("pubkey", secret).strip()
+    pubfile = Path(secret).with_suffix(".pub")
+    if pubfile.exists():
+        line = pub_line(pubfile)
+        if line.split()[1] != pub:
+            die(f"{pubfile} does not belong to {secret}")
+        return line + "\n"
+    return f"key {pub} {int(time.time()) + 86400 * 3650}\n"
+
+
+def read_object(repo, digest, size, errors):
+    p = object_path(repo, digest)
+    if not p.exists():
+        errors.append(f"missing object {digest}")
+        return None
+    if p.stat().st_size != int(size):
+        errors.append(f"object {digest}: size {p.stat().st_size}, the index says {size}")
+        return None
+    if sha256_file(p) != digest:
+        errors.append(f"object {digest}: damaged (SHA-256 differs)")
+        return None
+    return p
+
+
+def check_manifest(repo, m_path, deep, errors, rules):
+    text = m_path.read_text()
+    lines = text.splitlines()
+    if not lines or lines[0] != "copland-manifest 1":
+        errors.append(f"{m_path.name}: not a manifest")
+        return
+    kind = next((l.split()[1] for l in lines if l.startswith("kind ")), "?")
+    files_ok = {}
+    parts = [l.split() for l in lines if l.startswith("part ")]
+    # the file list before the root, which is checked against it
+    parts.sort(key=lambda w: w[1] != "files")
+    for w in parts:
+        p = read_object(repo, w[2], w[3], errors)
+        if not p:
+            continue
+        if w[1] == "files":
+            entries = {}
+            for row in gzip.open(p, "rt").read().splitlines():
+                if row.startswith("#"):
+                    continue
+                c = row.split("\t")
+                if len(c) != 8:
+                    errors.append(f"{w[2]}: bad file list row")
+                    break
+                entries[c[6]] = c
+            files_ok = entries
+        if w[1] == "kernel" and len(w) >= 7 and deep:
+            h = hashlib.sha256(gzip.open(p).read()).hexdigest()
+            if h != w[5]:
+                errors.append(f"kernel {w[2]}: unpacked SHA-256 differs from the manifest")
+        if w[1] in ("root", "payload") and deep:
+            allowed = {"system", "identity"} if kind == "image" else {"system"}
+            with tarfile.open(p, "r:gz") as tar:
+                for ti in tar:
+                    cls = classify(ti.name, rules)
+                    if cls not in allowed:
+                        errors.append(f"{kind} {w[2]}: carries {ti.name} ({cls})")
+                    if ti.isfile():
+                        data = tar.extractfile(ti).read()
+                        if looks_like_apple_content(ti.name, data[:1026]):
+                            errors.append(f"{kind}: {ti.name} looks like Mac OS software or a ROM")
+                        if files_ok and w[1] == "root":
+                            row = files_ok.get(ti.name)
+                            if not row or (not ti.islnk() and row[5] != hashlib.sha256(data).hexdigest()):
+                                errors.append(f"{kind}: {ti.name} differs from the file list")
+                if files_ok and w[1] == "root":
+                    names = set(tar.getnames())
+                    for path in files_ok:
+                        if path not in names:
+                            errors.append(f"{kind}: {path} is in the file list but not in the root")
+    return kind
+
+
+def cmd_check(a):
+    repo = Path(a.repo)
+    repo_name(repo)
+    rules = keep_rules()
+    errors = []
+    chans = [a.channel] if a.channel else sorted(p.name for p in (repo / "channels").iterdir() if p.is_dir())
+    with tempfile.TemporaryDirectory() as w:
+        ring = Path(w) / "ring"
+        ring.write_text("".join(pub_line(k) + "\n" for k in a.keys))
+        for ch in chans:
+            d = repo / "channels" / ch
+            if not (d / "index").exists():
+                print(f"channel {ch}: not published")
+                continue
+            r = subprocess.run([sig_tool(), "accept", "--keys", str(ring), "--channel", ch, "--no-write",
+                                str(d / "index"), str(d / "index.sig")], capture_output=True, text=True)
+            if r.returncode:
+                errors.append(f"channel {ch}: {r.stderr.strip()}")
+                continue
+            head, body = parse_index((d / "index").read_text())
+            units = 0
+            for l in body:
+                wds = l.split()
+                if not wds or wds[0] not in ("system", "image", "package"):
+                    continue
+                m_sha, m_size = wds[-2], wds[-1]
+                m = read_object(repo, m_sha, m_size, errors)
+                if m:
+                    check_manifest(repo, m, a.deep, errors, rules)
+                    units += 1
+            left = int(head["expires"]) - int(time.time())
+            print(f"channel {ch}: serial {head['serial']}, {units} units, {r.stdout.split()[-1]}, "
+                  f"expires in {left // 86400} days")
+            if left < 7 * 86400:
+                print(f"channel {ch}: WARNING: expires within a week; publish again")
+    for e in errors:
+        print(f"ERROR: {e}")
+    if errors:
+        sys.exit(1)
+    print("repository is consistent")
+
+
+def cmd_list(a):
+    repo = Path(a.repo)
+    for d in sorted((repo / "channels").iterdir()):
+        if not d.is_dir():
+            continue
+        state = "published" if (d / "index").exists() else "not published"
+        print(f"{d.name} ({state})")
+        for l in read_draft(d):
+            print(f"  {l}")
+
+
+def cmd_gc(a):
+    repo = Path(a.repo)
+    keep = set()
+    for d in (repo / "channels").iterdir():
+        for f in ("draft", "index"):
+            if (d / f).exists():
+                for l in (d / f).read_text().splitlines():
+                    w = l.split()
+                    if w and w[0] in ("system", "image", "package"):
+                        keep.add(w[-2])
+    refs = set(keep)
+    for m in keep:
+        p = object_path(repo, m)
+        if p.exists():
+            for l in p.read_text().splitlines():
+                w = l.split()
+                if w and w[0] == "part":
+                    refs.add(w[2])
+    removed = 0
+    for p in (repo / "objects" / "sha256").glob("*/*"):
+        if p.name not in refs:
+            removed += 1
+            if not a.dry_run:
+                p.unlink()
+    print(f"{'would remove' if a.dry_run else 'removed'} {removed} objects, kept {len(refs)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("keygen"); p.add_argument("dir"); p.add_argument("name"); p.add_argument("--days", type=int, default=730)
+    p = sub.add_parser("init"); p.add_argument("repo"); p.add_argument("--name", default="copland")
+    p = sub.add_parser("channel"); p.add_argument("repo"); p.add_argument("channel")
+    p.add_argument("--profile", required=True, choices=PROFILES); p.add_argument("--machines")
+    for name in ("add-system", "add-image"):
+        p = sub.add_parser(name); p.add_argument("repo"); p.add_argument("--channel", required=True)
+        p.add_argument("--image", required=True); p.add_argument("--kernel"); p.add_argument("--kernel-config")
+        p.add_argument("--build")
+        if name == "add-image":
+            p.add_argument("--name", required=True)
+    p = sub.add_parser("add-package"); p.add_argument("repo"); p.add_argument("--channel", required=True)
+    p.add_argument("--name", required=True); p.add_argument("--version", required=True)
+    p.add_argument("--tree"); p.add_argument("--file"); p.add_argument("--path")
+    p.add_argument("--depends"); p.add_argument("--summary")
+    p = sub.add_parser("endorse"); p.add_argument("repo"); p.add_argument("--channel", required=True); p.add_argument("pubfile")
+    p = sub.add_parser("revoke"); p.add_argument("repo"); p.add_argument("--channel", required=True); p.add_argument("keyid")
+    p = sub.add_parser("publish"); p.add_argument("repo"); p.add_argument("--channel", required=True)
+    p.add_argument("--key", action="append", required=True); p.add_argument("--days", type=int, default=30)
+    p = sub.add_parser("check"); p.add_argument("repo"); p.add_argument("--keys", action="append", required=True)
+    p.add_argument("--channel"); p.add_argument("--deep", action="store_true")
+    p = sub.add_parser("list"); p.add_argument("repo")
+    p = sub.add_parser("gc"); p.add_argument("repo"); p.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    {"keygen": cmd_keygen, "init": cmd_init, "channel": cmd_channel, "add-system": cmd_add_system,
+     "add-image": cmd_add_image, "add-package": cmd_add_package, "endorse": cmd_endorse,
+     "revoke": cmd_revoke, "publish": cmd_publish, "check": cmd_check, "list": cmd_list,
+     "gc": cmd_gc}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,7 +4,7 @@
  *
  * Only what can change the flat list of items is kept: whether an element
  * is seen, whether it is a block, its colours, weight, slant, size,
- * alignment, decoration, list marks and left margin. A rule whose
+ * family (of the three Expedition has), alignment, decoration, list marks and left margin. A rule whose
  * declarations are all of other kinds is dropped as it is read, and so is
  * a selector Expedition cannot test: one about the pointer or the focus,
  * about what comes after the element, or ::before and ::after.
@@ -20,6 +20,7 @@ enum {
 	CP_DISPLAY, CP_VIS, CP_COLOR, CP_BG, CP_WEIGHT, CP_SLANT, CP_DECO, CP_ALIGN, CP_SIZE,
 	CP_WHITE, CP_LIST, CP_MARGIN, CP_PADDING, CP_TRANSFORM,
 	CP_POS, CP_TINY_W, CP_TINY_H, CP_OVERFLOW, CP_CLIP, CP_OFF, CP_INDENT_OFF,
+	CP_FAMILY,
 	CP_N,
 	CP_VAR = 200		/* a custom property (--name): only for var() */
 };
@@ -27,6 +28,7 @@ enum { D_BLOCK = 1, D_INLINE, D_LIST, D_NONE };
 enum { CSS_TRANSPARENT = -1 };
 enum { A_LEFT, A_CENTER, A_RIGHT };
 enum { DECO_UNDER = 1, DECO_STRIKE = 2 };
+enum { FAM_SANS, FAM_SERIF, FAM_MONO };
 
 typedef struct CssSheet CssSheet;
 
@@ -111,6 +113,9 @@ void css_inline(const CssCascade *c, const char *text, size_t n, CssStyle *out);
 /* A colour as HTML attributes write it (bgcolor="#ffcc00", "red"): a
  * palette entry, or -1. */
 int css_color_attr(const char *text);
+/* A list of font families (font-family, <font face>): the first that is
+ * known, as FAM_SANS, FAM_SERIF or FAM_MONO, or -1 if none is. */
+int css_family(const char *list);
 /* Does a media list (<link media=...>) hold in a window this wide? If
  * lo and hi are given, [*lo, *hi] is narrowed to the widths at which the
  * answer stays the same. */

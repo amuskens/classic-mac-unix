@@ -19,11 +19,13 @@ if [ ! -f "$base/done" ]; then
     cp -r mbedtls-3.6.8/include tls/
     cp zlib-1.4/{zlib.h,zconf.h} tls/include/
     cp zlib-1.4/libz.a tls/lib/
+    # FTP stays in: Expedition's helper links this libcurl and browses
+    # ftp:// addresses (docs/expedition.md). It costs Git nothing.
     (cd curl-8.23.0
       ./configure -q --host=m68k-linux-gnu --disable-shared --enable-static --disable-threaded-resolver \
         --with-mbedtls="$base/tls" --with-zlib="$base/tls" --without-libpsl --without-libidn2 \
         --without-brotli --without-zstd --without-libssh2 --without-nghttp2 --disable-ldap --disable-ldaps \
-        --disable-ftp --disable-file --disable-rtsp --disable-dict --disable-telnet --disable-tftp \
+        --disable-file --disable-rtsp --disable-dict --disable-telnet --disable-tftp \
         --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-mqtt \
         --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --without-ca-path
       make -sC lib -j"$jobs")

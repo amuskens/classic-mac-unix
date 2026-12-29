@@ -132,6 +132,10 @@ if [ -z "$warmrun" ] && [ -n "$(mem_env COPLAND_MACS_MAX)" ]; then
         esac
     fi
 fi
+# The scanner chosen in MacBox Settings, if it is connected: "--scsiN
+# /dev/sgM" (docs/scsi-passthrough.md). Not for a hidden boot (--warm).
+scanner=
+[ -n "$warmrun" ] || scanner=$(/usr/bin/desk box-scanner "$uid" "i-$key") || scanner=
 # System 7 may lack the CD extension. Present classic HFS volumes and
 # Apple partition maps as disks so the built-in driver can mount them.
 hfs_medium() {
@@ -303,7 +307,7 @@ ulimit -s 512
 set -o pipefail
 launch() {
     # (mac_oom_first: the Mac, not desk, is the OOM killer's choice)
-    ( mac_oom_first; exec /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
+    ( mac_oom_first; exec /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" $scanner --instance "$id" --user "$user" \
         --overlay "$dir/disk/system.delta" ) 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
 }
 restore=${1:-}

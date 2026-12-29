@@ -396,7 +396,9 @@ agent as its startup application:
   fifth number, 1, in `/var/lib/macbox-settings/UID-i-KEY`, read with
   `desk box-finder UID i-KEY`). Root's `/etc/macbox/local-finder` keeps it
   for every launch. Use the setting for an application that sends Apple
-  events to the Finder or needs a control panel.
+  events to the Finder or needs a control panel. **Extensions...** beside
+  it lists and changes the extensions that this installation's System
+  Folder loads ([Startup extensions](control-panels.md#startup-extensions)).
 - The agent sees that `FinderName` names its own process. It opens the
   applications in Startup Items (aliases resolved, never itself), as the
   Finder does, so setup helpers such as Netscape Setup still run.
