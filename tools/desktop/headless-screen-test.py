@@ -63,6 +63,8 @@ cd /src/desktop && make DESK_CROSS= CPUFLAGS= OBJ=/tmp/hobj OUT=$B -j6 >/tmp/bui
 run() { name=$1; shift; "$@" > $OUT/$name.log 2>&1 & p=$!; sleep 1.5; kill $p 2>/dev/null; wait $p; echo "$name exit $?"; }
 run missing $D -f /dev/nofb -S /tmp/s1
 DESK_HEADLESS=0 $D -f /dev/nofb -S /tmp/s2 > $OUT/optout.log 2>&1; echo "optout exit $?"
+# a device that is there but no usable frame buffer is not "no monitor"
+$D -f /dev/null -S /tmp/s9 > $OUT/notfb.log 2>&1; echo "notfb exit $?"
 run none $D -f none -S /tmp/s3
 run size env DESK_HEADLESS_SIZE=800x600 $D -f /dev/nofb -S /tmp/s4
 run badsize env DESK_HEADLESS_SIZE=100x100 $D -f /dev/nofb -S /tmp/s5
@@ -99,6 +101,7 @@ def main():
         ("missing device: memory screen, runs", mem % ("cannot open /dev/nofb: No such file or directory", "640x480") in log("missing")
          and "running, socket /tmp/s1" in log("missing") and "missing exit 0" in text),
         ("DESK_HEADLESS=0 exits 1", "optout exit 1" in text and "no usable" not in log("optout")),
+        ("a device that is no frame buffer exits 1", "notfb exit 1" in text and "no usable" not in log("notfb")),
         ("-f none forces it", mem % ("-f none", "640x480") in log("none") and "running" in log("none")),
         ("DESK_HEADLESS_SIZE=800x600", "800x600 screen in memory" in log("size")),
         ("bad size falls back to 640x480", "DESK_HEADLESS_SIZE=100x100" in log("badsize")

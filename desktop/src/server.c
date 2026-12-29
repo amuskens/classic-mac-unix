@@ -274,6 +274,12 @@ static uint8_t *fb_pixels(void)
 
 /* Why fb_init gave up, for the one line about the screen in memory. */
 static char fb_why[128];
+/* Set when fb_init found no monitor: no frame buffer device at all, or a
+ * screen too small to show anything. Only then does desk fall back to a
+ * screen in memory. A real screen in a format desk cannot draw on keeps
+ * the old exit, so that S49desktop's recovery hands the monitor, keyboard
+ * and mouse to the console instead of to a desktop nobody can see. */
+static int fb_absent;
 enum { FB_MIN_W = 512, FB_MIN_H = 342 };	/* the smallest Mac screen */
 
 static int fb_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -289,14 +295,17 @@ static int fb_refuse(const char *fmt, ...)
 
 static int fb_init(const char *dev, int min_size)
 {
+	fb_absent = 0;
 	fb_fd = open(dev, O_RDWR | O_CLOEXEC);
-	if (fb_fd < 0)
+	if (fb_fd < 0) {
+		fb_absent = errno == ENOENT || errno == ENODEV || errno == ENXIO;
 		return fb_refuse("cannot open %s: %s", dev, strerror(errno));
+	}
 	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0)
 		return fb_refuse("fb ioctl: %s", strerror(errno));
 	/* With no monitor Mac OS keeps a tiny screen in RAM (32x32x1 seen on
 	 * the Quadra 610): nothing could be shown on it */
-	if (min_size && (fb_var.xres < FB_MIN_W || fb_var.yres < FB_MIN_H))
+	if (min_size && (fb_var.xres < FB_MIN_W || fb_var.yres < FB_MIN_H) && (fb_absent = 1))
 		return fb_refuse("%s is %ux%u, smaller than %dx%d", dev, fb_var.xres, fb_var.yres, FB_MIN_W, FB_MIN_H);
 	fb_bpp = fb_var.bits_per_pixel;
 	/* Quadra DAFB calls its padded xRGB framebuffer 24-bit. */
@@ -4015,15 +4024,16 @@ int desk_server_main(int argc, char **argv)
 		}
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	palette_init();
-	/* No usable screen: a screen in memory for Remote Access (fb_memory),
-	 * not for the boot splash. DESK_HEADLESS=0 keeps the old exit and
+	/* No monitor (fb_absent): a screen in memory for Remote Access
+	 * (fb_memory), not for the boot splash. DESK_HEADLESS=0 keeps the old exit and
 	 * takes any screen; DESK_HEADLESS=1 or -f none skips the device. */
 	const char *headless = getenv("DESK_HEADLESS");
 	int fallback = !headless || strcmp(headless, "0");
 	if ((headless && !strcmp(headless, "1")) || !strcmp(fbdev, "none")) {
 		if (fb_memory(!strcmp(fbdev, "none") ? "-f none" : "DESK_HEADLESS=1") < 0)
 			return 1;
-	} else if (fb_init(fbdev, fallback) < 0 && (!fallback || boot == 2 || fb_memory(fb_why) < 0)) {
+	} else if (fb_init(fbdev, fallback) < 0 &&
+	           (!fallback || !fb_absent || boot == 2 || fb_memory(fb_why) < 0)) {
 		fb_release();
 		return 1;
 	}
