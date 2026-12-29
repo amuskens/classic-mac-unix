@@ -1163,7 +1163,23 @@ merged, docs/accounts.md) does this much:
   clients and `desk` after macbox and before it remounts `/` read-only, so a
   disk root stays clean also after Shut Down from the desktop's menu.
   During shutdown, a marker in /run/desk keeps the display in graphics
-  mode. Wait while the Copland emblem is on screen. If the machine stays
+  mode. Wait while the Copland emblem is on screen.
+* **Shut Down and Restart.** Special > Shut Down or Restart, the Users
+  pages and the first-password step's buttons put up "Please wait while
+  Copland shuts down..." (or "restarts...") under the Copland emblem the
+  moment they are chosen, before desk runs `poweroff` or `reboot`. Before,
+  the screen changed only when init's shutdown script reached desk, after
+  the SSH watch, macbox and the print services had stopped: many seconds
+  on a 68030 with nothing to show for the click. The screen is white with
+  black text and a small barber pole, so it reads on a 512x342 1-bit
+  screen; it is a full-screen private panel, so no window, note or page
+  paints over it, and input does nothing. The pole moves 4 times a second
+  (only its bar is repainted) and stops when init stops desk, which leaves
+  the screen as it is. A shutdown started elsewhere (a shell) still gets
+  the same screen, without the pole, when init stops desk. If init has not
+  stopped desk after 90 seconds, the screen goes and the desktop or the
+  page comes back. Mac apps are asked to quit as before
+  (`power_screen.h`; drawing tested in `test_render`). If the machine stays
   on after the hardware power-off attempt, the kernel draws “It is now
   safe to turn off your computer.” Only then use the physical switch.
   Serial shutdown diagnostics remain available. The two QEMU cases are
