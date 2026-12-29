@@ -104,6 +104,7 @@ typedef struct {
 	int32_t ref;		/* WI_IMAGE, WI_CONTROL: which one */
 } WebItem;
 
+enum { WEB_LOGINS = 4 };	/* servers whose names and passwords are kept at once */
 enum { WEB_INDENT = 4, WEB_MARGIN = 8 };
 
 /* How light a palette entry is, 0 to 255. */
@@ -334,6 +335,21 @@ typedef struct {
 	char find[64];		/* the field shown in place of the address while focus is -2 */
 	/* bookmarks: lines of "address<Tab>title" */
 	char *bookmarks;
+	/* Names and passwords given on the sign-in page, for this run only:
+	 * "basic\nname\npassword\n" (or "digest\n...", the way the server
+	 * asked) for each server (scheme://host:port). */
+	struct {
+		char origin[256];
+		char cred[530];
+	} logins[WEB_LOGINS];
+	int login_next;
+	/* The sign-in page in view asks for this address's server. */
+	struct {
+		char url[WEB_URL_MAX];
+		char realm[200];
+		int digest;	/* it asked for HTTP Digest, not Basic */
+		int failed;	/* a name and a password were sent and not taken */
+	} ask;
 	/* loading */
 	int loading;
 	int downloading;	/* the application has a download under way: Command-. stops it */
@@ -419,6 +435,13 @@ const char *web_status(const Web *w);
  * the address asked for; where the server sends the fetch on to another
  * host it is asked again (WEB_COOKIES_HOST). */
 int web_wants_cookies(const Web *w, const char *url);
+/* The name and password given for url's server in this run, as a fetch
+ * sends them (web_fetch_start), or NULL. */
+const char *web_login_for(const Web *w, const char *url);
+/* A reply 401 from url, whose server asks a name and a password for
+ * realm (by HTTP Digest, or else Basic): the sign-in page, of
+ * Expedition's own, in its place. Flags. */
+int web_login_asked(Web *w, const char *url, const char *realm, int digest);
 /* web_init made the home page before the application could read the
  * bookmarks or set web_home_notice (it confines itself in between). Make
  * it again where it stands, if it is the page in view and no other page
@@ -445,6 +468,8 @@ typedef struct {
 	char stage[96];		/* what the helper is doing, for the status line */
 	char error[400];
 	char disposition[300];	/* the Content-Disposition, or "" */
+	char realm[200];	/* a reply 401: what the server asks a name and a password for, or "" */
+	int digest;		/* and it asks by HTTP Digest, not Basic */
 	long long length;	/* the Content-Length, or -1 */
 	/* A download: the body goes to sink as it comes, not into buf, and
 	 * max does not hold. got counts what was written; sink_error is the
@@ -467,8 +492,10 @@ enum {
 	WEB_COOKIES_HOST	/* the jar, for the host of the address only: a redirection to another host is
 				 * not followed but reported in f->moved (what belongs to a page) */
 };
-/* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies);
+/* Start fetching. post, accept and auth may be NULL. auth is a name and a
+ * password, "name\npassword\n" in UTF-8, for a server that asks for them
+ * (web_login_for). 0, or -1 with f->error. */
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies, const char *auth);
 /* Read what has arrived. 1 when the reply is complete (or failed: then
  * f->error is set), 0 while there is more to come, 2 (with f->sniff) when
  * there is enough of it to decide what it is. */

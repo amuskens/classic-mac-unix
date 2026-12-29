@@ -2,7 +2,7 @@
  * expedition-fetch - the network's side of Expedition, the desktop's web
  * browser (docs/expedition.md, desktop/src/web_fetch.c).
  *
- *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] URL
+ *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] [-u] URL
  *
  * Fetches one http, https or ftp address with libcurl and writes the reply
  * to standard output in the form web_fetch.c describes. An FTP folder (an
@@ -13,7 +13,13 @@
  * a command line for others to read). With -s a redirection is followed
  * only while it stays with the host of URL: one that leads to another
  * host is reported as "moved" and not fetched, so that the cookies in the
- * jar go to no host but the one Expedition chose them for.
+ * jar go to no host but the one Expedition chose them for. With -u the
+ * way ("basic" or "digest"), a name and a password, a line each, come
+ * first on standard input (before a form's body), for a server that asks
+ * for them: not on the command line, where others could read them. A
+ * reply 401 says what the server asked in a line "auth basic REALM" or
+ * "auth digest REALM". Basic goes with the first request; Digest needs
+ * the server's challenge first, and so takes two.
  *
  * This is the program that talks to servers nobody vouches for, with a
  * TLS library and an HTTP library in it. Before it looks at its arguments
@@ -88,6 +94,24 @@ static void send_head(void)
 	line("status", num);
 	if (url) line("url", url);
 	if (type) line("type", type);
+	/* a server that asks for a name and a password, and how it names
+	 * what they are for */
+	struct curl_header *ask = NULL;
+	if (!ftp && status == 401 && curl_easy_header(curl, "WWW-Authenticate", 0, CURLH_HEADER, -1, &ask) == CURLHE_OK &&
+	    ask->value && (!strncasecmp(ask->value, "Basic", 5) || !strncasecmp(ask->value, "Digest", 6))) {
+		const char *r = strcasestr(ask->value, "realm=");
+		char realm[200] = "";
+		if (r) {
+			r += 6;
+			int quoted = *r == '"';
+			size_t n = quoted ? strcspn(++r, "\"") : strcspn(r, ", ");
+			snprintf(realm, sizeof realm, "%.*s", (int)(n < sizeof realm ? n : sizeof realm - 1), r);
+		}
+		char said[220];
+		snprintf(said, sizeof said, "%s %s", !strncasecmp(ask->value, "Digest", 6) ? "digest" : "basic",
+			 realm[0] ? realm : "(no name)");
+		line("auth", said);
+	}
 	/* For a download (web_app.c): how much is coming, and the name and
 	 * the "attachment" a server gives a file. */
 	curl_off_t length = -1;
@@ -497,7 +521,9 @@ int main(int argc, char **argv)
 {
 	const char *accept = "text/html,application/xhtml+xml,text/plain;q=0.9,image/png,image/jpeg,image/gif,*/*;q=0.5";
 	const char *jar = NULL;
-	int post = 0, opt;
+	int post = 0, auth = 0, opt;
+	char user[256] = "", password[256] = "";
+	int digest = 0;
 	char errbuf[CURL_ERROR_SIZE] = "", header[400], *body = NULL, *next = NULL;
 	size_t body_n = 0;
 	const char *unconfined = getenv("EXPEDITION_NOSANDBOX");
@@ -513,15 +539,16 @@ int main(int argc, char **argv)
 		out("\n", 1);
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "a:j:ps")) != -1) {
+	while ((opt = getopt(argc, argv, "a:j:psu")) != -1) {
 		if (opt == 'a') accept = optarg;
 		else if (opt == 'j') jar = optarg;
 		else if (opt == 'p') post = 1;
 		else if (opt == 's') stay = 1;
+		else if (opt == 'u') auth = 1;
 		else return 2;
 	}
 	if (optind + 1 != argc || (post && stay)) {
-		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p | -s] url\n");
+		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p | -s] [-u] url\n");
 		return 2;
 	}
 	const char *url = argv[optind];
@@ -531,7 +558,21 @@ int main(int argc, char **argv)
 	}
 	secure = !strncmp(url, "https://", 8);
 	ftp = !strncmp(url, "ftp://", 6);
-	if (ftp && (post || stay)) return 2;	/* deskweb asks neither: pages and their parts are http */
+	if (ftp && (post || stay || auth)) return 2;	/* deskweb asks none of these: they are for http */
+	if (auth) {
+		/* three lines, read a byte at a time: what follows is the form's */
+		char way[16];
+		char *fields[3] = { way, user, password };
+		size_t caps[3] = { sizeof way, sizeof user, sizeof password };
+		for (int f = 0; f < 3; f++) {
+			size_t k = 0;
+			char c;
+			while (read(0, &c, 1) == 1 && c != '\n')
+				if (k + 1 < caps[f]) fields[f][k++] = c;
+			fields[f][k] = 0;
+		}
+		digest = !strcmp(way, "digest");
+	}
 	host_of(url, host, sizeof host);
 	if (post) {
 		size_t cap = 0;
@@ -575,6 +616,12 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
 	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, on_ready);
 	curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, on_socket);
+	if (auth) {
+		/* libcurl sends them to this host only, not where it is sent on to */
+		curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)(digest ? CURLAUTH_DIGEST : CURLAUTH_BASIC));
+		curl_easy_setopt(curl, CURLOPT_USERNAME, user);
+		curl_easy_setopt(curl, CURLOPT_PASSWORD, password);
+	}
 	if (jar) {
 		curl_easy_setopt(curl, CURLOPT_COOKIEFILE, jar);
 		curl_easy_setopt(curl, CURLOPT_COOKIEJAR, jar);

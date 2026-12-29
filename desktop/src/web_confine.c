@@ -282,6 +282,7 @@ struct ask {
 	uint32_t what;
 	uint32_t slot;		/* WEB_SLOT_PAGE or WEB_SLOT_DOWNLOAD */
 	uint32_t post;		/* the helper reads a form's body from its standard input */
+	uint32_t auth;		/* and before it a name and a password (-u) */
 	uint32_t cookies;	/* WEB_NO_COOKIES, WEB_COOKIES or WEB_COOKIES_HOST (web.h) */
 	char accept[160];
 	char url[WEB_URL_MAX];
@@ -442,13 +443,13 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 			 * option of the helper's as text. */
 			int ok = fds[0] >= 0 && text_ok(q.url, sizeof q.url) && text_ok(q.accept, sizeof q.accept) &&
 				 (!strncmp(q.url, "http://", 7) || !strncmp(q.url, "https://", 8) || !strncmp(q.url, "ftp://", 6)) &&
-				 (!q.post || fds[1] >= 0) &&
+				 (!(q.post || q.auth) || fds[1] >= 0) &&
 				 (q.cookies == WEB_NO_COOKIES || q.cookies == WEB_COOKIES || q.cookies == WEB_COOKIES_HOST);
 			pid_t pid = ok ? fork() : -1;
 			if (!pid) {
-				const char *argv[9];
+				const char *argv[10];
 				int k = 0;
-				dup2(q.post ? fds[1] : null, 0);
+				dup2(q.post || q.auth ? fds[1] : null, 0);
 				dup2(fds[0], 1);
 				for (int fd = 3; fd < 256; fd++) close(fd);
 				argv[k++] = helper;
@@ -460,6 +461,7 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 				if (with) argv[k++] = "-j", argv[k++] = with;
 				if (q.post) argv[k++] = "-p";
 				else if (with && q.cookies == WEB_COOKIES_HOST) argv[k++] = "-s";
+				if (q.auth) argv[k++] = "-u";
 				argv[k++] = q.url;
 				argv[k] = NULL;
 				execv(helper, (char *const *)argv);
@@ -505,14 +507,15 @@ static int ask_starter(const struct ask *q, int in, int out, struct answer *a)
 	return n == sizeof *a ? 0 : -1;
 }
 
-int web_launch(int slot, const char *url, const char *accept, int cookies, int in, int out)
+int web_launch(int slot, const char *url, const char *accept, int cookies, int post, int auth, int in, int out)
 {
 	static struct ask q;
 	struct answer a;
 	memset(&q, 0, sizeof q);
 	q.what = ASK_START;
 	q.slot = (uint32_t)slot;
-	q.post = in >= 0;
+	q.post = in >= 0 && post;
+	q.auth = in >= 0 && auth;
 	q.cookies = (uint32_t)cookies;
 	if (strlen(url) >= sizeof q.url || (accept && strlen(accept) >= sizeof q.accept)) return -1;
 	snprintf(q.url, sizeof q.url, "%s", url);
@@ -725,7 +728,7 @@ static void test_helper(const struct test_paths *p, int cookies, const char *exp
 {
 	WebFetch f;
 	if (!p->helper) say("SKIP: the network helper is not installed");
-	else if (web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 65536, cookies)) say("FAIL: the starter did not start the helper: %s", f.error), test_bad++;
+	else if (web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 65536, cookies, NULL)) say("FAIL: the starter did not start the helper: %s", f.error), test_bad++;
 	else {
 		long end = now_ms() + 120000;
 		int done = 0;
@@ -798,20 +801,20 @@ static int test_deskweb(const struct test_paths *p)
 
 	/* The way a page is opened: a file outside the allowed folders. */
 	if (landlock) {
-		int r = web_fetch_start(&f, "file:///etc/passwd", NULL, NULL, 4096, WEB_NO_COOKIES);
+		int r = web_fetch_start(&f, "file:///etc/passwd", NULL, NULL, 4096, WEB_NO_COOKIES, NULL);
 		if (r < 0 && strstr(f.error, "only")) say("PASS: file:///etc/passwd is answered with: %s", f.error);
 		else say("FAIL: file:///etc/passwd: %s", r < 0 ? f.error : "it was read"), test_bad++;
 		web_fetch_stop(&f);
 	}
 	if (landlock) {
 		snprintf(url, sizeof url, "file://%s", p->doc);
-		int r = web_fetch_start(&f, url, NULL, NULL, 4096, WEB_NO_COOKIES);
+		int r = web_fetch_start(&f, url, NULL, NULL, 4096, WEB_NO_COOKIES, NULL);
 		if (r < 0 && strstr(f.error, "only")) say("PASS: a file: address in ~/Documents is answered the same way");
 		else say("FAIL: a file: address in ~/Documents: %s", r < 0 ? f.error : "it was read"), test_bad++;
 		web_fetch_stop(&f);
 	}
 	snprintf(url, sizeof url, "file://%s", saved);
-	allowed(web_fetch_start(&f, url, NULL, NULL, 4096, WEB_NO_COOKIES) || f.n != 12 ? -1 : 0, "opening a file: address in ~/" WEB_SAVE_DIR);
+	allowed(web_fetch_start(&f, url, NULL, NULL, 4096, WEB_NO_COOKIES, NULL) || f.n != 12 ? -1 : 0, "opening a file: address in ~/" WEB_SAVE_DIR);
 	web_fetch_stop(&f);
 	allowed(unlink(saved), "removing the file");
 
@@ -825,7 +828,7 @@ static int test_deskweb(const struct test_paths *p)
 	test_helper(p, WEB_COOKIES_HOST, "this computer itself", "with the jar for one host only, did the same");
 	test_helper(p, WEB_NO_COOKIES, "this computer itself", "without the jar, did the same");
 	if (p->helper) {
-		int r = web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 4096, 7);
+		int r = web_fetch_start(&f, "http://127.0.0.1:1/", NULL, NULL, 4096, 7, NULL);
 		if (r < 0 && strstr(f.error, "could not be started")) say("PASS: the starter starts no helper for a use of the cookie jar it does not know");
 		else say("FAIL: the starter took an unknown use of the cookie jar"), test_bad++;
 		web_fetch_stop(&f);
@@ -1202,9 +1205,9 @@ int web_confine(const char *file, long memory)
 	return state;
 }
 
-int web_launch(int slot, const char *url, const char *accept, int cookies, int in, int out)
+int web_launch(int slot, const char *url, const char *accept, int cookies, int post, int auth, int in, int out)
 {
-	(void)slot; (void)url; (void)accept; (void)cookies; (void)in; (void)out;
+	(void)slot; (void)url; (void)accept; (void)cookies; (void)post; (void)auth; (void)in; (void)out;
 	return -1;
 }
 

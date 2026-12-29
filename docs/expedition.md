@@ -36,7 +36,7 @@ says there is no such server. An address typed with its `http://` or
 | stop loading | Command-. or Escape | red stop sign (replaces Reload while loading) |
 | home page | | blue-roofed house |
 | scroll | arrow keys, Space, Page Up, Page Down, Home, End, the wheel | scroll bar |
-| next field of a form | Tab | click the field |
+| next field of a form | Tab (Shift-Tab: the one before) | click the field |
 | find in the page, find again (back) | Command-F, Command-G (Shift-Command-G), Return in the find field | |
 | select text, copy it | drag across it (Shift-click extends), Command-A, Command-C | Edit menu |
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
@@ -111,6 +111,34 @@ read in the form Unix's `ls -l` writes and in the form Microsoft's servers
 write; a line in another form is shown as it is, without a link. Names in
 UTF-8 are shown as such, and other names as Latin-1. No cookies go to an
 FTP server, and a page on one cannot send a form.
+
+### Signing in
+
+A server that answers 401 and asks for a name and a password (HTTP Basic
+or Digest, as a router's settings page or a members' folder does) gets
+Expedition's own page, **Sign in to HOST**. It names what the server said
+it wanted (its realm, shown as text) and, over plain HTTP, warns that
+anyone on the way can read what is sent. Type the name, Tab, the
+password, and Return: the page is asked for again with them, and takes
+the sign-in page's place in history. A server that refuses them again
+gets the page again, saying so.
+
+- The name and password are kept in memory until Expedition quits, for
+  that scheme, host and port only, and sent to nothing else: not to
+  another port of the host, not over https when given over http. Four
+  servers are kept; a fifth makes Expedition forget the oldest.
+- They go to the helper on its standard input (`-u`: the way, the
+  name and the password, a line each, before any form's body), never in its arguments, where `ps` would show them, and never
+  to an FTP server (FTP takes them in the address).
+- The page is `about:signin`, made by Expedition, and its form is read
+  by Expedition, never sent. A page from the network cannot make it or
+  send a form to it.
+- Basic sends the password as it is, Digest a hash of it. Expedition
+  keeps the way the server asked for with the name and password, so
+  that Basic goes with the first request and costs no extra round trip;
+  Digest needs the server's challenge first and so takes two. Neither is
+  a login form on a web page (that is an ordinary form with cookies),
+  and neither is kept on disk.
 
 ### Downloads
 
@@ -321,8 +349,8 @@ address, escaped (checked against the links in FrogFind's own results on
   QEMU on the same day, alone and from the confined browser (see Tests);
   it has not been tried on a Mac, where that handshake is the slow part.
   Searches still go over plain HTTP (see below).
-- A name and password in the address (`https://user:secret@host/`) are
-  not sent.
+- A name and password in the address (`https://user:secret@host/`), or
+  given on the sign-in page, are not sent.
 - Nothing is offered or sent for an address FrogFind could not fetch: a
   file, a host that is a number (`192.168.1.1`), a name without a dot
   (`intranet`), or one that ends in local, localhost, localdomain, lan,
@@ -892,6 +920,9 @@ If a page takes over `deskweb` it can:
   off), read `/usr/share/doc`, and read
   the file the window was opened with (from Finder or the command line)
   and, where that was allowed, its folder;
+- read the names and passwords given on the sign-in page since
+  Expedition started (they are in its memory), and send them to any
+  server;
 - leave files in `~/Downloads/Expedition`. None can be a program for
   Linux (no execute bit, no folder, no link). But Finder acts on a file's
   ending when it is double-clicked (an archive is expanded, a disk image

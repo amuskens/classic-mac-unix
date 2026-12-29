@@ -203,7 +203,7 @@ static void test_urls(void)
 		WebFetch fetch;
 		web_url_file(path, out, sizeof out);
 		web_url_typed(out, typed, sizeof typed, &guessed);
-		int r = web_fetch_start(&fetch, typed, NULL, NULL, 1 << 16, WEB_NO_COOKIES);
+		int r = web_fetch_start(&fetch, typed, NULL, NULL, 1 << 16, WEB_NO_COOKIES, NULL);
 		CHECK(!r && fetch.done && fetch.n == 8 && !memcmp(fetch.buf, "<p>found", 8),
 		      "a file with # ? and %% in its name opens: %s", r ? fetch.error : "");
 		web_fetch_stop(&fetch);
@@ -2804,7 +2804,7 @@ static void test_downloads(void)
 	web_fetch_init();
 	web_confine_start(web_fetch_helper(), web_fetch_jar());
 	WebFetch fetch;
-	CHECK(!web_fetch_start(&fetch, "http://a.test/x.zip", NULL, NULL, 4096, WEB_COOKIES), "the helper starts: %s", fetch.error);
+	CHECK(!web_fetch_start(&fetch, "http://a.test/x.zip", NULL, NULL, 4096, WEB_COOKIES, NULL), "the helper starts: %s", fetch.error);
 	fetch.sniff = 1;
 	int r = 0, sniffed = 0, fd = -1;
 	snprintf(out, sizeof out, "%s/x.zip.part", dir);
@@ -2838,7 +2838,7 @@ static void test_downloads(void)
 	f = fopen(helper, "w");
 	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\nPK'\n");
 	fclose(f);
-	web_fetch_start(&fetch, "http://a.test/y.zip", NULL, NULL, 4096, WEB_COOKIES);
+	web_fetch_start(&fetch, "http://a.test/y.zip", NULL, NULL, 4096, WEB_COOKIES, NULL);
 	fetch.sniff = 1;
 	r = 0;
 	for (int spins = 0; spins < 100000 && r != 1; spins++) {
@@ -2854,7 +2854,7 @@ static void test_downloads(void)
 	f = fopen(helper, "w");
 	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\n'\nhead -c 100000 /dev/zero\n");
 	fclose(f);
-	web_fetch_start(&fetch, "http://a.test/z.zip", NULL, NULL, 4096, WEB_COOKIES);
+	web_fetch_start(&fetch, "http://a.test/z.zip", NULL, NULL, 4096, WEB_COOKIES, NULL);
 	fetch.sniff = 1;
 	r = 0;
 	for (int spins = 0; spins < 100000 && r != 1; spins++) {
@@ -2985,6 +2985,103 @@ static void test_ftp(void)
 	CHECK(!(flags & WEB_GO), "nor one typed with its scheme");
 }
 
+/* Signing in (web.c, web_fetch.c): a server that asks for a name and a
+ * password gets them from Expedition's own page, and from then on gets
+ * them, and no other server does. */
+static void test_signin(void)
+{
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_open(&web, "http://router.test/admin/");
+	int flags = web_login_asked(&web, "http://router.test/admin/", "Router \"admin\" <b>", 0);
+	CHECK(!strcmp(web.url, "about:signin") && !strcmp(web_title(&web), "Sign in to router.test") && !web.loading,
+	      "the sign-in page: %s, %s", web.url, web_title(&web));
+	CHECK(strstr(all_text(&web.doc), "Router \"admin\" <b>") && strstr(all_text(&web.doc), "not secure"),
+	      "it names what the server asked for, as text, and that the connection is not secure");
+	CHECK(web.focus > 0 && web.doc.controls[web.focus - 1].type == WC_TEXT, "the name field has the keys");
+	CHECK(!web_login_for(&web, "http://router.test/admin/"), "nothing is kept before it is given");
+	type("anders");
+	key(15, 0)	/* Tab */;
+	type("s\x8e""cret");	/* MacRoman e acute */
+	CHECK(web.focus > 0 && web.doc.controls[web.focus - 1].type == WC_PASSWORD, "Tab: the password field");
+	key(15, DESK_MOD_SHIFT);
+	CHECK(web.doc.controls[web.focus - 1].type == WC_TEXT && !strcmp(web.doc.controls[web.focus - 1].edit, "anders"), "Shift-Tab: back to the name");
+	key(15, 0);
+	flags = key(28, 0)	/* Return */;
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://router.test/admin/") && !web.req.post,
+	      "Return asks for the page again: %s", web.req.url);
+	const char *cred = web_login_for(&web, "http://router.test/other/page?x");
+	CHECK(cred && !strcmp(cred, "basic\nanders\ns\xc3\xa9" "cret\n"), "kept for the server, in UTF-8: %s", cred ? cred : "(none)");
+	CHECK(web_login_for(&web, "http://ROUTER.test/") && web_login_for(&web, "http://user@router.test/"), "whatever the case of its name");
+	CHECK(!web_login_for(&web, "https://router.test/") && !web_login_for(&web, "http://router.test:8080/") &&
+	      !web_login_for(&web, "http://other.test/") && !web_login_for(&web, "ftp://router.test/"),
+	      "and for no other scheme, port or server");
+	web_page(&web, "http://router.test/admin/", "text/html", strdup("<title>Admin</title><p>in"), 25, 0);
+	CHECK(!strcmp(web_title(&web), "Admin") && web.hist_n == 2 && !strcmp(web.hist[1].url, "http://router.test/admin/"),
+	      "the page takes the sign-in page's place in history: %d %s", web.hist_n, web.hist[web.hist_n - 1].url);
+	/* not taken: asked again, saying so */
+	web_open(&web, "http://router.test/admin/");
+	web_login_asked(&web, "http://router.test/admin/", "Router", 0);
+	CHECK(strstr(all_text(&web.doc), "did not take"), "a second refusal says the name and password were not taken");
+	/* a secure server's page does not warn */
+	web_open(&web, "https://files.test/");
+	web_login_asked(&web, "https://files.test/", "Files", 1);
+	CHECK(!strstr(all_text(&web.doc), "not secure"), "no warning over https");
+	key(28, 0)	/* Return */;
+	CHECK(web_login_for(&web, "https://files.test/") && !strncmp(web_login_for(&web, "https://files.test/"), "digest\n\n\n", 9),
+	      "kept to be sent as the server asked, by Digest");
+	/* the page is Expedition's own: a network page's form cannot reach it */
+	web_open(&web, "http://evil.test/");
+	web_page(&web, "http://evil.test/", "text/html",
+		 strdup("<form action=\"about:signin\"><input name=user value=x><input name=pass value=y><input type=submit></form>"), 96, 0);
+	web.focus = 1;
+	flags = key(28, 0)	/* Return */;
+	CHECK(!strstr(web.req.url, "about:") && !web_login_for(&web, "http://evil.test/"), "a page's form to about:signin keeps nothing");
+	for (int i = 0; i < WEB_LOGINS + 2; i++) {
+		char u[64];
+		snprintf(u, sizeof u, "http://h%d.test/", i);
+		web_login_asked(&web, u, "x", 0);
+		flags = key(28, 0)	/* Return */;
+	}
+	CHECK(web_login_for(&web, "http://h5.test/") && !web_login_for(&web, "http://h0.test/"), "the oldest is forgotten when there are too many");
+
+	/* The helper gets them on its standard input, before a form's body. */
+	char dir[] = "/tmp/test_web_auth.XXXXXX", helper[200];
+	if (!mkdtemp(dir)) return;
+	snprintf(helper, sizeof helper, "%s/helper", dir);
+	FILE *f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 401\\nauth digest Router\\n\\n'\necho \"args $*\"\ncat\n");
+	fclose(f);
+	chmod(helper, 0755);
+	setenv("EXPEDITION_FETCH", helper, 1);
+	setenv("EXPEDITION_NOSANDBOX", "1", 1);
+	setenv("HOME", dir, 1);
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	WebFetch fetch;
+	CHECK(!web_fetch_start(&fetch, "http://router.test/", "a=1", NULL, 4096, WEB_NO_COOKIES, "basic\nanders\npw\n"), "started: %s", fetch.error);
+	for (int spins = 0; spins < 100000 && !web_fetch_read(&fetch); spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		poll(&pf, 1, 1000);
+	}
+	CHECK(fetch.status == 401 && !strcmp(fetch.realm, "Router") && fetch.digest, "the reply asks, by Digest: %d %s", fetch.status, fetch.realm);
+	CHECK(fetch.n - fetch.body == strlen("args -p -u http://router.test/\nbasic\nanders\npw\na=1") &&
+	      !memcmp(fetch.buf + fetch.body, "args -p -u http://router.test/\nbasic\nanders\npw\na=1", fetch.n - fetch.body),
+	      "-u, and the name and password first on standard input: %.*s", (int)(fetch.n - fetch.body), fetch.buf + fetch.body);
+	web_fetch_stop(&fetch);
+	CHECK(web_fetch_start(&fetch, "ftp://router.test/", NULL, NULL, 4096, WEB_NO_COOKIES, "a\nb\n"), "none to an FTP server");
+	unlink(helper);
+	char sub[300];
+	static const char *const made[] = { ".config/expedition-cookies", ".config" };
+	for (int i = 0; i < 2; i++) {
+		snprintf(sub, sizeof sub, "%s/%s", dir, made[i]);
+		rmdir(sub);
+	}
+	rmdir(dir);
+	unsetenv("EXPEDITION_FETCH");
+	unsetenv("EXPEDITION_NOSANDBOX");
+}
+
 /* The order the application starts in (web_app.c): the window and its home
  * page first, then the confinement, and only then the bookmarks and the
  * reason Expedition is not confined, if there is one. */
@@ -3053,6 +3150,7 @@ int main(int argc, char **argv)
 	test_start_order();
 	test_downloads();
 	test_ftp();
+	test_signin();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

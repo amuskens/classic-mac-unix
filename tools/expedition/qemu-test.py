@@ -25,7 +25,9 @@ limits are set, descriptors it was handed are closed, the home page it
 starts with lists the bookmark, that an archive downloads whole, that an
 attachment is kept under the server's name, that Command-. stops a
 download and leaves no part behind, that a page opens while a download
-goes on, and that no system call was refused on the way. Then reading (docs/expedition.md, "Reading"
+goes on, that a server asking for a name and a password gets them from
+the sign-in page (and that the password is in no program's arguments),
+and that no system call was refused on the way. Then reading (docs/expedition.md, "Reading"
 and "Cookies"), all of it in the confined browser: a page whose pictures
 and style sheet are sent on to the same host, to another host of its site
 and to another site, where the cookies of that other site must stay
@@ -108,6 +110,22 @@ class Handler(SimpleHTTPRequestHandler):
         hops = {"/hop-same": "/pic.png?same", "/hop-site": f"http://{IMG}:{port}/pic.png?site",
                 "/hop-other": f"http://{WHARF}:{port}/pic.png?other", "/hop-chain": f"http://{WHARF}:{port}/hop-back",
                 "/hop-back": f"http://{QUAY}:{port}/pic.png?back", "/sheet-hop": f"http://{WHARF}:{port}/site.css?hop"}
+        if self.path.startswith("/private"):
+            # a page behind HTTP Basic sign-in (docs/expedition.md, "Signing in")
+            given = self.headers.get("Authorization", "")
+            signins.append(given)
+            if given != "Basic " + __import__("base64").b64encode(b"anders:s3cret").decode():
+                body = b"<title>No</title><p>Not without a name and a password.</p>"
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Test Area"')
+            else:
+                body = b"<title>Private</title><p>Inside the private page.</p>"
+                self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/attach"):
             # a page, sent as an attachment under a name of its own
             body = b"<p>kept, not shown</p>"
@@ -157,6 +175,7 @@ def serve(tls):
     return server.server_port
 
 
+signins = []
 plain, secure = serve(False), serve(True)
 
 # An FTP server for the ftp:// steps, with only what libcurl asks of one in
@@ -609,6 +628,34 @@ try:
            "slow-2.bin.part" in listing(), listing()[-400:])
     got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow-2.bin 2>/dev/null"), 90, 3)
     d.step("and the download still comes whole", bool(got), listing()[-400:])
+
+    # Signing in (docs/expedition.md, "Signing in"), in the confined browser.
+    go(f"http://10.0.2.2:{plain}/private.html")
+    d.wait_for(lambda: len(signins) >= 1, 20, 1)
+    time.sleep(3)
+    d.screen("10e-signin")
+    d.type("wrong")
+    d.key("tab")
+    d.type("guess")
+    d.key("ret")
+    d.wait_for(lambda: len(signins) >= 2, 20, 1)
+    time.sleep(3)
+    d.screen("10e-signin-again")
+    d.type("anders")
+    d.key("tab")
+    d.type("s3cret")
+    d.key("ret")
+    d.wait_for(lambda: len(signins) >= 3, 20, 1)
+    time.sleep(3)
+    d.key("meta_l-s")
+    time.sleep(2)
+    page = d.sh(f"cat {saved}/private.html 2>&1")
+    d.step("a server that asks for a name and a password gets them from the sign-in page, and the page comes",
+           "Inside the private page" in page and len(signins) == 3 and signins[0] == "" and signins[1].startswith("Basic ")
+           and signins[2].startswith("Basic "), f"{signins} {page[:200]}")
+    d.step("Basic goes with the first request: one request for each try", len(signins) == 3, str(signins))
+    procs = d.sh("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -c 's3[c]ret'")
+    d.step("the password is in no program's arguments", procs.strip().splitlines()[-1] == "0", procs)
 
     # FTP (docs/expedition.md, "FTP"), in the confined browser.
     ftp = f"ftp://10.0.2.2:{ftp_port}"
