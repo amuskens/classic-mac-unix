@@ -16,6 +16,13 @@
 # about 1% at that rate. Not a shell loop: busybox reads /proc a byte at a
 # time, and another SSH exec just before the test spoils the run.
 #
+# USR=1 sends SIGUSR2 to macbox in each snapshot, before Return and after
+# the test, so both fall outside the timed part; macbox writes its trap
+# counters to its log at each, and the run copies the end of that log to
+# OUTDIR/TAG-N-MODE.usr. The difference is what the test cost. (A signal
+# during the test spoils it: the dump runs through a pipe into awk and
+# took a visible run from 0.75 to 0.41.)
+#
 # PRE=S waits S seconds between the first snapshot and Return, so that
 # bluescsi-wifi, polled fast by the SSH traffic, is back at its slow idle
 # rate when the test starts (it takes about 20 s, bluescsi_poll.h).
@@ -29,12 +36,13 @@ sock=$1 ctl=$2 out=$3 tag=$4; shift 4
 here=$(cd "$(dirname "$0")" && pwd)
 rfb() { python3 "$here/rfb.py" "$sock" "$@"; }
 snap() {
-	ssh -S "$ctl" quadra "M='$1';" '
+	ssh -S "$ctl" quadra "M='$1'; U='${2:-}';" '
 		cat /proc/uptime; head -1 /proc/stat; grep ^MacBox /proc/[0-9]*/status 2>/dev/null
 		cat /proc/[0-9]*/stat 2>/dev/null
 		cat /proc/$(pgrep -x macbox)/task/*/stat 2>/dev/null
-		grep -E "^(switch_mm|flush_mm|page|kflush_line|kflush_page) " /proc/m68k_atc
+		grep -E "^(switch_mm|flush_mm|page|kflush_line|kflush_page|kflush_all) " /proc/m68k_atc
 		grep -E "timer|ESP|ADB" /proc/interrupts
+		[ -z "$U" ] || { doas -n kill -USR2 $(pgrep -x macbox); sleep 2; }
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
 }
@@ -44,17 +52,18 @@ for mode in "$@"; do
 	i=$((i + 1))
 	f=$out/$tag-$i-$mode
 	rfb click 320 176 wait 2 click 300 133 wait 1.5 key cmd-r wait 3 move 600 400
-	snap "${TS:-}" >"$f.0"
+	snap "${TS:-}" "${USR:-}" >"$f.0"
 	if [ "$mode" = minimised ]; then
 		rfb key return wait 0.3 key cmd-m wait 45
-		snap "" >"$f.1"
+		snap "" "${USR:-}" >"$f.1"
 		rfb move 320 479 wait 2 click "${DOCKX:-470}" "${DOCKY:-458}" wait 4 move 600 400 wait 1
 	else
 		rfb key return wait 45
-		snap "" >"$f.1"
+		snap "" "${USR:-}" >"$f.1"
 	fi
 	rfb shot "$f.png"
 	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra 'cat /tmp/ts.out' >"$f.ts"
+	[ -z "${USR:-}" ] || ssh -S "$ctl" quadra 'doas -n sh -c "tail -n 80 \$(ls -t /var/log/macbox-box*.log | head -1)"' >"$f.usr"
 	cpu=$(python3 "$here/score-read.py" "$f.png" | awk '{print $2}')
 	# The test takes about 5 s of the Mac thread: fewer than 300 user
 	# samples means it never ran and the shot shows the previous result.
