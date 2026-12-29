@@ -1756,7 +1756,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			case KEY_R: return act(w, B_RELOAD) | WEB_REDRAW;
 			case KEY_LEFTBRACE: case KEY_LEFT: return act(w, B_BACK) | WEB_REDRAW;
 			case KEY_RIGHTBRACE: case KEY_RIGHT: return act(w, B_FWD) | WEB_REDRAW;
-			case KEY_DOT: return w->loading ? WEB_STOP | WEB_REDRAW : 0;
+			case KEY_DOT: return w->loading || w->downloading ? WEB_STOP | WEB_REDRAW : 0;
 			case KEY_F:
 				focus_field(w, -2, 1);
 				return WEB_REDRAW;

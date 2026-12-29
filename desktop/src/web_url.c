@@ -300,3 +300,127 @@ void web_url_typed(const char *typed, char *out, size_t size, int *guessed)
 	int at = snprintf(out, size, WEB_SEARCH "?q=");
 	if (at > 0 && (size_t)at < size) web_url_escape(t, out + at, size - at);
 }
+
+/* ------------------------------------------------------------ downloads */
+
+int web_download_wanted(const char *type, const char *disposition, const char *body, size_t n, const char *url)
+{
+	const char *d = disposition ? disposition : "";
+	while (*d == ' ' || *d == '\t') d++;
+	if (!strncasecmp(d, "attachment", 10) && (!d[10] || d[10] == ';' || d[10] == ' ')) return 1;
+	return web_content_kind(type, body, n, url ? url : "") == 0;
+}
+
+static int hexval(int c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+}
+
+/* The value of parameter key= in a Content-Disposition: quoted, or a
+ * token; with star (filename*=charset'lang'value) percent-escapes are
+ * undone. "" if there is none. */
+static void disposition_param(const char *d, const char *key, int star, char *out, size_t size)
+{
+	size_t kn = strlen(key), k = 0;
+	out[0] = 0;
+	for (const char *p = d; (p = strchr(p, ';')); ) {
+		p++;
+		while (*p == ' ' || *p == '\t') p++;
+		if (strncasecmp(p, key, kn)) continue;
+		const char *v = p + kn;
+		if (star != (*v == '*')) continue;
+		v += star;
+		while (*v == ' ') v++;
+		if (*v++ != '=') continue;
+		while (*v == ' ') v++;
+		if (star) {
+			/* charset'language'value: the value is UTF-8 or Latin-1, escaped */
+			const char *q = strchr(v, '\'');
+			if (q && (q = strchr(q + 1, '\''))) v = q + 1;
+			for (; *v && *v != ';' && *v != ' ' && k + 1 < size; v++) {
+				if (*v == '%' && hexval(v[1]) >= 0 && hexval(v[2]) >= 0) {
+					out[k++] = (char)(hexval(v[1]) << 4 | hexval(v[2]));
+					v += 2;
+				} else out[k++] = *v;
+			}
+		} else if (*v == '"') {
+			for (v++; *v && *v != '"' && k + 1 < size; v++) {
+				if (*v == '\\' && v[1]) v++;
+				out[k++] = *v;
+			}
+		} else
+			for (; *v && *v != ';' && *v != ' ' && k + 1 < size; v++) out[k++] = *v;
+		out[k] = 0;
+		return;
+	}
+}
+
+/* A name made of letters a file name can safely have: what else there is
+ * (a slash, a control character, a byte of UTF-8) becomes '_'. */
+static size_t clean_name(const char *from, size_t n, char *name, size_t size)
+{
+	char t[256];
+	size_t k = 0;
+	/* only the last part of a path: "../../x" is "x" */
+	for (size_t i = n; i > 0; i--)
+		if (from[i - 1] == '/' || from[i - 1] == '\\') {
+			from += i;
+			n -= i;
+			break;
+		}
+	for (size_t i = 0; i < n && k + 1 < sizeof t; i++) {
+		unsigned char c = (unsigned char)from[i];
+		t[k++] = isalnum(c) || strchr(".-_+()[], ", c) ? (char)c : '_';
+	}
+	t[k] = 0;
+	/* no hidden file, no name that is all blanks and dots */
+	size_t lead = 0;
+	while (lead < k && (t[lead] == '.' || t[lead] == ' ')) lead++;
+	memmove(t, t + lead, k - lead + 1);
+	k -= lead;
+	while (k && t[k - 1] == ' ') t[--k] = 0;
+	/* at most 63 bytes, and what it is given, keeping the ending
+	 * ("archive.tar.gz" keeps ".gz") */
+	size_t most = size - 1 < 63 ? size - 1 : 63;
+	if (k > most) {
+		const char *dot = strrchr(t, '.');
+		size_t ext = dot && strlen(dot) <= 10 && strlen(dot) < most ? strlen(dot) : 0;
+		memmove(t + most - ext, t + k - ext, ext + 1);
+		k = most;
+	}
+	memcpy(name, t, k + 1);
+	return k;
+}
+
+void web_download_name(const char *url, const char *disposition, char *name, size_t size)
+{
+	char given[256];
+	if (!size) return;
+	name[0] = 0;
+	if (disposition && disposition[0]) {
+		disposition_param(disposition, "filename", 1, given, sizeof given);
+		if (!given[0]) disposition_param(disposition, "filename", 0, given, sizeof given);
+		if (given[0] && clean_name(given, strlen(given), name, size)) return;
+	}
+	const char *u = url ? url : "";
+	const char *h = strstr(u, "://");
+	h = h ? h + 3 : u;
+	size_t end = strcspn(h, "?#"), start = end, host = strcspn(h, "/?#");
+	while (start > host && h[start - 1] != '/') start--;
+	/* the last part of the path, its escapes undone */
+	char part[256];
+	size_t k = 0;
+	for (size_t i = start; i < end && k + 1 < sizeof part; i++) {
+		if (h[i] == '%' && hexval(h[i + 1]) >= 0 && hexval(h[i + 2]) >= 0) {
+			part[k++] = (char)(hexval(h[i + 1]) << 4 | hexval(h[i + 2]));
+			i += 2;
+		} else part[k++] = h[i];
+	}
+	if (k && clean_name(part, k, name, size)) return;
+	/* the host, without a user's name before it */
+	const char *at = memchr(h, '@', host);
+	if (at) h = at + 1;
+	size_t hn = strcspn(h, "/:?#");
+	if (hn && clean_name(h, hn, name, size)) return;
+	snprintf(name, size, "download");
+}

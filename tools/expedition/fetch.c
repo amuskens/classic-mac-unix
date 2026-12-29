@@ -75,6 +75,16 @@ static void send_head(void)
 	line("status", num);
 	if (url) line("url", url);
 	if (type) line("type", type);
+	/* For a download (web_app.c): how much is coming, and the name and
+	 * the "attachment" a server gives a file. */
+	curl_off_t length = -1;
+	if (!curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) && length >= 0) {
+		snprintf(num, sizeof num, "%lld", (long long)length);
+		line("length", num);
+	}
+	struct curl_header *disposition = NULL;
+	if (curl_easy_header(curl, "Content-Disposition", 0, CURLH_HEADER, -1, &disposition) == CURLHE_OK && disposition->value)
+		line("disposition", disposition->value);
 	out("\n", 1);
 	head_sent = 1;
 }

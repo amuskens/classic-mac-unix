@@ -22,8 +22,10 @@ page is saved in Expedition's own folder, a local file opens only where it
 may (also one named by its whole path, as Finder starts Expedition for a
 page that is double-clicked), an address on this computer is refused, the
 limits are set, descriptors it was handed are closed, the home page it
-starts with lists the bookmark, and that no system call was refused on the
-way. Then reading (docs/expedition.md, "Reading"
+starts with lists the bookmark, that an archive downloads whole, that an
+attachment is kept under the server's name, that Command-. stops a
+download and leaves no part behind, that a page opens while a download
+goes on, and that no system call was refused on the way. Then reading (docs/expedition.md, "Reading"
 and "Cookies"), all of it in the confined browser: a page whose pictures
 and style sheet are sent on to the same host, to another host of its site
 and to another site, where the cookies of that other site must stay
@@ -61,8 +63,12 @@ out.mkdir(parents=True, exist_ok=True)
 site = out / "site"
 site.mkdir(exist_ok=True)
 shutil.copy("desktop/tests/web/basic.html", site / "page.html")
+shutil.copy("desktop/tests/web/basic.html", site / "during.html")
 shutil.copy("desktop/tests/pics/smooth.rgb.png", site / "pic.png")
 (site / "index.html").write_text("<title>Secret</title><p>This page must not be shown.</p>")
+# Downloads: an archive, kept whole and checked by its digest.
+(site / "big.zip").write_bytes(os.urandom(600_000))
+SLOW_CHUNKS, SLOW_CHUNK = 40, 32 << 10     # 1.25 MB in about ten seconds
 
 seen = []
 cookies = []    # the Cookie header of each request
@@ -100,6 +106,30 @@ class Handler(SimpleHTTPRequestHandler):
         hops = {"/hop-same": "/pic.png?same", "/hop-site": f"http://{IMG}:{port}/pic.png?site",
                 "/hop-other": f"http://{WHARF}:{port}/pic.png?other", "/hop-chain": f"http://{WHARF}:{port}/hop-back",
                 "/hop-back": f"http://{QUAY}:{port}/pic.png?back", "/sheet-hop": f"http://{WHARF}:{port}/site.css?hop"}
+        if self.path.startswith("/attach"):
+            # a page, sent as an attachment under a name of its own
+            body = b"<p>kept, not shown</p>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Disposition", 'attachment; filename="Report 1.html"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/slow"):
+            # a download that takes a while: to stop, and to browse beside
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(SLOW_CHUNKS * SLOW_CHUNK))
+            self.end_headers()
+            try:
+                for _ in range(SLOW_CHUNKS):
+                    self.wfile.write(b"s" * SLOW_CHUNK)
+                    self.wfile.flush()
+                    time.sleep(0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if self.path in hops:
             self.send_response(302)
             self.send_header("Location", hops[self.path])
@@ -468,6 +498,40 @@ try:
     d.sh("(echo -e 'HTTP/1.0 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n<p>loopback</p>' | nc -l -p 8099 >/tmp/loopback.got 2>&1 &) ; sleep 1")
     d.step("an address on this computer does not open", not opens("http://127.0.0.1:8099/loop.html", "loop.html", 6))
     d.screen("10b-loopback-refused")
+
+    # Downloads (docs/expedition.md, "Downloads"), in the confined browser.
+    def go(address):
+        d.key("meta_l-l")
+        d.type(address)
+        d.key("ret")
+
+    def listing():
+        return d.sh(f"ls -l {saved}")
+
+    want = __import__("hashlib").md5((site / "big.zip").read_bytes()).hexdigest()
+    go(f"10.0.2.2:{plain}/big.zip")
+    got = d.wait_for(lambda: want in d.sh(f"md5sum {saved}/big.zip 2>/dev/null"), 90, 3)
+    d.screen("10c-downloaded")
+    d.step("a link to an archive downloads all of it into Downloads/Expedition", bool(got), listing()[-400:])
+    d.step("and leaves no part file behind", ".part" not in listing(), listing()[-400:])
+    go(f"10.0.2.2:{plain}/attach?1")
+    got = d.wait_for(lambda: "Report 1.html" in listing(), 30, 2)
+    d.step("a page sent as an attachment is kept under the name the server gives", bool(got), listing()[-400:])
+    go(f"10.0.2.2:{plain}/slow.bin")
+    time.sleep(4)
+    part = listing()
+    d.screen("10d-downloading")
+    d.key("meta_l-dot")
+    time.sleep(3)
+    after = listing()
+    d.step("a download under way is written to a part file", "slow.bin.part" in part, part[-300:])
+    d.step("Command-. stops it and removes the part", "slow.bin" not in after, after[-300:])
+    go(f"10.0.2.2:{plain}/slow.bin?2")
+    time.sleep(3)
+    d.step("a page opens while a download goes on", opens(f"10.0.2.2:{plain}/during.html", "during.html", 6) and
+           "slow.bin.part" in listing(), listing()[-400:])
+    got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow.bin 2>/dev/null"), 90, 3)
+    d.step("and the download still comes whole", bool(got), listing()[-400:])
     got = d.sh("cat /tmp/loopback.got")
     d.step("and nothing was sent to the program listening there", "GET" not in got, got.strip()[:200])
     # (the same address with the user's switch: the program was listening)
