@@ -11,7 +11,7 @@ offers a link to read the page through FrogFind (see Reading).
 
 ## Using it
 
-Click the globe in the Dock, choose **Expedition** from the top-left menu,
+Click the compass in the Dock, choose **Expedition** from the top-left menu,
 or run `deskweb [ADDRESS]` or `deskweb FILE` from Terminal. Double-click a
 `.html` or `.htm` file in Finder to read it in Expedition (in Finder,
 **Command-I > Open with** can send web pages elsewhere instead, such as
@@ -27,10 +27,10 @@ address are searched for.
 | action | keys | toolbar |
 |---|---|---|
 | go to the address field | Command-L | click the field |
-| back, forward | Command-[, Command-] | **<**, **>** |
-| reload | Command-R | **Reload** |
-| stop loading | Command-. or Escape | **Stop** |
-| home page | | **Home** |
+| back, forward | Command-[, Command-] | blue left and right arrows |
+| reload | Command-R | circular arrow |
+| stop loading | Command-. or Escape | red stop sign (replaces Reload while loading) |
+| home page | | blue-roofed house |
 | scroll | arrow keys, Space, Page Up, Page Down, Home, End, the wheel | scroll bar |
 | next field of a form | Tab | click the field |
 | find in the page, find again (back) | Command-F, Command-G (Shift-Command-G), Return in the find field | |
@@ -48,6 +48,12 @@ The Dock's Expedition tile comes right after Terminal's. It starts
 Expedition, or brings its front window forward; every Expedition window
 belongs to it, whatever page it shows. Its menu opens a new window and
 lists the open ones.
+
+The toolbar buttons have raised and pressed faces. Back and Forward are
+dimmed when there is no history in that direction. Drag out of a pressed
+button to cancel, or back into it before releasing to activate it.
+One-bit displays use black-and-white symbols and dithered disabled states.
+The native artwork follows the [button design sheet](branding/concepts/expedition-buttons-v1.md).
 
 Click a link to follow it. The line at the bottom of the window shows where
 a link leads while the pointer is over it, and what the network is doing
