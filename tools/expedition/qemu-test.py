@@ -651,8 +651,9 @@ try:
     time.sleep(2)
     page = d.sh(f"cat {saved}/private.html 2>&1")
     d.step("a server that asks for a name and a password gets them from the sign-in page, and the page comes",
-           "Inside the private page" in page and len(signins) >= 3 and signins[0] == "" and signins[1].startswith("Basic ")
+           "Inside the private page" in page and len(signins) == 3 and signins[0] == "" and signins[1].startswith("Basic ")
            and signins[2].startswith("Basic "), f"{signins} {page[:200]}")
+    d.step("Basic goes with the first request: one request for each try", len(signins) == 3, str(signins))
     procs = d.sh("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -c 's3[c]ret'")
     d.step("the password is in no program's arguments", procs.strip().splitlines()[-1] == "0", procs)
 

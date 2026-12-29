@@ -336,16 +336,18 @@ typedef struct {
 	/* bookmarks: lines of "address<Tab>title" */
 	char *bookmarks;
 	/* Names and passwords given on the sign-in page, for this run only:
-	 * "name\npassword\n" for each server (scheme://host:port). */
+	 * "basic\nname\npassword\n" (or "digest\n...", the way the server
+	 * asked) for each server (scheme://host:port). */
 	struct {
 		char origin[256];
-		char cred[520];
+		char cred[530];
 	} logins[WEB_LOGINS];
 	int login_next;
 	/* The sign-in page in view asks for this address's server. */
 	struct {
 		char url[WEB_URL_MAX];
 		char realm[200];
+		int digest;	/* it asked for HTTP Digest, not Basic */
 		int failed;	/* a name and a password were sent and not taken */
 	} ask;
 	/* loading */
@@ -437,8 +439,9 @@ int web_wants_cookies(const Web *w, const char *url);
  * sends them (web_fetch_start), or NULL. */
 const char *web_login_for(const Web *w, const char *url);
 /* A reply 401 from url, whose server asks a name and a password for
- * realm: the sign-in page, of Expedition's own, in its place. Flags. */
-int web_login_asked(Web *w, const char *url, const char *realm);
+ * realm (by HTTP Digest, or else Basic): the sign-in page, of
+ * Expedition's own, in its place. Flags. */
+int web_login_asked(Web *w, const char *url, const char *realm, int digest);
 /* web_init made the home page before the application could read the
  * bookmarks or set web_home_notice (it confines itself in between). Make
  * it again where it stands, if it is the page in view and no other page
@@ -466,6 +469,7 @@ typedef struct {
 	char error[400];
 	char disposition[300];	/* the Content-Disposition, or "" */
 	char realm[200];	/* a reply 401: what the server asks a name and a password for, or "" */
+	int digest;		/* and it asks by HTTP Digest, not Basic */
 	long long length;	/* the Content-Length, or -1 */
 	/* A download: the body goes to sink as it comes, not into buf, and
 	 * max does not hold. got counts what was written; sink_error is the

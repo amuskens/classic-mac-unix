@@ -164,7 +164,7 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FTP) return fail(f, "Expedition cannot open this kind of address.");
 	size_t post_n = post ? strlen(post) : 0, auth_n = auth ? strlen(auth) : 0;
 	if (post_n > 60000) return fail(f, "The form holds more than Expedition can send.");
-	if (auth_n > 520 || (auth && web_url_scheme(url) == WEB_FTP)) return fail(f, "The name and password cannot be sent.");
+	if (auth_n > 530 || (auth && web_url_scheme(url) == WEB_FTP)) return fail(f, "The name and password cannot be sent.");
 	int in_use = post || auth;
 	/* Not confined when it should be: nothing from the network is read. */
 	if (web_confine_state() == WEB_CONFINE_FAILED) return fail(f, web_confine_notice());
@@ -239,7 +239,11 @@ static void read_head(WebFetch *f)
 		else if (len > 6 && !memcmp(line, "moved ", 6) && len - 6 < sizeof f->moved) snprintf(f->moved, sizeof f->moved, "%.*s", (int)len - 6, line + 6);
 		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
 		else if (len > 7 && !memcmp(line, "length ", 7)) f->length = atoll(line + 7);
-		else if (len > 5 && !memcmp(line, "auth ", 5)) snprintf(f->realm, sizeof f->realm, "%.*s", (int)len - 5, line + 5);
+		else if (len > 11 && !memcmp(line, "auth basic ", 11)) snprintf(f->realm, sizeof f->realm, "%.*s", (int)len - 11, line + 11);
+		else if (len > 12 && !memcmp(line, "auth digest ", 12)) {
+			snprintf(f->realm, sizeof f->realm, "%.*s", (int)len - 12, line + 12);
+			f->digest = 1;
+		}
 		else if (len > 12 && !memcmp(line, "disposition ", 12))
 			snprintf(f->disposition, sizeof f->disposition, "%.*s", (int)len - 12, line + 12);
 		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);

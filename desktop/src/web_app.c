@@ -452,8 +452,9 @@ static int deliver(void)
 		 * page asks the user, for the server the reply came from */
 		char realm[sizeof fetch.realm];
 		snprintf(realm, sizeof realm, "%s", fetch.realm);
+		int digest = fetch.digest;
 		web_fetch_stop(&fetch);
-		return flags | web_login_asked(&web, url, realm);
+		return flags | web_login_asked(&web, url, realm, digest);
 	}
 	if (was == PAGE && fetch.head && dl_wanted(&fetch)) {
 		/* all of a file to keep came at once */

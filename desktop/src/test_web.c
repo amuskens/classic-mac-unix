@@ -2929,7 +2929,7 @@ static void test_signin(void)
 	web_init(&web, 2 << 20);
 	web_resize(&web, W, H);
 	web_open(&web, "http://router.test/admin/");
-	int flags = web_login_asked(&web, "http://router.test/admin/", "Router \"admin\" <b>");
+	int flags = web_login_asked(&web, "http://router.test/admin/", "Router \"admin\" <b>", 0);
 	CHECK(!strcmp(web.url, "about:signin") && !strcmp(web_title(&web), "Sign in to router.test") && !web.loading,
 	      "the sign-in page: %s, %s", web.url, web_title(&web));
 	CHECK(strstr(all_text(&web.doc), "Router \"admin\" <b>") && strstr(all_text(&web.doc), "not secure"),
@@ -2947,7 +2947,7 @@ static void test_signin(void)
 	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://router.test/admin/") && !web.req.post,
 	      "Return asks for the page again: %s", web.req.url);
 	const char *cred = web_login_for(&web, "http://router.test/other/page?x");
-	CHECK(cred && !strcmp(cred, "anders\ns\xc3\xa9" "cret\n"), "kept for the server, in UTF-8: %s", cred ? cred : "(none)");
+	CHECK(cred && !strcmp(cred, "basic\nanders\ns\xc3\xa9" "cret\n"), "kept for the server, in UTF-8: %s", cred ? cred : "(none)");
 	CHECK(web_login_for(&web, "http://ROUTER.test/") && web_login_for(&web, "http://user@router.test/"), "whatever the case of its name");
 	CHECK(!web_login_for(&web, "https://router.test/") && !web_login_for(&web, "http://router.test:8080/") &&
 	      !web_login_for(&web, "http://other.test/") && !web_login_for(&web, "ftp://router.test/"),
@@ -2957,23 +2957,26 @@ static void test_signin(void)
 	      "the page takes the sign-in page's place in history: %d %s", web.hist_n, web.hist[web.hist_n - 1].url);
 	/* not taken: asked again, saying so */
 	web_open(&web, "http://router.test/admin/");
-	web_login_asked(&web, "http://router.test/admin/", "Router");
+	web_login_asked(&web, "http://router.test/admin/", "Router", 0);
 	CHECK(strstr(all_text(&web.doc), "did not take"), "a second refusal says the name and password were not taken");
 	/* a secure server's page does not warn */
 	web_open(&web, "https://files.test/");
-	web_login_asked(&web, "https://files.test/", "Files");
+	web_login_asked(&web, "https://files.test/", "Files", 1);
 	CHECK(!strstr(all_text(&web.doc), "not secure"), "no warning over https");
+	key(28, 0)	/* Return */;
+	CHECK(web_login_for(&web, "https://files.test/") && !strncmp(web_login_for(&web, "https://files.test/"), "digest\n\n\n", 9),
+	      "kept to be sent as the server asked, by Digest");
 	/* the page is Expedition's own: a network page's form cannot reach it */
 	web_open(&web, "http://evil.test/");
 	web_page(&web, "http://evil.test/", "text/html",
 		 strdup("<form action=\"about:signin\"><input name=user value=x><input name=pass value=y><input type=submit></form>"), 96, 0);
 	web.focus = 1;
 	flags = key(28, 0)	/* Return */;
-	CHECK(!strstr(web.req.url, "about:") && !web_login_for(&web, "http://evil.test/") && !web_login_for(&web, "https://files.test/"), "a page's form to about:signin keeps nothing");
+	CHECK(!strstr(web.req.url, "about:") && !web_login_for(&web, "http://evil.test/"), "a page's form to about:signin keeps nothing");
 	for (int i = 0; i < WEB_LOGINS + 2; i++) {
 		char u[64];
 		snprintf(u, sizeof u, "http://h%d.test/", i);
-		web_login_asked(&web, u, "x");
+		web_login_asked(&web, u, "x", 0);
 		flags = key(28, 0)	/* Return */;
 	}
 	CHECK(web_login_for(&web, "http://h5.test/") && !web_login_for(&web, "http://h0.test/"), "the oldest is forgotten when there are too many");
@@ -2983,7 +2986,7 @@ static void test_signin(void)
 	if (!mkdtemp(dir)) return;
 	snprintf(helper, sizeof helper, "%s/helper", dir);
 	FILE *f = fopen(helper, "w");
-	fprintf(f, "#!/bin/sh\nprintf 'status 401\\nauth Router\\n\\n'\necho \"args $*\"\ncat\n");
+	fprintf(f, "#!/bin/sh\nprintf 'status 401\\nauth digest Router\\n\\n'\necho \"args $*\"\ncat\n");
 	fclose(f);
 	chmod(helper, 0755);
 	setenv("EXPEDITION_FETCH", helper, 1);
@@ -2992,14 +2995,14 @@ static void test_signin(void)
 	web_fetch_init();
 	web_confine_start(web_fetch_helper(), web_fetch_jar());
 	WebFetch fetch;
-	CHECK(!web_fetch_start(&fetch, "http://router.test/", "a=1", NULL, 4096, WEB_NO_COOKIES, "anders\npw\n"), "started: %s", fetch.error);
+	CHECK(!web_fetch_start(&fetch, "http://router.test/", "a=1", NULL, 4096, WEB_NO_COOKIES, "basic\nanders\npw\n"), "started: %s", fetch.error);
 	for (int spins = 0; spins < 100000 && !web_fetch_read(&fetch); spins++) {
 		struct pollfd pf = { fetch.fd, POLLIN, 0 };
 		poll(&pf, 1, 1000);
 	}
-	CHECK(fetch.status == 401 && !strcmp(fetch.realm, "Router"), "the reply asks: %d %s", fetch.status, fetch.realm);
-	CHECK(fetch.n - fetch.body == strlen("args -p -u http://router.test/\nanders\npw\na=1") &&
-	      !memcmp(fetch.buf + fetch.body, "args -p -u http://router.test/\nanders\npw\na=1", fetch.n - fetch.body),
+	CHECK(fetch.status == 401 && !strcmp(fetch.realm, "Router") && fetch.digest, "the reply asks, by Digest: %d %s", fetch.status, fetch.realm);
+	CHECK(fetch.n - fetch.body == strlen("args -p -u http://router.test/\nbasic\nanders\npw\na=1") &&
+	      !memcmp(fetch.buf + fetch.body, "args -p -u http://router.test/\nbasic\nanders\npw\na=1", fetch.n - fetch.body),
 	      "-u, and the name and password first on standard input: %.*s", (int)(fetch.n - fetch.body), fetch.buf + fetch.body);
 	web_fetch_stop(&fetch);
 	CHECK(web_fetch_start(&fetch, "ftp://router.test/", NULL, NULL, 4096, WEB_NO_COOKIES, "a\nb\n"), "none to an FTP server");

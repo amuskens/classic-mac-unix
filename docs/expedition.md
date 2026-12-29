@@ -121,15 +121,18 @@ gets the page again, saying so.
   that scheme, host and port only, and sent to nothing else: not to
   another port of the host, not over https when given over http. Four
   servers are kept; a fifth makes Expedition forget the oldest.
-- They go to the helper on its standard input (`-u`, before any form's
-  body), never in its arguments, where `ps` would show them, and never
+- They go to the helper on its standard input (`-u`: the way, the
+  name and the password, a line each, before any form's body), never in its arguments, where `ps` would show them, and never
   to an FTP server (FTP takes them in the address).
 - The page is `about:signin`, made by Expedition, and its form is read
   by Expedition, never sent. A page from the network cannot make it or
   send a form to it.
-- Basic sends the password as it is, Digest a hash of it; curl picks
-  the one the server offers. Neither is a login form on a web page
-  (that is an ordinary form with cookies), and neither is kept on disk.
+- Basic sends the password as it is, Digest a hash of it. Expedition
+  keeps the way the server asked for with the name and password, so
+  that Basic goes with the first request and costs no extra round trip;
+  Digest needs the server's challenge first and so takes two. Neither is
+  a login form on a web page (that is an ordinary form with cookies),
+  and neither is kept on disk.
 
 ### Downloads
 

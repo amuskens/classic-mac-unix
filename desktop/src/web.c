@@ -1158,7 +1158,7 @@ static size_t utf8_of(const char *text, char *out, size_t size)
 	return k;
 }
 
-static void login_keep(Web *w, const char *url, const char *user, const char *pass)
+static void login_keep(Web *w, const char *url, int digest, const char *user, const char *pass)
 {
 	char origin[256], u[256], p[256];
 	if (origin_of(url, origin, sizeof origin)) return;
@@ -1172,7 +1172,7 @@ static void login_keep(Web *w, const char *url, const char *user, const char *pa
 	utf8_of(user, u, sizeof u);
 	utf8_of(pass, p, sizeof p);
 	snprintf(w->logins[slot].origin, sizeof w->logins[slot].origin, "%s", origin);
-	snprintf(w->logins[slot].cred, sizeof w->logins[slot].cred, "%s\n%s\n", u, p);
+	snprintf(w->logins[slot].cred, sizeof w->logins[slot].cred, "%s\n%s\n%s\n", digest ? "digest" : "basic", u, p);
 }
 
 /* about:signin, of Expedition's own: a page from the network cannot make
@@ -1206,7 +1206,7 @@ static int signin_page(Web *w)
 	return show(w, "about:signin", "text/html", b.p, b.n, 1);
 }
 
-int web_login_asked(Web *w, const char *url, const char *realm)
+int web_login_asked(Web *w, const char *url, const char *realm, int digest)
 {
 	w->req.source = 0;
 	w->loading = 0;
@@ -1215,6 +1215,7 @@ int web_login_asked(Web *w, const char *url, const char *realm)
 	w->ask.failed = web_login_for(w, url) != NULL;
 	snprintf(w->ask.url, sizeof w->ask.url, "%s", url);
 	snprintf(w->ask.realm, sizeof w->ask.realm, "%s", realm);
+	w->ask.digest = digest;
 	int flags = signin_page(w);
 	/* the name field has the keys */
 	for (int i = 0; i < w->doc.n_controls; i++)
@@ -1599,7 +1600,7 @@ static int submit(Web *w, int form, int by)
 			if (!strcmp(web_str(&w->doc, c->name), "user")) user = c->edit;
 			else if (!strcmp(web_str(&w->doc, c->name), "pass")) pass = c->edit;
 		}
-		login_keep(w, w->ask.url, user, pass);
+		login_keep(w, w->ask.url, w->ask.digest, user, pass);
 		snprintf(url, sizeof url, "%s", w->ask.url);
 		w->refreshes = 0;
 		return go(w, url, NULL, w->hist_at, 0);
