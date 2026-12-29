@@ -47,7 +47,7 @@ is the simple way to change all of them. Start with OFF.
 ## In each state (about 25 minutes each)
 
 Keep the network and the Macs the same in both: Wi-Fi up on both
-boards, the console Mac plus Speedometer 4.02, no SSH session open
+boards, the Bluebox plus Speedometer 4.02, no SSH session open
 during a measurement (start each command, then disconnect, or use
 `nohup ... &` and read the result afterwards).
 

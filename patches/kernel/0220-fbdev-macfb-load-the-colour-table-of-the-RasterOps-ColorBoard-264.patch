@@ -39,7 +39,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
 ---
 --- a/drivers/video/fbdev/macfb.c
 +++ b/drivers/video/fbdev/macfb.c
-@@ -119,6 +119,25 @@
+@@ -120,6 +120,25 @@
  	unsigned char lut;
  };
  
@@ -65,7 +65,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
  #define PIXEL_TO_MM(a)	(((a)*10)/28)	/* width in mm at 72 dpi */
  
  static struct fb_var_screeninfo macfb_defined = {
-@@ -338,6 +357,52 @@
+@@ -339,6 +358,52 @@
  }
  
  /*
@@ -118,7 +118,7 @@ Signed-off-by: apple-linux <apple-linux@localhost>
   * Civic framebuffer -- Quadra AV built-in video.  A chip
   * called Sebastian holds the actual color palettes, and
   * apparently, there are two different banks of 512K RAM
-@@ -1137,6 +1202,12 @@
+@@ -1154,6 +1219,12 @@
  		case NUBUS_DRHW_APPLE_JET:
  			strcpy(macfb_fix.id, "Jet");
  			macfb_setpalette = jet_setpalette;

@@ -436,6 +436,14 @@ try:
            "visit" in jar and any("visit=expedition" in c for path, c in cookies if path == "/pic.png"))
     time.sleep(4)
     d.screen("2-page")
+    # The File menu: the desktop's New Window, Expedition's own items
+    # (sent through the restricted connection), Close Window and Quit.
+    d.ptr_to(43, 10)
+    d.press()
+    d.ptr_to(60, 30)
+    d.screen("2a-file-menu")
+    d.ptr_to(400, 300)
+    d.release()
     # The clipboard, through the restricted connection: Command-V in the
     # front window pastes what another program copied, Command-C sets it.
     before = len(seen)

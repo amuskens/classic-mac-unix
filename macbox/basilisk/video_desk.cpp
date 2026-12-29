@@ -1161,8 +1161,8 @@ bool DeskVideoInit(bool classic)
 	hello.h.len = sizeof hello;
 	hello.version = DESK_PROTO_VERSION;
 	// The window title: MACBOX_DESKTOP_TITLE (macbox-run: the instance
-	// name), else "Mac OS". The client name (About This Computer) is the same.
-	char title[DESK_TITLE_LEN] = "Mac OS";
+	// name), else "Bluebox" (the Bluebox). The client name (About This Computer) is the same.
+	char title[DESK_TITLE_LEN] = "Bluebox";
 	const char *t = getenv("MACBOX_DESKTOP_TITLE");
 	if (t && *t) {
 		int k = 0;
@@ -1170,7 +1170,7 @@ bool DeskVideoInit(bool classic)
 			if ((unsigned char)*t >= 0x20 && *t != 0x7f)
 				title[k++] = *t;
 		title[k] = 0;
-		if (!k) strcpy(title, "Mac OS");
+		if (!k) strcpy(title, "Bluebox");
 	}
 	const char *cm = getenv("MACBOX_DESKTOP_CLOSE");
 	desk_close_shutdown = cm && !strcmp(cm, "shutdown");

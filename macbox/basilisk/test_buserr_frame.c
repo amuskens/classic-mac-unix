@@ -32,6 +32,14 @@ int main(void)
 		snprintf(what, sizeof what, "68030 format $%X unchanged", (unsigned)f);
 		expect(what, macbox_buserr_formatvec(f << 12 | 0x008, 3), f << 12 | 0x008);
 	}
+	/* SIG_IRQ (sigirq_handler): which saved frames may it move to the
+	 * Mac's level-1 handler? Not those RTE continues on a 68020/030. */
+	expect("interrupt on format 0: redirected", macbox_frame_redirectable(0x0064), 1);
+	expect("68030 page fault, format $A: left pending", macbox_frame_redirectable(0xa008), 0);
+	expect("68030 page fault, format $B: left pending", macbox_frame_redirectable(0xb008), 0);
+	expect("68882 mid-instruction, format $9: left pending", macbox_frame_redirectable(0x902c), 0);
+	expect("68040 access error, format 7: redirected", macbox_frame_redirectable(0x7008), 1);
+	expect("format $2 (trace, CHK, TRAPcc): redirected", macbox_frame_redirectable(0x2024), 1);
 	printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
 	return failures != 0;
 }

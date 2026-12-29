@@ -298,7 +298,7 @@ int main(int argc, char **argv)
 	palette_init();
 	wm_init(&scr);
 	uint8_t *buf = calloc(512, 384);
-	mac = wm_create(512, 384, 100, 60, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE, buf, 512, NULL, WK_CLIENT);
+	mac = wm_create(512, 384, 100, 60, "Bluebox", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE, buf, 512, NULL, WK_CLIENT);
 	assert(mac);
 
 	/* names and paths */
@@ -939,7 +939,7 @@ int main(int argc, char **argv)
 		assert(fdlg_question("Photoshop", "A disk with a name of 31 bytes.", ROOM, l1, l2) == 2 &&
 		       !strcmp(l1, "Allow Photoshop to use") && !strcmp(l2, "\"A disk with a name of 31 bytes.\"?"));
 		/* every name there can be, as wide as the font has them */
-		static const char *const whos[] = { "Photoshop", "this Mac", "Mac OS", "the Mac \"WWWWWWWWWWWWWWWWWWWW\"",
+		static const char *const whos[] = { "Photoshop", "this Mac", "Bluebox", "the Mac \"WWWWWWWWWWWWWWWWWWWW\"",
 			"the Mac \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef\"", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "i" };
 		static const char *const names[] = { "Home", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "A disk with a name of 31 bytes.",
 			"mmmmmmmmmmmmmmmmmmmmm mmmmmmmmm", "i", "" };

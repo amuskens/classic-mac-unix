@@ -451,7 +451,7 @@ static void tile_art(uint8_t *pixels, Tile *a, int kind, uint8_t bg)
 		gfx_line(s, x + 16, y + 16, x + 10, y + 12, C_BLACK);
 		gfx_line(s, x + 16, y + 16, x + 22, y + 7, C_BLACK);
 		gfx_line(s, x + 16, y + 16, x + 20, y + 26, C_RED);
-	} else if (!strcmp(a->name, "Mac OS")) {
+	} else if (!strcmp(a->name, "Bluebox") || !strcmp(a->name, "Mac OS")) {
 		gfx_fill(s, rect_make(x + 4, y, 24, 29), C_GRAY1);
 		gfx_frame(s, rect_make(x + 4, y, 24, 29), C_BLACK);
 		gfx_fill(s, rect_make(x + 7, y + 3, 18, 16), C_BLACK);

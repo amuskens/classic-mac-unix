@@ -411,7 +411,7 @@ Path for the minimum-spec machines (not tested on hardware):
 
 For a desktop HDA built with the default command line, set
 `MAC_ON_DEMAND=1` alongside `APPSET=finder` or `APPBASE`. Finder starts
-without a hidden Mac. Choose Mac OS in the Apple menu to start the shared
+without a hidden Mac. Choose Bluebox in the Apple menu to start the shared
 Mac when needed. The image also turns off automatic SimpleText preparation
 for the bundled mac account unless a preference already exists. Use
 Snapshots to prepare a profile now or enable its idle preparation.

@@ -1187,7 +1187,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	const int chord = DESK_MOD_ALT | DESK_MOD_META;
 	uint8_t buf[160*90];
 	memset(buf, C_WHITE, sizeof buf);
-	Win *console = wm_create(160, 90, 60, 75, "Mac OS", DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *console = wm_create(160, 90, 60, 75, "Bluebox", DESK_WF_RAW | DESK_WF_NOCLOSE,
 	                         buf, 160, (struct Client *)12, WK_CLIENT);
 	Win *folder = wm_create(160, 90, 100, 110, "Home", DESK_WF_FINDER,
 	                        buf, 160, (struct Client *)13, WK_CLIENT);
@@ -1198,7 +1198,7 @@ static void test_force_quit(const char *dir, uint32_t *clock)
 	wm_key(28, 1, 0, 0, ++t);
 	wm_key(28, 1, 0, 0, ++t);
 	CHECK(!force_count && count_ev(dialog, DESK_EV_KEY, 28, 1) == 1,
-	      "empty Force Quit protects Finder dialogs, console Mac and snapshot jobs");
+	      "empty Force Quit protects Finder dialogs, Bluebox and snapshot jobs");
 	wm_key(28, 0, 0, 0, ++t);
 	Win *editor = wm_create(160, 90, 271, 126, "Editor", 0, buf, 160, (struct Client *)15, WK_CLIENT);
 	Win *second = wm_create(160, 90, 320, 175, "Second Window", 0, buf, 160, editor->cl, WK_CLIENT);
@@ -2351,7 +2351,7 @@ static void test_mac_spaces(const char *dir, uint8_t *guest, Win *desk, uint32_t
 	CHECK(system->content.x0 == 80 && system->content.y0 == 80,
 	      "a smaller full-system Mac returns to a centered frame");
 	wm_destroy(system);
-	Win *mac = wm_create(320,210,140,130,"Mac OS",raw,guest,800,NULL,WK_CLIENT);
+	Win *mac = wm_create(320,210,140,130,"Bluebox",raw,guest,800,NULL,WK_CLIENT);
 	Rect saved = mac->content;
 	int x = saved.x0+28, y = saved.y0-11;
 	nev = 0;
@@ -2583,6 +2583,114 @@ static void pick_row(int title_x, int row, uint32_t *t)
 	wm_button(0, 0, ++*t);
 	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
 }
+/* A client's menu titled "File" goes into the desktop's File menu, its
+ * About item into the Apple menu; an Expedition window's File menu has
+ * the desktop's own New Window first (docs/sdk.md, "Menus"). */
+static void test_app_file_menu(const char *dir, Win *w, uint32_t *t)
+{
+	enum { FILE_X = 43, APPLE_X = 13 };
+	struct desk_menu f = {.h = {DESK_MENU, sizeof f, w->id}, .index = 1, .n = 5, .title = "File"};
+	f.items[0] = (struct desk_menu_item){"Save", 10, 'S', DESK_MI_ENABLED};
+	f.items[1] = (struct desk_menu_item){"Save As...", 11, 0, DESK_MI_ENABLED};
+	f.items[2] = (struct desk_menu_item){"-", 0, 0, 0};
+	f.items[3] = (struct desk_menu_item){"About Clock...", 12, 0, DESK_MI_ENABLED | DESK_MI_ABOUT};
+	f.items[4] = (struct desk_menu_item){"Dimmed", 13, 'D', 0};
+	wm_set_menu(w, &f);
+	CHECK(bar_ink_from(125) < 0, "a menu titled File takes no title of its own");
+	check_consistent("after a File menu");
+	/* Rows: Save, Save As..., -, Dimmed, -, Close Window, -, Quit. */
+	nev = 0;
+	move_to(FILE_X, 9, t);
+	wm_button(0, 1, ++*t);
+	move_to(FILE_X + 20, MENUBAR_H + 8, t);
+	shot(dir, "02d-app-file-menu");
+	wm_button(0, 0, ++*t);
+	for (int i = 0; i < 20; i++) wm_tick(*t += 50);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1, "the File menu's first row is the client's Save");
+	pick_row(FILE_X, 1, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 11, -1) == 1, "then its Save As...");
+	pick_row(FILE_X, 3, t);
+	CHECK(!count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 13, -1) && !count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 12, -1),
+	      "a dimmed File item sends nothing, and About is not in File");
+	int c0 = closes;
+	pick_row(FILE_X, 5, t);
+	CHECK(closes == c0 + 1, "Close Window follows the client's items and a separator");
+	pick_row(FILE_X, 7, t);
+	CHECK(closes == c0 + 2, "and Quit ends the menu");
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 2 && !count_ev(w, DESK_EV_KEY, 31, -1),
+	      "Command-S picks the File menu's Save once, and is not also a key");
+	/* The Apple menu: About Clock..., then About This Computer... */
+	int n0 = ncommands;
+	pick_row(APPLE_X, 0, t);
+	CHECK(count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 12, -1) == 1 && ncommands == n0,
+	      "an About item heads the Apple menu and goes to the client");
+	pick_row(APPLE_X, 1, t);
+	CHECK(ncommands == n0 + 1 && commands[n0] == CMD_ABOUT, "About This Computer comes after it");
+	/* Command-N is the window's own unless it is Expedition's. */
+	n0 = ncommands;
+	wm_key(49, 1, 'n', DESK_MOD_META, ++*t);
+	wm_key(49, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(ncommands == n0 && count_ev(w, DESK_EV_KEY, 49, 1) == 1, "Command-N reaches a window that is not Expedition's");
+
+	/* An Expedition window: New Window first, started by the desktop. */
+	uint8_t *buf = calloc(200, 120);
+	Win *web = wm_create(200, 120, 60, 80, "A Page", DESK_WF_ZOOM | DESK_WF_GROW | DESK_WF_BROWSER, buf, 200, NULL, WK_CLIENT);
+	wm_select(web);
+	struct desk_menu g = f;
+	g.h.win = web->id;
+	g.items[4] = (struct desk_menu_item){"Mine", 14, 'N', DESK_MI_ENABLED};
+	wm_set_menu(web, &g);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(ncommands == n0 + 1 && commands[n0] == CMD_BROWSER && !count_ev(web, DESK_EV_MENU, -1, -1),
+	      "an Expedition window's File > New Window starts another Expedition");
+	pick_row(FILE_X, 1, t);
+	CHECK(count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1, "and its own items follow");
+	wm_key(49, 1, 'n', DESK_MOD_META, ++*t);
+	wm_key(49, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(ncommands == n0 + 2 && commands[n0 + 1] == CMD_BROWSER && !count_ev(web, DESK_EV_KEY, 49, -1) &&
+	      !count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 14, -1),
+	      "Command-N there is New Window, not the client's own item nor a key");
+	pick_row(FILE_X, 4, t);
+	CHECK(count_ev(web, DESK_EV_MENU, DESK_MENU_APP + 14, -1) == 1, "the item that wanted Command-N still works from the menu");
+	check_consistent("Expedition's File menu");
+	/* Another native window in front: no New Window, no About. */
+	wm_destroy(web);
+	free(buf);
+	wm_select(w);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(ncommands == n0 && count_ev(w, DESK_EV_MENU, DESK_MENU_APP + 10, -1) == 1,
+	      "with Expedition gone, the File menu is the front window's again");
+	/* The Finder in front: its own menus, none of the client's. */
+	uint8_t *fbuf = calloc(200, 120);
+	Win *fw = wm_create(200, 120, 80, 90, "Folder", DESK_WF_ZOOM | DESK_WF_FINDER, fbuf, 200, NULL, WK_CLIENT);
+	wm_select(fw);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(APPLE_X, 0, t);
+	pick_row(FILE_X, 0, t);
+	wm_key(31, 1, 's', DESK_MOD_META, ++*t);
+	wm_key(31, 0, 0, DESK_MOD_META, ++*t);
+	CHECK(!count_ev(w, DESK_EV_MENU, -1, -1) && ncommands == n0 + 1 && commands[n0] == CMD_ABOUT &&
+	      count_ev(fw, DESK_EV_MENU, F_NEW_WINDOW, -1) == 1,
+	      "with the Finder in front, the Apple and File menus and keys are its own");
+	wm_destroy(fw);
+	free(fbuf);
+	wm_select(w);
+	f.n = 0;
+	wm_set_menu(w, &f);
+	nev = 0;
+	n0 = ncommands;
+	pick_row(FILE_X, 0, t);
+	CHECK(closes == c0 + 3, "without it, File is Close Window and Quit again");
+	check_consistent("after removing the File menu");
+}
+
 static void test_app_menus(const char *dir, Win *w, uint32_t *t)
 {
 	CHECK(bar_ink_from(125) < 0, "no application menu before the client sends one");
@@ -2639,6 +2747,7 @@ static void test_app_menus(const char *dir, Win *w, uint32_t *t)
 	wm_set_menu(w, &m);
 	CHECK(bar_ink_from(125) < 0, "n = 0 removes the menu");
 	check_consistent("after removing the menu");
+	test_app_file_menu(dir, w, t);
 	nev = 0;
 }
 
@@ -2903,7 +3012,7 @@ int main(int argc, char **argv)
 	check_consistent("after native Quit");
 	int MW = 320, MH = 240;
 	uint8_t *mbuf = calloc(MW, MH);
-	Win *mac = wm_create(MW, MH, 420, 200, "Mac OS", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
+	Win *mac = wm_create(MW, MH, 420, 200, "Bluebox", DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE,
 			     mbuf, MW, NULL, WK_CLIENT);
 	CHECK(wm_front() == mac, "new window is in front");
 	/* the "Mac" draws: gray desktop and a menu bar, inverted palette order */

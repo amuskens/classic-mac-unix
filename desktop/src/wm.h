@@ -102,6 +102,7 @@ enum { CMD_NONE, CMD_ABOUT, CMD_TERMINAL, CMD_CLOCK, CMD_README, CMD_MACOS,
        CMD_SNAPSHOTS, CMD_USERS, CMD_SWITCH_USER, CMD_LOGOUT, CMD_LOCK, CMD_STARTUP_DISK, CMD_MISSION, CMD_DOCK,
        CMD_RECENT_APPS, CMD_RECENT_DOCS, /* Apple menu submenus */
        CMD_BROWSER, /* Expedition (docs/expedition.md) */
+       CMD_NEW_BROWSER, /* File > New Window with an Expedition window in front: CMD_BROWSER (wm.c) */
        CMD_PREFS = 80 /* + PANEL_* (panels.h) */,
        CMD_WINDOW = 100 /* + item: the window list (handled in wm.c) */,
        CMD_RECENT = 300 /* + 32 * (1 for applications) + index (handled in wm.c) */,

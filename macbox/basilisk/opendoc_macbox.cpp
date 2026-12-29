@@ -4,7 +4,7 @@
  *
  *  Two halves, one per kind of Mac:
  *
- *  1. The console Mac (the one with the Finder, in a desktop window). When
+ *  1. The Bluebox (the one with the Finder, in a desktop window). When
  *     the Finder opens a document by launching its application, and that
  *     application's creator has an app Mac profile ("#@creator XXXX" in
  *     /etc/macbox/apps/APP), the launch is diverted: macbox patches
@@ -74,7 +74,7 @@ extern bool RtbQueueOpenDocs(const uint8 *ae, uint32 len, uint32 refcon, uint16 
 enum { EMUL_OP_LAUNCH = 0x71f0 };
 
 /*
- *  Console Mac: the routes, read as root before the sandbox
+ *  Bluebox: the routes, read as root before the sandbox
  */
 
 struct Route { uint32 creator; char app[16]; };
@@ -159,7 +159,7 @@ void OpenDocPrepare(void)
 }
 
 /*
- *  Console Mac: the _Launch patch
+ *  Bluebox: the _Launch patch
  *
  *  A trampoline in the system heap (part of Mac RAM, so a snapshot keeps it
  *  together with the trap table that points to it):
@@ -444,7 +444,7 @@ void OpenDocQueue(const char *rel, const char *from)
 }
 
 // Every SynchIdleTime EMUL_OP at depth 0 (main_macbox.cpp): install the
-// patch on the console Mac; send queued documents to the application of an
+// patch on the Bluebox; send queued documents to the application of an
 // app Mac
 void OpenDocIdlePoint(M68kRegisters *r)
 {

@@ -16,6 +16,7 @@
 #include "finder_mac.h"
 #include "netshare.h"
 #include "preview.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,7 +40,7 @@ static const char volume[] = "/";
 enum { B_NONE, B_COMPUTER, B_NETWORK, B_DISK, B_SCSI, B_CD, B_FLOPPY, B_SERVER };
 static const char everything[] = "Everything";
 /* Finder-only dialogs, never sent on the wire. */
-enum { D_CONFLICT = 1000 };
+enum { D_CONFLICT = 1000, D_INSTALL };	/* D_INSTALL: where an installer installs */
 static void network_show(int cmd);
 #define WINDOWS 8
 typedef struct {
@@ -934,7 +935,8 @@ static Rect draw_input(View *v)
 static int boot_dialog(int cmd) { return cmd == F_BOOT || cmd == F_BOOT_SPACE; }
 static int dialog_edits(int cmd)
 {
-	return cmd != F_INFO && cmd != F_EMPTY && cmd != F_OPTIONS && cmd != D_CONFLICT && !boot_dialog(cmd);
+	return cmd != F_INFO && cmd != F_EMPTY && cmd != F_OPTIONS && cmd != D_CONFLICT && cmd != D_INSTALL &&
+	       !boot_dialog(cmd);
 }
 static void draw_conflict(View *v, Surface *s, Rect r);
 static const char *row_rel(const Item *i) { return i->rel ? i->rel : i->name; }
@@ -1326,6 +1328,10 @@ static void draw_region(View *v, Rect dirty)
 		}
 		if (v->dialog == D_CONFLICT) {
 			draw_conflict(v, s, r);
+		} else if (v->dialog == D_INSTALL) {
+			gfx_button(s, rect_make(x + 15, y + 90, 74, 22), "Cancel", 0);
+			gfx_button(s, rect_make(x + 150, y + 90, 82, 22), "Bluebox", 0);
+			gfx_button(s, rect_make(x + 246, y + 90, 92, 22), "Own MacBox", BUTTON_DEFAULT);
 		} else {
 			if (dialog_edits(v->dialog))
 				draw_input(v);
@@ -1543,6 +1549,56 @@ static int box_path(View *v, Item *i, char *path)
 	return 1;
 }
 
+/* A Mac application that may run in the Bluebox: a profile or a Mac
+ * program. An installed shortcut (.macapp) lives on its own private disk,
+ * which the Bluebox cannot see. */
+static int routable(View *v, Item *i, char *path)
+{
+	if (!box_path(v, i, path)) return 0;
+	const char *ext = strrchr(path, '.');
+	return !ext || strcasecmp(ext, ".macapp");
+}
+
+/* A launcher (.macapp) of an application that an installer put in the
+ * Bluebox: its first line is "main", not a private disk's key. */
+static int bluebox_shortcut(const char *path)
+{
+	const char *ext = strrchr(path, '.');
+	if (!ext || strcasecmp(ext, ".macapp")) return 0;
+	char line[8] = {0};
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) return 0;
+	ssize_t n = read(fd, line, sizeof line - 1);
+	close(fd);
+	return n >= 5 && !memcmp(line, "main\n", 5);
+}
+
+/* Whether this machine has a Bluebox: S05machine gives one of 12 MB or
+ * less none (COPLAND_CONSOLE_RAM=0 in /run/copland/macbox.env). */
+static int bluebox_available(void)
+{
+	FILE *f = fopen("/run/copland/macbox.env", "re");
+	if (!f) return 1;
+	char line[64];
+	int ok = 1;
+	while (fgets(line, sizeof line, f))
+		if (!strcmp(line, "COPLAND_CONSOLE_RAM=0\n")) ok = 0;
+	fclose(f);
+	return ok;
+}
+
+/* desk-import's rule for an installer: Install or Setup in the name, or .sea */
+static int installer_name(const char *name)
+{
+	size_t n = strlen(name);
+	if (n >= 4 && !strcasecmp(name + n - 4, ".sea")) return 1;
+	char lower[256];
+	size_t k = 0;
+	for (; name[k] && k < sizeof lower - 1; k++) lower[k] = (char)tolower((unsigned char)name[k]);
+	lower[k] = 0;
+	return strstr(lower, "install") || strstr(lower, "setup");
+}
+
 static void info(View *v, Item *i)
 {
 	char stamp[64], path[FIND_PATH];
@@ -1622,9 +1678,16 @@ static void native_launch(View *v, const char *name, const char *document)
 static Item *launching;
 static char launching_title[DESK_TITLE_LEN];
 static uint32_t launch_token;
+/* Open in Bluebox / Open in Own MacBox (and Option-double-click): where
+ * the next launch runs, this time only, instead of the application's saved
+ * MacBox Settings. 0: as saved, 1: the Bluebox, 2: its own MacBox. The
+ * launchers (desk-app, desk-local) pass DESK_ROUTE on to `desk box-route`. */
+static int route_once;
 static void launch_child(void)
 {
 	char t[16];
+	if (route_once) setenv("DESK_ROUTE", route_once == 1 ? "bluebox" : "private", 1);
+	else unsetenv("DESK_ROUTE");
 	if (!launch_token) return;
 	snprintf(t, sizeof t, "%u", (unsigned)launch_token);
 	setenv("DESK_LAUNCH", t, 1);
@@ -1897,6 +1960,20 @@ static void open_item(View *v, Item *i)
 		if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "8BIM", 4)) app = "Photoshop";
 		else if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "ttxt", 4)) app = "SimpleText";
 		if (!app) {
+			if (!route_once && installer_name(i->name) && bluebox_available()) {
+				/* Ask where it installs: its own MacBox or the Bluebox. */
+				v->dialog = D_INSTALL;
+				snprintf(v->input, sizeof v->input, "%s", p);
+				char label[256];
+				snprintf(v->prompt, sizeof v->prompt,
+				         "Install \"%.60s\" in:\n"
+				         "Its own MacBox: a private copy of System 7.\n"
+				         "Bluebox: onto its disk. Its extensions load for\n"
+				         "every app in it, and it may need to restart.",
+				         display_name(i, label));
+				draw(v);
+				return;
+			}
 			if (mac_volume(st.st_dev) && !memcmp(i->mac.type, "APPL", 4) && find_app_alias(APPS, p))
 				fprintf(stderr, "Finder: could not add application alias: %s\n", strerror(errno));
 			char label[256];
@@ -2119,9 +2196,29 @@ static void apply_at(View *v, int cmd, const char *dir, int x, int y)
 	if (*created) place_dropped(x, y, created);
 }
 static void apply(View *v, int cmd, const char *dir) { apply_at(v, cmd, dir, -1, -1); }
+/* The installer dialog's answer: 1 the Bluebox, 2 its own MacBox. */
+static void install_in(View *v, int where)
+{
+	v->dialog = 0;
+	char path[FIND_PATH];
+	snprintf(path, sizeof path, "%s", v->input);
+	Item *i = NULL;
+	for (int n = 0; n < v->count && !i; n++) {
+		char candidate[FIND_PATH];
+		if (!path_of(v, v->items + n, candidate) && !strcmp(candidate, path)) i = v->items + n;
+	}
+	if (!i) { message(v, "The installer is no longer there."); return; }
+	route_once = where;
+	open_item(v, i);
+	route_once = 0;
+}
 static void confirm_dialog(View *v)
 {
 	int cmd = v->dialog;
+	if (cmd == D_INSTALL) {
+		install_in(v, 2);
+		return;
+	}
 	v->dialog = 0;
 	if (boot_dialog(cmd)) {
 		import_item(v, cmd == F_BOOT_SPACE ? "boot-space" : "boot", v->input);
@@ -2605,8 +2702,30 @@ static void action(View *v, int cmd)
 		}
 		break;
 
+	case F_OPEN_BLUEBOX:
+	case F_OPEN_PRIVATE:
+		if (!i) break;
+		if (box_path(v, i, p) && bluebox_shortcut(p)) {
+			if (cmd == F_OPEN_PRIVATE) message(v, "This application is installed in the Bluebox and runs there.");
+			else open_item(v, i);
+			break;
+		}
+		if (!routable(v, i, p)) {
+			/* Option-Command-O on anything but a Mac application is a plain Open. */
+			if (cmd == F_OPEN_BLUEBOX && box_path(v, i, p))
+				message(v, "This application is installed on its own disk. Copy its folder to Mac to run it in the Bluebox.");
+			else
+				open_item(v, i);
+			break;
+		}
+		route_once = cmd == F_OPEN_BLUEBOX ? 1 : 2;
+		open_item(v, i);
+		route_once = 0;
+		break;
 	case F_MEMORY:
-		if (box_path(v, i, p))
+		if (box_path(v, i, p) && bluebox_shortcut(p))
+			message(v, "This application is installed in the Bluebox and runs there.");
+		else if (box_path(v, i, p))
 			import_item(v, "settings", p);
 		else
 			message(v, "Select a Mac application.");
@@ -3174,6 +3293,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 					v->new_hidden = !v->new_hidden;
 			}
 		}
+		if (y >= 90 && y < 112 && v->dialog == D_INSTALL) {
+			if (x >= 15 && x < 89) v->dialog = 0;
+			else if (x >= 150 && x < 232) install_in(v, 1);
+			else if (x >= 246 && x < 338) install_in(v, 2);
+			return;
+		}
 		if (y >= 90 && y < 112) {
 			if (v->dialog == F_OPTIONS && v->catalog_dev && x >= 15 && x < 160)
 				v->new_free_layout = !v->new_free_layout;
@@ -3254,8 +3379,12 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 			new_window = 1;
 			v->items[n].selected = 1;
 		}
+		/* Option-double-click opens a Mac application in the Bluebox. */
+		char where[FIND_PATH];
+		if ((e.mods & DESK_MOD_ALT) && routable(v, v->items + n, where)) route_once = 1;
 		open_item(v, v->items + n);
 		new_window = 0;
+		route_once = 0;
 		if (folder && !v->dialog) *dirty = (Rect){0};
 		return;
 	} else if (!popup && (e.mods & DESK_MOD_META)) {

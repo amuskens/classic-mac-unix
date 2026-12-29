@@ -8,20 +8,22 @@ target=$1
 i=0
 until mactool ping >/dev/null 2>&1; do
     i=$((i+1))
-    [ "$i" -lt 100 ] || { echo "The main Mac's Toolbox agent did not start."; exit 1; }
+    [ "$i" -lt 100 ] || { echo "The Bluebox's Toolbox agent did not start."; exit 1; }
     sleep 1
 done
 case "$target" in
-    Unix:*) ;;
+    # A full Mac path: a Unix file, or an application an installer put
+    # on the Bluebox's disk (its .macapp shortcut names the path).
+    *:*) ;;
     *)
         # Match an exact application name outside the System Folder.
         # Do not silently run an arbitrary copy when several match.
         catalog=$(mactool catalog) || {
-            echo "Install the current Linux Toolbox in the main Mac's Startup Items."
+            echo "Install the current Linux Toolbox in the Bluebox's Startup Items."
             exit 1
         }
         if ! path=$(printf '%s\n' "$catalog" | awk -F: -v name="$target" '$NF == name {n++; path=$0} END {if(n!=1)exit 1; print path}'); then
-            echo "Could not find a unique copy of $target on the main Mac. Choose Private MacBox in Get Info."
+            echo "Could not find a unique copy of $target in the Bluebox. Choose Private MacBox in Get Info."
             exit 1
         fi
         target=$path;;

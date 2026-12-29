@@ -114,6 +114,8 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
 #define DESK_DOCK_UNPIN 2
+#define DESK_DOCK_BLUEBOX 3	/* open the pin in the Bluebox, this time only */
+#define DESK_DOCK_PRIVATE 4	/* ... in a MacBox of its own */
 #define DESK_DROP_TRASH (-1)
 #define DESK_DROP_DOCK (-2) /* ch: 1 + the Finder pin under the pointer, or 0 */
 #define DESK_DROP_CONTEXT (-3)
@@ -183,6 +185,10 @@ struct desk_edit_state {
  * with code DESK_MENU_APP + the item's cmd. key: Command and that letter
  * or digit (upper case). The desktop ignores the keys of its own commands
  * (DESK_MENU_RESERVED), and the menus of Finder windows and Macs.
+ * A menu titled "File" is not a title of its own: its items go at the top
+ * of the desktop's File menu, above Close Window and Quit. An item with
+ * DESK_MI_ABOUT goes at the top of the Apple menu instead of in its menu
+ * (an older desktop shows it where it was sent). docs/sdk.md, "Menus".
  */
 #define DESK_MENUS 3
 #define DESK_MENU_ITEMS 20
@@ -190,7 +196,7 @@ struct desk_edit_state {
 #define DESK_MENU_TITLE 16
 #define DESK_MENU_APP 0x4000
 #define DESK_MENU_RESERVED "QWZXCVA"
-enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2 };
+enum { DESK_MI_ENABLED = 1, DESK_MI_CHECKED = 2, DESK_MI_ABOUT = 4 };
 struct desk_menu_item {
 	char label[DESK_MENU_LABEL];	/* MacRoman; "-" is a separator line */
 	uint16_t cmd;			/* 0 .. DESK_MENU_APP - 1 */
@@ -322,13 +328,18 @@ struct desk_dock_item {
 	struct desk_hdr h;
 	char name[DESK_TITLE_LEN];
 	uint8_t pixels[32*32], mask[32*32/8];
+	uint32_t flags;	/* DESK_PIN_* */
 };
+#define DESK_PIN_ROUTE 1	/* a Mac application that can run in the Bluebox or its own MacBox */
 
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];
 	uint16_t legacy_ram, shareable, preferred_mb, minimum_mb;
 };
+/* In DESK_BOX_ROUTE, shareable says where this one launch runs instead of
+ * the saved setting: 0 as saved, BOX_ROUTE_BLUEBOX or BOX_ROUTE_PRIVATE. */
+enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE };
 
 struct desk_welcome {
 	struct desk_hdr h;

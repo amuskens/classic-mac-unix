@@ -40,7 +40,7 @@ it only reads and writes the descriptor. The tap:
   packet that Mac code might write into it is dropped by the reverse-path
   filter, and the kernel's own AppleTalk ignores it (no address on it);
 - is made only when `ether slirp` is in the prefs, `noappletalk` is not,
-  and macbox runs as root (as the console Mac does). Otherwise macbox says
+  and macbox runs as root (as the Bluebox does). Otherwise macbox says
   `no AppleTalk link` in its log and runs as before.
 
 **Why one tap per macbox, and not one shared segment.** Each Mac already

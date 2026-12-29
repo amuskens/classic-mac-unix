@@ -2198,7 +2198,7 @@ void MacboxSandboxInit(int argc, char **argv)
 	}
 	// Snapshot files never inside the share or the state folder: the Mac
 	// may write anything there, and every Mac with the same share (a
-	// console Mac's clones all share ~/Mac) could change another Mac's
+	// Bluebox's clones all share ~/Mac) could change another Mac's
 	// snapshot or delta (sandbox review 3; docs/snapshots.md section 10)
 	vector<int> &sd = snapshot_used_dirs();
 	for (size_t i = 0; i < sd.size(); i++) {

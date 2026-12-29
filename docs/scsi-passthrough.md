@@ -27,8 +27,8 @@ device at its real SCSI ID (a device at ID 7 or above is moved to ID 6).
   it to macbox as `--scsiN /dev/sgM`.
 - A scanner that is off is shown as "SCSI ID n (not connected)" and the
   choice is kept. That launch gets no scanner, and the launcher's log says so.
-- The row is dimmed with **Use main Mac**: those applications use the main
-  Mac's devices. **Use Defaults** chooses None.
+- The row is dimmed with **Use Bluebox**: those applications use the
+  Bluebox's devices. **Use Defaults** chooses None.
 - Only one Mac can hold a scanner at a time. If two Macs are given the same
   one, the one that starts second runs without it (section 2).
 - `macbox-app` does not give the scanner to the cold boot that takes an
@@ -38,7 +38,7 @@ device at its real SCSI ID (a device at ID 7 or above is moved to ID 6).
 with a disk, a CD, the DaynaPort, a tape, a ScanJet and a scanner) and the
 row (`test_boxsettings`, screenshot `box-07-scanner.ppm`).
 
-### For the main Mac, or by hand
+### For the Bluebox, or by hand
 
 In `/etc/macbox/prefs` (owned by root), give the Mac's SCSI ID the
 device's Linux SCSI generic node:
@@ -135,7 +135,7 @@ two Macs given the same scanner cannot both have it: the second one logs
 - Long scans are untested on both buses. The Quadra's ESP pseudo-DMA still
   has an open timeout issue ([known-issues.md](known-issues.md)), and the
   IIcx's 5380 is polled.
-- The main Mac has no SCSI device setting in a panel yet: use the pref.
+- The Bluebox has no SCSI device setting in a panel yet: use the pref.
 
 ## 6. Tests
 

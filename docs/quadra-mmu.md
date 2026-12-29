@@ -298,13 +298,13 @@ macbox and the launchers:
 - macbox takes a window at 0 only with **`MACBOX_TT_LOW=1`**, and only if
   RAM + 1 MB + 64 KB fits in 16 MB. Without it the log says `TT window not
   used: the window at 0 is only for the Mac box-resolve sized for it`.
-  Any Mac of up to 14 MB would fit, so the first one started (the console
-  Mac, the installer's warm Mac) would otherwise take it.
+  Any Mac of up to 14 MB would fit, so the first one started (the Bluebox,
+  the installer's warm Mac) would otherwise take it.
 - `desk box-resolve` gives an application Mac on automatic size 14 MB
   while the window at 0 is free (base + 14 MB, as for 16 MB), and adds a
   third word, `tt`, when it set the size for the window. `macbox-app` and
   `macbox-local` export `MACBOX_TT_LOW=1` only on that word (and drop any
-  `MACBOX_TT_LOW` from the command line). The console Mac, the installer,
+  `MACBOX_TT_LOW` from the command line). The Bluebox, the installer,
   hand-sized Macs and the hidden boot after a session (`--warm`, which
   `macbox-local` now runs with `MACBOX_TT=0`) never take it.
 - With the window at 0 there are no ordinary pages for Mac RAM at all;
