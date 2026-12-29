@@ -41,11 +41,14 @@ ap.add_argument("--pram", help="sPRAMInit vendor bytes, hex (up to 6)")
 ap.add_argument("--modes", help="video modes 0x80, 0x81, ...: BPP:ROWBYTES,...")
 ap.add_argument("--driver-hex", help="68k code after a DRVR header, hex")
 ap.add_argument("--size", default="640x480", help="the video modes' width x height")
+ap.add_argument("--rom-size", type=int, help="pad the ROM to this many bytes (QEMU takes up to 131072 and maps "
+                "it at the top of the slot: 131072 covers +0xFE0000 up, so the ColorBoard 264's register "
+                "writes land in ROM, where QEMU drops them, instead of a bus error)")
 a = ap.parse_args()
 cat, typ, drsw, drhw = (int(x, 16) for x in (a.cat, a.type, a.drsw, a.drhw))
 func = a.func or f"Test_{cat:x}_{typ:x}_{drsw:x}_{drhw:x}"
 
-SIZE = 4096 if (a.modes or a.driver_hex) else 1024
+SIZE = a.rom_size or (4096 if (a.modes or a.driver_hex) else 1024)
 rom = bytearray(SIZE)
 pos = 0
 
