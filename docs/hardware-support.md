@@ -164,6 +164,11 @@ All of this is from the source; none of it has run on a 68030.
 
 More in [cards.md](cards.md).
 
+With no monitor attached when Mac OS starts there is no usable screen:
+the desktop then runs on a 640x480 screen in memory, reached only through
+Remote Access, and a monitor plugged in later needs a restart
+([desktop.md](desktop.md#no-monitor)).
+
 ## Beta waves
 
 **Wave 0, before inviting anyone.** Merge the fixes above. Then boot the

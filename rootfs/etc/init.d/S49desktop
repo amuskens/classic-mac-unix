@@ -13,7 +13,11 @@
 grep -qw desktop /proc/cmdline || exit 0
 case " $(cat /proc/cmdline) " in *" copland.safe "*) echo "desk: safe mode; not starting"; exit 0;; esac
 [ -x /usr/bin/desk ] || { echo "desk: not installed"; exit 0; }
-[ -e /dev/fb0 ] || { echo "desk: no frame buffer"; exit 0; }
+# No /dev/fb0 (Mac OS found no monitor when it started, patch 0218): desk
+# runs on a 640x480 screen in memory, seen through Remote Access
+# (docs/desktop.md, "No monitor"). DESK_HEADLESS=0 in desk's environment
+# makes it exit instead.
+[ -e /dev/fb0 ] || echo "desk: no frame buffer; the desktop runs in memory, for Remote Access"
 user=$(sed -n '1{s/[^a-z0-9_-]//g;p;q;}' /etc/autologin 2>/dev/null)
 uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' /etc/passwd)
 if [ -z "$user" ] || [ -z "$uid" ] || [ "$uid" = 0 ] || [ -e /run/cmdline-untrusted ]; then

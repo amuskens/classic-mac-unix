@@ -2,10 +2,12 @@
  * server.c - the desktop server: frame buffer, evdev input, the client
  * socket, session programs, and the server's own windows (About, notes).
  *
- *   desk [-b] [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0]
+ *   desk [-b] [-v] [-u USER] [-s SESSIONFILE] [-S SOCKET] [-f /dev/fb0|none]
  *   desk -R          put the console back into text mode (after a crash)
  *
  * The server runs as root (it owns the frame buffer and the input devices).
+ * Without a usable frame buffer (no monitor) it runs on a 640x480 screen in
+ * memory, for Remote Access (fb_memory; DESK_HEADLESS=0 exits instead).
  * With -u, USER is the session's user (docs/accounts.md): the socket belongs
  * to USER, USER's programs may connect, and the programs the desktop starts
  * (session file, menus) run as USER, not as root.
@@ -228,7 +230,9 @@ static int set_palette(const uint8_t (*brand)[3])
 		if (fb_bpp == 16) colors[i] = display_rgb555(colors[i]);
 	}
 	struct fb_cmap cmap = { 0, count, r, g, b, NULL };
-	if (fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
+	/* (the screen in memory has no colour table: Remote Access sends
+	 * desk_palette's colours) */
+	if (fb_fd >= 0 && fb_fix.visual == FB_VISUAL_PSEUDOCOLOR && ioctl(fb_fd, FBIOPUTCMAP, &cmap) < 0) {
 		LOG("FBIOPUTCMAP: %s", strerror(errno));
 		return 0;
 	}
@@ -238,6 +242,7 @@ static int set_palette(const uint8_t (*brand)[3])
 /* A Mac drawing straight into an 8-bit frame buffer: its own colours. */
 static int put_cmap(const uint8_t (*rgb)[3])
 {
+	if (fb_fd < 0) return 0;
 	uint16_t r[256], g[256], b[256];
 	for (int i = 0; i < 256; i++) {
 		r[i] = rgb[i][0] * 0x0101;
@@ -267,17 +272,32 @@ static uint8_t *fb_pixels(void)
 	return fb_map + (fb_fix.smem_start & 4095) + fb_offset;
 }
 
-static int fb_init(const char *dev)
+/* Why fb_init gave up, for the one line about the screen in memory. */
+static char fb_why[128];
+enum { FB_MIN_W = 512, FB_MIN_H = 342 };	/* the smallest Mac screen */
+
+static int fb_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static int fb_refuse(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(fb_why, sizeof fb_why, fmt, ap);
+	va_end(ap);
+	LOG("%s", fb_why);
+	return -1;
+}
+
+static int fb_init(const char *dev, int min_size)
 {
 	fb_fd = open(dev, O_RDWR | O_CLOEXEC);
-	if (fb_fd < 0) {
-		LOG("cannot open %s: %s", dev, strerror(errno));
-		return -1;
-	}
-	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
-		LOG("fb ioctl: %s", strerror(errno));
-		return -1;
-	}
+	if (fb_fd < 0)
+		return fb_refuse("cannot open %s: %s", dev, strerror(errno));
+	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0)
+		return fb_refuse("fb ioctl: %s", strerror(errno));
+	/* With no monitor Mac OS keeps a tiny screen in RAM (32x32x1 seen on
+	 * the Quadra 610): nothing could be shown on it */
+	if (min_size && (fb_var.xres < FB_MIN_W || fb_var.yres < FB_MIN_H))
+		return fb_refuse("%s is %ux%u, smaller than %dx%d", dev, fb_var.xres, fb_var.yres, FB_MIN_W, FB_MIN_H);
 	fb_bpp = fb_var.bits_per_pixel;
 	/* Quadra DAFB calls its padded xRGB framebuffer 24-bit. */
 	if (fb_bpp == 16 || fb_bpp == 24 || fb_bpp == 32) {
@@ -286,47 +306,45 @@ static int fb_init(const char *dev)
 		    fb_var.red.length != 5 || fb_var.green.length != 5 || fb_var.blue.length != 5 ||
 		    fb_var.red.msb_right || fb_var.green.msb_right || fb_var.blue.msb_right ||
 		    ((fb_fix.smem_start | fb_fix.line_length) & 1))) {
-			LOG("16-bit framebuffer requires aligned RGB555 pixels");
-			return -1;
+			return fb_refuse("16-bit framebuffer requires aligned RGB555 pixels");
 		}
-		if (fb_fix.line_length < fb_var.xres * (fb_bpp == 16 ? 2 : 4)) return -1;
+		if (fb_fix.line_length < fb_var.xres * (fb_bpp == 16 ? 2 : 4))
+			return fb_refuse("%u bytes/row is too short", fb_fix.line_length);
 		/* wm.c allocates the direct-colour plane when a Mac needs it */
 		wm_truecolor = fb_bpp;
 	} else if (fb_bpp == 1 || fb_bpp == 2 || fb_bpp == 4 || fb_bpp == 8) {
-		if (fb_fix.line_length < (fb_var.xres * fb_bpp + 7) / 8) return -1;
+		if (fb_fix.line_length < (fb_var.xres * fb_bpp + 7) / 8)
+			return fb_refuse("%u bytes/row is too short", fb_fix.line_length);
 		const char *gray = getenv("DESK_GRAYSCALE");
 		display_init(&display, fb_bpp, fb_var.grayscale == 1 || (gray && !strcmp(gray, "1")),
 			     fb_fix.visual == FB_VISUAL_MONO10);
 		const char *console = getenv("DESK_CONSOLE_PALETTE");
 		if (fb_bpp == 8 && !display.gray && console && !strcmp(console, "1")) {
 			ConsolePalette *p = malloc(sizeof *p);
-			if (!p) return -1;
+			if (!p) return fb_refuse("out of memory");
 			display_console_init(p);
 			display.console = p;
 			LOG("using 8-bit console palette with software dithering");
 		}
 	} else {
-		LOG("%d bits per pixel: unsupported framebuffer format", fb_bpp);
-		return -1;
+		return fb_refuse("%d bits per pixel: unsupported framebuffer format", fb_bpp);
 	}
 	gfx_screen_bits = fb_bpp;
 	/* The visible screen starts at the panning offset, if a driver has
 	 * one (macfb does not), and must fit in the memory it reports. */
 	if ((fb_var.xoffset * fb_bpp) % 8) {
-		LOG("x offset %u at %d bpp: unsupported framebuffer layout", fb_var.xoffset, fb_bpp);
-		return -1;
+		return fb_refuse("x offset %u at %d bpp: unsupported framebuffer layout", fb_var.xoffset, fb_bpp);
 	}
 	fb_offset = (size_t)fb_var.yoffset * fb_fix.line_length + fb_var.xoffset * fb_bpp / 8;
 	if (fb_offset + (size_t)fb_fix.line_length * fb_var.yres > fb_fix.smem_len) {
-		LOG("framebuffer memory (%u bytes) is smaller than the screen", fb_fix.smem_len);
-		return -1;
+		return fb_refuse("framebuffer memory (%u bytes) is smaller than the screen", fb_fix.smem_len);
 	}
 	/* smem_start may not be page aligned (DAFB): map from the page start */
 	fb_map_len = ((fb_fix.smem_start & 4095) + fb_fix.smem_len + 4095) & ~4095UL;
 	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
 	if (fb_map == MAP_FAILED) {
-		LOG("fb mmap: %s", strerror(errno));
-		return -1;
+		fb_map = NULL;
+		return fb_refuse("fb mmap: %s", strerror(errno));
 	}
 	/* PowerPC maps it cache-inhibited: fills there avoid dcbz (gfx.h) */
 	gfx_set_uncached(fb_map, fb_map_len);
@@ -338,11 +356,83 @@ static int fb_init(const char *dev)
 		/* Indexed shadow for desktop drawing and cursor save/restore. */
 		shadow = calloc(fb_var.xres, fb_var.yres);
 		if (!shadow)
-			return -1;
+			return fb_refuse("out of memory");
 		surface_init(&screen, shadow, fb_var.xres, fb_var.yres, fb_var.xres);
 	}
 	LOG("screen %dx%d, %d bpp, %d bytes/row", fb_var.xres, fb_var.yres, fb_bpp, fb_fix.line_length);
 	return 0;
+}
+
+
+/* Undo what a failed fb_init set up, so that nothing still uses the device. */
+static void fb_release(void)
+{
+	if (fb_map) munmap(fb_map, fb_map_len);
+	gfx_set_uncached(NULL, 0);
+	if (fb_fd >= 0) close(fb_fd);
+	fb_fd = -1;
+	fb_map = NULL;
+	fb_map_len = fb_offset = 0;
+	free(shadow);
+	shadow = NULL;
+	free((void *)display.console);
+	display.console = NULL;
+	wm_truecolor = wm_direct_fb = 0;
+}
+
+/* No usable frame buffer (no monitor: patch 0218 leaves no fb0, or Mac OS
+ * kept a tiny screen): an 8-bit pseudocolour screen in ordinary memory, as
+ * the Quadra's built-in video has, seen only through Remote Access. fb_fd
+ * stays -1, which keeps every ioctl, the depth switch and direct drawing
+ * away from it; fb_var and fb_fix describe the memory so that the rest of
+ * the server needs nothing else. DESK_HEADLESS_SIZE=WxH changes the size. */
+static int fb_memory(const char *why)
+{
+	int w = 640, h = 480;
+	const char *size = getenv("DESK_HEADLESS_SIZE");
+	if (size) {
+		int sw, sh;
+		char end;
+		if (sscanf(size, "%dx%d%c", &sw, &sh, &end) == 2 && sw >= FB_MIN_W && sh >= FB_MIN_H &&
+		    sw <= 2048 && sh <= 2048)
+			w = sw & ~3, h = sh;
+		else
+			LOG("DESK_HEADLESS_SIZE=%s: want WxH from %dx%d to 2048x2048; using %dx%d", size,
+			    FB_MIN_W, FB_MIN_H, w, h);
+	}
+	fb_release();
+	memset(&fb_var, 0, sizeof fb_var);
+	memset(&fb_fix, 0, sizeof fb_fix);
+	snprintf(fb_fix.id, sizeof fb_fix.id, "memory");
+	fb_var.xres = fb_var.xres_virtual = w;
+	fb_var.yres = fb_var.yres_virtual = h;
+	fb_var.bits_per_pixel = 8;
+	fb_var.red.length = fb_var.green.length = fb_var.blue.length = 8;
+	fb_fix.type = FB_TYPE_PACKED_PIXELS;
+	fb_fix.visual = FB_VISUAL_PSEUDOCOLOR;
+	fb_fix.line_length = w;
+	fb_fix.smem_len = (uint32_t)w * h;
+	fb_map_len = (fb_fix.smem_len + 4095) & ~4095UL;
+	fb_map = mmap(NULL, fb_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (fb_map == MAP_FAILED) {
+		fb_map = NULL;
+		LOG("no usable screen (%s), and no memory for one: %s", why, strerror(errno));
+		return -1;
+	}
+	fb_bpp = gfx_screen_bits = 8;
+	display_init(&display, 8, 0, 0);
+	surface_init(&screen, fb_map, w, h, w);
+	wm_direct_fb = 1;
+	LOG("no usable screen (%s): running on a %dx%d screen in memory; use Remote Access to see it",
+	    why, w, h);
+	return 0;
+}
+
+/* The screen in memory: what has no device behind it (no tty, palette,
+ * blanking or depth change). */
+static int fb_in_memory(void)
+{
+	return fb_fd < 0 && fb_map;
 }
 
 static void remote_damage(Rect r);
@@ -1066,7 +1156,8 @@ static void screen_probe(void)
 	if (scr.probed) { screen_choices(); return; }
 	scr.probed = 1;
 	scr.boot_bpp = screen_bpp();
-	scr.why = "Set in Mac OS (Monitors) before Linux starts.";
+	scr.why = fb_in_memory() ? "No monitor: a screen in memory, for Remote Access." :
+		  "Set in Mac OS (Monitors) before Linux starts.";
 	if (fb_fd < 0 || display.console || fb_offset) { screen_choices(); return; }
 	/* Live: ask the driver without changing anything (FB_ACTIVATE_TEST).
 	 * A driver that cannot change depth hands back its own. */
@@ -3576,6 +3667,13 @@ static int energy_palette(int num, int den)
 }
 void plat_energy(int level)
 {
+	/* The screen in memory: no monitor to dim or blank (the desktop still
+	 * stops painting while it is "off") */
+	if (fb_fd < 0) {
+		energy_level = level;
+		LOG("energy saver: screen in memory %s", level == 2 ? "off" : level ? "dimmed" : "on");
+		return;
+	}
 	if (level == 1) energy_palette(2, 5);
 	else if (level == 2) {
 		if (energy_palette(0, 1)) energy_blank = 0;
@@ -3917,8 +4015,18 @@ int desk_server_main(int argc, char **argv)
 		}
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	palette_init();
-	if (fb_init(fbdev) < 0)
+	/* No usable screen: a screen in memory for Remote Access (fb_memory),
+	 * not for the boot splash. DESK_HEADLESS=0 keeps the old exit and
+	 * takes any screen; DESK_HEADLESS=1 or -f none skips the device. */
+	const char *headless = getenv("DESK_HEADLESS");
+	int fallback = !headless || strcmp(headless, "0");
+	if ((headless && !strcmp(headless, "1")) || !strcmp(fbdev, "none")) {
+		if (fb_memory(!strcmp(fbdev, "none") ? "-f none" : "DESK_HEADLESS=1") < 0)
+			return 1;
+	} else if (fb_init(fbdev, fallback) < 0 && (!fallback || boot == 2 || fb_memory(fb_why) < 0)) {
+		fb_release();
 		return 1;
+	}
 	if (login && (session || sess_uid || boot || strcmp(sock_path, DESK_SOCKET_DEFAULT) ||
 	              screen.w < UW || screen.h < UH)) return 2;
 	/* No program runs as a user whose password is empty: the first-
@@ -3948,7 +4056,8 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGCHLD, &sa, NULL);
 	child_flag = 1; /* reap clients that exited during a desktop exec */
 	signal(SIGPIPE, SIG_IGN);
-	console_graphics(1);
+	/* (no monitor: the text console has nothing to give up) */
+	if (!fb_in_memory()) console_graphics(1);
 	struct sigaction fa = { 0 };
 	fa.sa_handler = on_fatal;
 	sigaction(SIGSEGV, &fa, NULL);
