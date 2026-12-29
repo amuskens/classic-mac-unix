@@ -1955,11 +1955,12 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	wm_button(0, 0, ++t);
 	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
 	move_to(20, 40, &t);
-	/* The globe: the equator in the grid colour, the sea beside the
-	 * middle meridian. The tile rests seven pixels above the edge. */
+	/* The compass: a red north needle, white tail and blue dial.
+	 * The tile rests seven pixels above the edge. */
 	int top = H - 7 - 32, x0 = web_x - 16;
-	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
-	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	CHECK(pix[(top+13)*W + x0+20] == C_RED && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+19)*W + x0+20] == C_BLUE && pix[(top+16)*W + x0] == C_GRAY2,
+	      "Expedition compass in colour");
 	int saved_bits = gfx_screen_bits;
 	gfx_screen_bits = 1;
 	wm_redraw_all();
@@ -1967,8 +1968,8 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	for (int y = top; y < top+32; y++)
 		for (int x = x0; x < x0+32; x++)
 			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
-	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
-	      "Expedition globe in black and white");
+	CHECK(only_bw && pix[(top+13)*W + x0+20] == C_BLACK && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+7)*W + x0+16] == C_BLACK, "Expedition compass in black and white");
 	shot(dir, "12b-dock-expedition-1bit");
 	gfx_screen_bits = saved_bits;
 	wm_redraw_all();
