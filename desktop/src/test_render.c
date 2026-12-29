@@ -1098,9 +1098,11 @@ static void check_dock_name(int center, int gap, const char *name)
 static void check_panel_rows(void)
 {
 	static const char *const labels[] = {
-		"Accessibility...", "Apple Menu Options...", "Desktop Patterns...", "Displays", "Dock...",
-		"Energy Saver...", "MacBox...", "Mission Control...", "Network", "Printers...", "Region...",
-		"Remote Access...", "Sharing...", "Snapshots...", "Sound...", "Startup Disk...", "Users..."
+		"Accessibility...", "Appearance...", "Apple Menu Options...", "Date & Time...",
+		"Desktop Patterns...", "Displays", "Dock...", "Energy Saver...", "General Controls...",
+		"Keyboard...", "Labels...", "MacBox...", "Memory...", "Mission Control...", "Mouse...",
+		"Network", "Printers...", "Region...", "Remote Access...", "Sharing...", "Snapshots...",
+		"Sound...", "Startup Disk...", "Users...", "Views..."
 	};
 	int left = 245;
 	while (left && scr.pix[51*scr.stride+left-1] == C_BLACK) left--;

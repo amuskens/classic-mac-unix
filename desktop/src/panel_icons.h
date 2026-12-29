@@ -193,6 +193,94 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 		"  kwwwwwwwwk  ",
 		"  kwddddddwk  ",
 		"  kkkkkkkkkk  "};
+	static const char *const appearance[] = {
+		" kkkkkkkkkkkk ",
+		" kwkppppppppk ",
+		" kkkkkkkkkkkk ",
+		" kwwwwwwwwwwk ",
+		" kwrryyccmmwk ",
+		" kwrryyccmmwk ",
+		" kwwwwwwwwwwk ",
+		" kwllllllwwpk ",
+		" kppppppppppk ",
+		" kkkkkkkkkkkk "};
+	static const char *const general[] = {
+		"  kkkkkkkkkk  ",
+		"  kppppppppk  ",
+		"  kpkpppkppk  ",
+		"  kpkppkkkpk  ",
+		"  kpkppkwkpk  ",
+		"  kpkkpkkkpk  ",
+		"  kkwkppkppk  ",
+		"  kkkkppkppk  ",
+		"  kppppppppk  ",
+		"  kkkkkkkkkk  "};
+	static const char *const datetime[] = {
+		"    kkkkkk    ",
+		"   kwwkwwwk   ",
+		"  kwwwkwwwwk  ",
+		"  kwwwkwwwwk  ",
+		"  kkwwkkkwkk  ",
+		"  kwwwwwwwwk  ",
+		"  kwwwwwwwwk  ",
+		"   kwwkwwwk   ",
+		"    kkkkkk    ",
+		"              "};
+	static const char *const keyboard[] = {
+		"       kkk    ",
+		"       k      ",
+		" kkkkkkkkkkkk ",
+		" kppppppppppk ",
+		" kkwkwkwkwkwk ",
+		" kppppppppppk ",
+		" kwkwkwkwkwkk ",
+		" kppkwwwwkppk ",
+		" kggkkkkggggk ",
+		"  kkkkkkkkkk  "};
+	static const char *const mouse[] = {
+		"       kkk    ",
+		"      k   k   ",
+		"      k       ",
+		"    kkkkk     ",
+		"   kwppppk    ",
+		"   kwkkkkk    ",
+		"   kwpppgk    ",
+		"   kwpppgk    ",
+		"    kppgk     ",
+		"     kkk      "};
+	static const char *const labels[] = {
+		"  kkkkkkkkk   ",
+		" krrwrrrrrrk  ",
+		"  kkkkkkkkk   ",
+		"              ",
+		"  kkkkkkkkk   ",
+		" kyywyyyyyyk  ",
+		"  kkkkkkkkk   ",
+		"  kkkkkkkkk   ",
+		" kccwcccccck  ",
+		"  kkkkkkkkk   "};
+	static const char *const views[] = {
+		" kkkkkkkkkkkk ",
+		" kwkppppppppk ",
+		" kkkkkkkkkkkk ",
+		" kwllwddddwwk ",
+		" kwllwwwwwwwk ",
+		" kwwwwwwwwwwk ",
+		" kwllwddddwwk ",
+		" kwllwwwwwwwk ",
+		" kwwwwwwwwwwk ",
+		" kkkkkkkkkkkk "};
+	static const char *const memory[] = {
+		"   k k k k    ",
+		"  kkkkkkkkk   ",
+		"  kgggggggk   ",
+		" kkgggggggkk  ",
+		"  kgpppppgk   ",
+		" kkgpppppgkk  ",
+		"  kgggggggk   ",
+		"  kgggggggk   ",
+		"  kkkkkkkkk   ",
+		"   k k k k    "};
 	const char *const *rows;
 	switch (cmd) {
 	case CMD_TCPIP: rows = network; break;
@@ -207,6 +295,14 @@ static void panel_icon(Surface *s, int cmd, int x, int y, int on)
 	case F_ACCESS: rows = access; break;
 	case CMD_SNAPSHOTS: rows = snapshots; break;
 	case CMD_REMOTE: rows = remote; break;
+	case CMD_PREFS + PANEL_APPEARANCE: rows = appearance; break;
+	case CMD_PREFS + PANEL_GENERAL: rows = general; break;
+	case CMD_PREFS + PANEL_DATETIME: rows = datetime; break;
+	case CMD_PREFS + PANEL_KEYBOARD: rows = keyboard; break;
+	case CMD_PREFS + PANEL_MOUSE: rows = mouse; break;
+	case CMD_PREFS + PANEL_LABELS: rows = labels; break;
+	case CMD_PREFS + PANEL_VIEWS: rows = views; break;
+	case CMD_PREFS + PANEL_MEMORY: rows = memory; break;
 	case CMD_PREFS + PANEL_ENERGY: rows = energy; break;
 	case CMD_PREFS + PANEL_REGION: rows = region; break;
 	case CMD_PREFS + PANEL_APPLE_MENU: rows = apple_menu; break;
