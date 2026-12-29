@@ -118,6 +118,10 @@ unset MACBOX_TT_LOW
 case "$settings" in *" tt") settings=${settings% tt}; export MACBOX_TT_LOW=1;; esac
 ram=${settings% *}
 export MACBOX_DESKTOP_DEPTH=${settings#* }
+# The scanner chosen in MacBox Settings, if it is connected: "--scsiN
+# /dev/sgM" (docs/scsi-passthrough.md). Not for a hidden boot (--warm).
+scanner=
+[ -n "$warmrun" ] || scanner=$(/usr/bin/desk box-scanner "$uid" "i-$key") || scanner=
 # System 7 may lack the CD extension. Present classic HFS volumes and
 # Apple partition maps as disks so the built-in driver can mount them.
 hfs_medium() {
@@ -288,7 +292,7 @@ cd /
 ulimit -s 512
 set -o pipefail
 launch() {
-    /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" --instance "$id" --user "$user" \
+    /usr/bin/macbox --config /etc/macbox/local --ramsize "$ram" --disk "$base" "$@" $scanner --instance "$id" --user "$user" \
         --overlay "$dir/disk/system.delta" 2>&1 | macbox-logcap "/var/log/macbox-$id.log"
 }
 restore=${1:-}

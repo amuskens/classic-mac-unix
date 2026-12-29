@@ -2,15 +2,24 @@
  * expedition-fetch - the network's side of Expedition, the desktop's web
  * browser (docs/expedition.md, desktop/src/web_fetch.c).
  *
- *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] URL
+ *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] [-u] URL
  *
- * Fetches one http or https address with libcurl and writes the reply to
- * standard output in the form web_fetch.c describes. With -p the body of
+ * Fetches one http, https or ftp address with libcurl and writes the reply
+ * to standard output in the form web_fetch.c describes. An FTP folder (an
+ * address that ends in '/', or one that is not a file) is answered with
+ * the server's listing of it, as the type WEB_FTP_LISTING (web.h), which
+ * deskweb makes into a page (web_ftp.c). With -p the body of
  * a POST is read from standard input (so that what a form holds is not on
  * a command line for others to read). With -s a redirection is followed
  * only while it stays with the host of URL: one that leads to another
  * host is reported as "moved" and not fetched, so that the cookies in the
- * jar go to no host but the one Expedition chose them for.
+ * jar go to no host but the one Expedition chose them for. With -u the
+ * way ("basic" or "digest"), a name and a password, a line each, come
+ * first on standard input (before a form's body), for a server that asks
+ * for them: not on the command line, where others could read them. A
+ * reply 401 says what the server asked in a line "auth basic REALM" or
+ * "auth digest REALM". Basic goes with the first request; Digest needs
+ * the server's challenge first, and so takes two.
  *
  * This is the program that talks to servers nobody vouches for, with a
  * TLS library and an HTTP library in it. Before it looks at its arguments
@@ -37,7 +46,9 @@
 #include "web_local.h"
 
 static CURL *curl;
-static int head_sent, secure, stay;
+static int head_sent, secure, stay, ftp;
+/* the type the helper gives an FTP folder's listing: as WEB_FTP_LISTING */
+#define FTP_LISTING "text/x-ftp-listing"
 static char host[256];
 static int local_refused;	/* an address on this computer was asked for */
 
@@ -71,10 +82,46 @@ static void send_head(void)
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &url);
 	curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+	/* FTP has no status of HTTP's kind and no type: what failed has
+	 * failed before this, and a folder ends in '/' */
+	size_t un = url ? strcspn(url, "?#") : 0;
+	int folder = ftp && un && url[un - 1] == '/';
+	if (ftp) {
+		status = 200;
+		type = folder ? FTP_LISTING : NULL;
+	}
 	snprintf(num, sizeof num, "%ld", status);
 	line("status", num);
 	if (url) line("url", url);
 	if (type) line("type", type);
+	/* a server that asks for a name and a password, and how it names
+	 * what they are for */
+	struct curl_header *ask = NULL;
+	if (!ftp && status == 401 && curl_easy_header(curl, "WWW-Authenticate", 0, CURLH_HEADER, -1, &ask) == CURLHE_OK &&
+	    ask->value && (!strncasecmp(ask->value, "Basic", 5) || !strncasecmp(ask->value, "Digest", 6))) {
+		const char *r = strcasestr(ask->value, "realm=");
+		char realm[200] = "";
+		if (r) {
+			r += 6;
+			int quoted = *r == '"';
+			size_t n = quoted ? strcspn(++r, "\"") : strcspn(r, ", ");
+			snprintf(realm, sizeof realm, "%.*s", (int)(n < sizeof realm ? n : sizeof realm - 1), r);
+		}
+		char said[220];
+		snprintf(said, sizeof said, "%s %s", !strncasecmp(ask->value, "Digest", 6) ? "digest" : "basic",
+			 realm[0] ? realm : "(no name)");
+		line("auth", said);
+	}
+	/* For a download (web_app.c): how much is coming, and the name and
+	 * the "attachment" a server gives a file. */
+	curl_off_t length = -1;
+	if (!folder && !curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) && length >= 0) {
+		snprintf(num, sizeof num, "%lld", (long long)length);
+		line("length", num);
+	}
+	struct curl_header *disposition = NULL;
+	if (!ftp && curl_easy_header(curl, "Content-Disposition", 0, CURLH_HEADER, -1, &disposition) == CURLHE_OK && disposition->value)
+		line("disposition", disposition->value);
 	out("\n", 1);
 	head_sent = 1;
 }
@@ -182,7 +229,7 @@ static void fail(CURLcode code, const char *detail)
 	}
 	switch (code) {
 	case CURLE_COULDNT_RESOLVE_HOST:
-		snprintf(why, sizeof why, "No server named %s could be found. Check the address and the network.", host);
+		snprintf(why, sizeof why, WEB_NO_SERVER "%s could be found. Check the address and the network.", host);
 		break;
 	case CURLE_COULDNT_CONNECT:
 		snprintf(why, sizeof why, "The server %s did not answer.", host);
@@ -201,7 +248,16 @@ static void fail(CURLcode code, const char *detail)
 		snprintf(why, sizeof why, "The server %s sends the reader round in a circle.", host);
 		break;
 	case CURLE_UNSUPPORTED_PROTOCOL:
-		snprintf(why, sizeof why, "Expedition opens only http:// and https:// addresses on the network.");
+		snprintf(why, sizeof why, "Expedition opens only http://, https:// and ftp:// addresses on the network.");
+		break;
+	case CURLE_LOGIN_DENIED:
+		snprintf(why, sizeof why, "The FTP server %s did not take the name and password (\"anonymous\" when the address gives none).", host);
+		break;
+	case CURLE_REMOTE_ACCESS_DENIED:
+		snprintf(why, sizeof why, "The FTP server %s does not let anyone in there.", host);
+		break;
+	case CURLE_REMOTE_FILE_NOT_FOUND:
+		snprintf(why, sizeof why, "There is no file or folder of that name on %s.", host);
 		break;
 	default:
 		snprintf(why, sizeof why, "%s", detail);
@@ -465,7 +521,9 @@ int main(int argc, char **argv)
 {
 	const char *accept = "text/html,application/xhtml+xml,text/plain;q=0.9,image/png,image/jpeg,image/gif,*/*;q=0.5";
 	const char *jar = NULL;
-	int post = 0, opt;
+	int post = 0, auth = 0, opt;
+	char user[256] = "", password[256] = "";
+	int digest = 0;
 	char errbuf[CURL_ERROR_SIZE] = "", header[400], *body = NULL, *next = NULL;
 	size_t body_n = 0;
 	const char *unconfined = getenv("EXPEDITION_NOSANDBOX");
@@ -481,23 +539,40 @@ int main(int argc, char **argv)
 		out("\n", 1);
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "a:j:ps")) != -1) {
+	while ((opt = getopt(argc, argv, "a:j:psu")) != -1) {
 		if (opt == 'a') accept = optarg;
 		else if (opt == 'j') jar = optarg;
 		else if (opt == 'p') post = 1;
 		else if (opt == 's') stay = 1;
+		else if (opt == 'u') auth = 1;
 		else return 2;
 	}
 	if (optind + 1 != argc || (post && stay)) {
-		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p | -s] url\n");
+		fprintf(stderr, "usage: expedition-fetch [-a accept] [-j cookie-jar] [-p | -s] [-u] url\n");
 		return 2;
 	}
 	const char *url = argv[optind];
-	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) {
+	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8) && strncmp(url, "ftp://", 6)) {
 		fail(CURLE_UNSUPPORTED_PROTOCOL, "");
 		return 1;
 	}
 	secure = !strncmp(url, "https://", 8);
+	ftp = !strncmp(url, "ftp://", 6);
+	if (ftp && (post || stay || auth)) return 2;	/* deskweb asks none of these: they are for http */
+	if (auth) {
+		/* three lines, read a byte at a time: what follows is the form's */
+		char way[16];
+		char *fields[3] = { way, user, password };
+		size_t caps[3] = { sizeof way, sizeof user, sizeof password };
+		for (int f = 0; f < 3; f++) {
+			size_t k = 0;
+			char c;
+			while (read(0, &c, 1) == 1 && c != '\n')
+				if (k + 1 < caps[f]) fields[f][k++] = c;
+			fields[f][k] = 0;
+		}
+		digest = !strcmp(way, "digest");
+	}
 	host_of(url, host, sizeof host);
 	if (post) {
 		size_t cap = 0;
@@ -525,7 +600,9 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Macintosh; Linux m68k) Expedition/1.0");
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, stay ? 0L : 1L);
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+	/* FTP in passive mode only (libcurl's default): the helper may make
+	 * connections, not take them */
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https,ftp");
 	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -539,6 +616,12 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
 	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, on_ready);
 	curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, on_socket);
+	if (auth) {
+		/* libcurl sends them to this host only, not where it is sent on to */
+		curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)(digest ? CURLAUTH_DIGEST : CURLAUTH_BASIC));
+		curl_easy_setopt(curl, CURLOPT_USERNAME, user);
+		curl_easy_setopt(curl, CURLOPT_PASSWORD, password);
+	}
 	if (jar) {
 		curl_easy_setopt(curl, CURLOPT_COOKIEFILE, jar);
 		curl_easy_setopt(curl, CURLOPT_COOKIEJAR, jar);
@@ -556,6 +639,16 @@ int main(int argc, char **argv)
 		/* With -s the redirections are followed here, one at a time,
 		 * and only to the host that was asked for. */
 		const char *to = code == CURLE_OK ? moved_to() : NULL;
+		/* ftp://host/pub is the folder pub when there is no file pub */
+		if (ftp && !head_sent && !next && (code == CURLE_REMOTE_FILE_NOT_FOUND || code == CURLE_FTP_COULDNT_RETR_FILE)) {
+			size_t un = strcspn(url, "?#");
+			if (un && url[un - 1] != '/' && (next = malloc(un + 2))) {
+				memcpy(next, url, un);
+				memcpy(next + un, "/", 2);
+				curl_easy_setopt(curl, CURLOPT_URL, next);
+				continue;
+			}
+		}
 		if (!to) break;
 		if (!same_host(to)) {
 			if (strncmp(to, "http://", 7) && strncmp(to, "https://", 8)) code = CURLE_UNSUPPORTED_PROTOCOL;

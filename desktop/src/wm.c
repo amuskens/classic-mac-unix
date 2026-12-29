@@ -3285,7 +3285,9 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 	Rect dirty = screen_rect();
 	screen_begin(dirty);
 	clear_direct(dirty);
-	gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
+	/* (a full-screen panel, power_screen.h: no pattern flashing under it) */
+	if (bounds.x0 > 0 || bounds.y0 > 0 || bounds.x1 < wm_screen->w || bounds.y1 < wm_screen->h)
+		gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
 	Surface panel;
 	surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0,
 	             bounds.x1-bounds.x0, bounds.y1-bounds.y0, wm_screen->stride);
@@ -3997,7 +3999,9 @@ static void zoom_window(Win *w)
 #include "dock_menu.h"
 #include "finder_menu.h"
 
-/* General Controls: each blink is an off and an on phase. */
+/* General Controls: each blink is an off and an on phase. The blink
+ * repaints one menu row a phase, so it stays on with DESK_NO_EFFECTS:
+ * Mac OS blinks a chosen item even on a Mac Plus. */
 static int menu_flashes(void)
 {
 	return desk_prefs.h.type ? 1 + 2 * desk_prefs.v[P_MENU_BLINKS] : 5;
@@ -4267,8 +4271,7 @@ void wm_button(int button, int down, uint32_t now)
 			flash.row = popup.menu.hit;
 			flash.cmd = popup.menu.items[flash.row].cmd;
 			flash.left = menu_flashes();
-			if (wm_effects) flash_step(now);
-			else flash_finish();
+			flash_step(now);
 		}
 		return;
 	}
@@ -4285,7 +4288,7 @@ void wm_button(int button, int down, uint32_t now)
 		flash.cmd = active->items[flash.row].cmd;
 		flash.panel = active == &panels;
 		flash.left = menu_flashes();
-		if (wm_effects && !is_sub(flash.cmd)) flash_step(now);
+		if (!is_sub(flash.cmd)) flash_step(now);
 		else flash_finish();
 		break;
 	}
