@@ -96,6 +96,16 @@
 #             NO_ROM=1 scripts/build.sh). The user's own ROM is installed
 #             at first boot (S04macrom; docs/universal-image.md, "Beta images
 #             without a ROM"). The System 7.5.3 volumes are not affected.
+#   UPDATE_KEYS  keyring of the update repository's public keys (lines
+#             "key HEX EXPIRES NAME" from tools/update/copland-repo keygen),
+#             pinned as /etc/copland-update/keys: copland-update trusts
+#             nothing else (docs/update-client.md). Needs UPDATE_REPO,
+#             UPDATE_CHANNEL and UPDATE_PROFILE too.
+#   UPDATE_REPO  the repository's URL (http:// or https://)
+#   UPDATE_CHANNEL  this image's channel, e.g. quadra, iicx, duo, 030
+#   UPDATE_PROFILE  portable or quadra: the CPU profile of this build
+#   UPDATE_DEADLINE  seconds a trial boot waits for "copland-update commit"
+#             before it restarts into the committed slot (default 600)
 #   MAC_INSTALLER  optional Copland Installer (MacBinary, tools/installer/
 #             build.sh) to put at the top of the boot volume, so the user
 #             can save their Mac's ROM with it (docs/installer.md)
@@ -182,6 +192,16 @@ if [ -n "${OTBASE:-}" ]; then
     [ -f "$OTBASE" ] && [ -s "$OTBASE" ] || { echo "make-hda: invalid OTBASE" >&2; exit 1; }
     root_mb=${ROOT_MB:-$((root_mb + ($(wc -c < "$OTBASE") + 1048575) / 1048576 + 32))}
 fi
+if [ -n "${UPDATE_KEYS:-}" ]; then
+    [ -f "$UPDATE_KEYS" ] && grep -Eq '^key [0-9a-f]{64} [0-9]{1,18}( |$)' "$UPDATE_KEYS" &&
+        ! grep -Ev '^(key [0-9a-f]{64} [0-9]{1,18}( [!-~]+)?|revoke [0-9a-f]{16}|#.*|)$' "$UPDATE_KEYS" >/dev/null ||
+        { echo "make-hda: UPDATE_KEYS: a keyring of copland-repo public keys" >&2; exit 1; }
+    ! grep -q copland-update-secret "$UPDATE_KEYS" || { echo "make-hda: UPDATE_KEYS holds a secret key" >&2; exit 1; }
+    [[ ${UPDATE_REPO:-} =~ ^https?://[A-Za-z0-9.:@%_/~+-]+$ ]] || { echo "make-hda: UPDATE_REPO: an http:// or https:// URL" >&2; exit 1; }
+    [[ ${UPDATE_CHANNEL:-} =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]] || { echo "make-hda: UPDATE_CHANNEL: a channel name" >&2; exit 1; }
+    case ${UPDATE_PROFILE:-} in portable|quadra) ;; *) echo "make-hda: UPDATE_PROFILE: portable or quadra" >&2; exit 1;; esac
+    [[ ${UPDATE_DEADLINE:-600} =~ ^[1-9][0-9]{1,4}$ ]] || { echo "make-hda: UPDATE_DEADLINE: seconds" >&2; exit 1; }
+fi
 echo "make-hda: command line: $cmdline"
 screen=${SCREEN:-640x480}
 e2fsck=${E2FSCK:-out/e2fsck/e2fsck}
@@ -218,6 +238,14 @@ cp "$e2fsck" "$work/e2fsck"
 cp desktop/blue-ridge-{640,800}.idx "$work/"
 [ -z "${OVERNIGHT:-}" ] || cp "$OVERNIGHT" "$work/overnight.conf"
 [ -z "${MAC_PASSWORD_HASH:-}" ] || printf '%s\n' "$MAC_PASSWORD_HASH" > "$work/mac-password-hash"
+if [ -n "${UPDATE_KEYS:-}" ]; then
+    mkdir "$work/update"
+    cp "$UPDATE_KEYS" "$work/update/keys"
+    printf '%s\n' "$UPDATE_REPO" > "$work/update/repo"
+    printf '%s\n' "$UPDATE_CHANNEL" > "$work/update/channel"
+    printf '%s\n' "$UPDATE_PROFILE" > "$work/update/profile"
+    printf 'deadline %s\n' "${UPDATE_DEADLINE:-600}" > "$work/update/conf"
+fi
 if [ -n "${REMOTE_KEY:-}" ]; then
     ssh-keygen -lf "$REMOTE_KEY" >/dev/null
     awk 'NR != 1 || $1 != "ssh-ed25519" || $2 !~ /^[A-Za-z0-9+\/=]+$/ {exit 1}
@@ -341,6 +369,11 @@ docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e
     printf "card=%s\n" "$CARD" > etc/copland/card
     printf "%s\n" "$BUILD_ID" > etc/copland/build
     chmod 0644 etc/copland/card etc/copland/build
+  fi
+  # the update repository this image trusts (docs/update-client.md)
+  if [ -d /w/update ]; then
+    install -d -m 0755 etc/copland-update
+    for f in keys repo channel profile conf; do install -m 0644 -o 0 -g 0 /w/update/$f etc/copland-update/$f; done
   fi
   if [ -f /w/overnight.conf ]; then
     install -d -m 0755 etc/copland

@@ -14,6 +14,9 @@
 #     --panic SECS     add panic=SECS: a kernel panic reboots after SECS
 #     --no-serial CARD leave console=ttyS0 off this card's command line
 #                      (repeatable; for a Duo that hangs in the early boot)
+#     --update-keys F  pin this keyring of update repository keys, with
+#     --update-repo URL and --update-channel NAME (docs/update-client.md);
+#                      the profile is portable
 #     --out DIR        default out/universal-image
 #     --no-rom         a card that may leave the owner's hands: no Mac ROM
 #                      and nothing made from one (the initramfs must come
@@ -36,6 +39,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 R=${RETRO68:-$HOME/repo/toolchain/Retro68-build/toolchain}
 cards=a out=out/universal-image overnight= remote_key= panic= noserial=, no_rom=${NO_ROM:-0}
+update_keys= update_repo= update_channel=
 while [ $# -gt 0 ]; do
     case $1 in
         --cards) cards=$2; shift 2;;
@@ -48,9 +52,12 @@ while [ $# -gt 0 ]; do
         --panic) [[ $2 =~ ^[1-9][0-9]{0,3}$ ]] || { echo "make-universal: --panic SECS" >&2; exit 1; }
             panic=$2; shift 2;;
         --no-serial) noserial="$noserial$2,"; shift 2;;
+        --update-keys) update_keys=$2; shift 2;;
+        --update-repo) update_repo=$2; shift 2;;
+        --update-channel) update_channel=$2; shift 2;;
         --out) out=$2; shift 2;;
         --no-rom) no_rom=1; shift;;
-        -h|--help) sed -n '2,34p' "$0"; exit 0;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0;;
         *) echo "make-universal: unknown option $1" >&2; exit 1;;
     esac
 done
@@ -104,7 +111,7 @@ initrd_sum=$(cksum < out/initramfs.cpio.gz | cut -d' ' -f1)
 build_id="$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . ':!out' 2>/dev/null || echo -dirty) $(date -u +%Y%m%dT%H%MZ) k$kernel_sum i$initrd_sum"
 echo "make-universal: build $build_id, cards ${card_list[*]}"
 
-unset CMDLINE RECORDED_CMDLINE PHOTOSHOP_MB OTBASE RAMSIZE SCREEN_SIZE NO_ROM MAC_INSTALLER
+unset CMDLINE RECORDED_CMDLINE PHOTOSHOP_MB OTBASE RAMSIZE SCREEN_SIZE NO_ROM MAC_INSTALLER UPDATE_KEYS UPDATE_REPO UPDATE_CHANNEL UPDATE_PROFILE
 if [ "$no_rom" = 1 ]; then
     # The user saves their own Mac's ROM with Copland Installer's Save ROM
     # (docs/installer.md); S04macrom installs it at the next boot
@@ -119,6 +126,11 @@ export SCREEN=none ROOT_MB=${ROOT_MB:-384} BUILD_ID="$build_id"
 [ -z "$panic" ] || export CMDLINE_EXTRA="panic=$panic"
 [ -z "$overnight" ] || export OVERNIGHT="$overnight"
 [ -z "$remote_key" ] || export REMOTE_KEY="$remote_key"
+if [ -n "$update_keys$update_repo$update_channel" ]; then
+    [ -n "$update_keys" ] && [ -n "$update_repo" ] && [ -n "$update_channel" ] ||
+        { echo "make-universal: --update-keys, --update-repo and --update-channel go together" >&2; exit 1; }
+    export UPDATE_KEYS="$update_keys" UPDATE_REPO="$update_repo" UPDATE_CHANNEL="$update_channel" UPDATE_PROFILE=portable
+fi
 mkdir -p "$out"
 list=$out/cards.txt
 { echo "# build $build_id"; [ "$no_rom" = 0 ] || echo "# no Mac ROM (--no-rom)"; printf '# card\troot\tsha256\tcommand line\n'; } > "$list.new"
