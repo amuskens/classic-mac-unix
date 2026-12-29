@@ -7,11 +7,11 @@
 #include "settings.h"
 
 enum { W = 350, H = 218 };
-enum { WINDOWS = 1, OVERLAP, ALWAYS, OFF, CANCEL, SAVE };
-static const int modes[] = {DOCK_WINDOWS, DOCK_OVERLAP, DOCK_ALWAYS, DOCK_OFF};
+enum { OVERLAP = 1, WINDOWS, ALWAYS, OFF, CANCEL, SAVE };
+static const int modes[] = {DOCK_OVERLAP, DOCK_WINDOWS, DOCK_ALWAYS, DOCK_OFF};
 static const char *const labels[] = {
-	"Hide when any window is open",
 	"Hide only when a window overlaps the Dock",
+	"Hide when any window is open",
 	"Always show the Dock",
 	"Turn off the Dock"
 };
@@ -23,7 +23,7 @@ static int edit, failed;
 void dock_prefs_init(unsigned uid)
 {
 	snprintf(file,sizeof file,"%u-dock",uid);
-	int mode = DOCK_WINDOWS;
+	int mode = DOCK_OVERLAP;	/* the default: hide when a window overlaps it */
 	int dir = settings_directory();
 	if (dir >= 0) {
 		int fd = openat(dir,file,O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -42,7 +42,7 @@ void dock_prefs_init(unsigned uid)
 static void controls(UiControl *c)
 {
 	for (int i = 0; i < 4; i++)
-		c[i] = (UiControl){WINDOWS+i,UI_RADIO,rect_make(16,30+24*i,W-32,21),
+		c[i] = (UiControl){OVERLAP+i,UI_RADIO,rect_make(16,30+24*i,W-32,21),
 		                   labels[i],edit == modes[i],.group=1};
 	c[4] = (UiControl){CANCEL,UI_BUTTON,rect_make(166,180,78,24),"Cancel"};
 	c[5] = (UiControl){SAVE,UI_BUTTON,rect_make(256,180,78,24),"Save",.flags=UI_DEFAULT};
@@ -91,8 +91,8 @@ void dock_prefs_event(Win *w, const struct desk_event *event)
 	if (!hit && event->kind == DESK_EV_KEY && event->value == 1 && event->code == 1)
 		hit = CANCEL;
 	if (!hit) return;
-	if (hit >= WINDOWS && hit <= OFF) {
-		edit = modes[hit-WINDOWS];
+	if (hit >= OVERLAP && hit <= OFF) {
+		edit = modes[hit-OVERLAP];
 		failed = 0;
 	} else if (hit == SAVE || hit == CANCEL) {
 		if (hit == SAVE) {
