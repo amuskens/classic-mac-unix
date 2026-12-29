@@ -37,7 +37,7 @@ the root serial console ("rootshell"):
      hostile Mac).
 
 --nolandlock boots with "lsm=capability" (a kernel without Landlock): the
-console Mac must refuse to start, and start with "besteffort".
+Bluebox must refuse to start, and start with "besteffort".
 
 --measure instead boots once with a disk whose startup item writes a file to
 the share (UnixTest) and reports guest uptime at that moment and macbox's
@@ -286,11 +286,11 @@ try:
     time.sleep(2)
 
     if a.nolandlock:
-        # the console Mac (autologin on tty1) must have refused
+        # the Bluebox (autologin on tty1) must have refused
         time.sleep(30)
         out = sh("echo lsm:; grep -E 'REFUSING|sandbox' /var/log/macbox.log; echo pids=$(macbox-pid)") or ""
-        note("== lsm=capability, the console Mac:\n" + out)
-        step("kernel without Landlock: the console Mac refuses to start",
+        note("== lsm=capability, the Bluebox:\n" + out)
+        step("kernel without Landlock: the Bluebox refuses to start",
              "REFUSING" in out and "landlock" in out and "pids=\n" in out + "\n" and "landlock" not in out.split("\n")[0])
         # the supervisor (round 4) shows the refusal (exit 9) and does not
         # start the Mac again by itself
@@ -335,8 +335,8 @@ try:
     lay = sh("ls -ld /home/mac /home/mac/Mac /var/lib/macbox /var/lib/macbox/main /var/lib/macbox/main/mac "
              "/run/macbox /run/macbox/lock; ls -l /run/macbox/lock; ls -la /home/mac; grep -E '^(extfs|statedir)' /etc/macbox/prefs") or ""
     lay = re.sub(r"\x1b\[[0-9;]*m", "", lay)	# (busybox ls colours)
-    note("== the console Mac's folders and locks:\n" + lay)
-    step("console Mac: share ~/Mac (0700, mac's), state in root's /var/lib/macbox/main, locks in root's 0700 folder",
+    note("== the Bluebox's folders and locks:\n" + lay)
+    step("Bluebox: share ~/Mac (0700, mac's), state in root's /var/lib/macbox/main, locks in root's 0700 folder",
          re.search(r"drwx------ +\d+ mac +staff .* /home/mac/Mac\n", lay) is not None and
          re.search(r"drwxr-xr-x +\d+ root +root .* /var/lib/macbox/main\n", lay) is not None and
          re.search(r"drwx------ +\d+ mac +staff .* /var/lib/macbox/main/mac\n", lay) is not None and
@@ -406,7 +406,7 @@ try:
          other.count("BLOCKED") == 2 and re.search(r"PROBE lock /run/macbox/lock/main.lock *: BLOCKED", base or "") is not None
          and re.search(r"PROBE lock /run/macbox/lock/second.lock *: BLOCKED", base or "") is not None)
     mv = sh("su -s /bin/sh -c 'mv /var/lib/macbox/main/mac /var/lib/macbox/main/x; ln -s /home/mac /var/lib/macbox/main/y' mac 2>&1") or ""
-    step("the user cannot move or replace the console Mac's state folder", mv.count("denied") >= 2, mv.strip().replace("\n", " | "))
+    step("the user cannot move or replace the Bluebox's state folder", mv.count("denied") >= 2, mv.strip().replace("\n", " | "))
 
     # Linux Terminal from the Apple menu (closed loop on screenshots)
     for _ in range(4): monitor("mouse_move -300 -300", 0.3)
@@ -542,7 +542,7 @@ try:
         screen("04-macA-after-B-crash")
         out = sh("su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run second' mac && sleep 3 && macbox-run --list")
         step("Mac B can be started again", bool(out and "second: running" in out), (out or "").strip().replace("\n", " | "))
-        # one process per instance name: a second "main" (the console Mac's
+        # one process per instance name: a second "main" (the Bluebox's
         # prefs) must refuse to start while Mac A runs
         dup = sh("timeout 30 macbox --config /etc/macbox/prefs --user mac 2>&1 | grep -v '^Using prefs' | head -3; "
                  "echo rc=$?; " + MACBOX_PIDS + " | wc -w") or ""
@@ -580,7 +580,7 @@ try:
     instance("ev2", "disk /dev/sdc2\nextfs ~/Mac\nstatedir /var/lib/macbox/%i/%u", base="/etc/macbox/instances/second")
     out = run_box("ev2")
     sh("su -s /bin/sh -c 'rm /home/mac/Mac && mv /home/mac/Mac.real /home/mac/Mac' mac")
-    step("~/Mac swapped for a link to the home is refused (the console Mac's prefs)", "REFUSING the share" in out, out.strip())
+    step("~/Mac swapped for a link to the home is refused (the Bluebox's prefs)", "REFUSING the share" in out, out.strip())
     # E4: instances through doas as user mac, as documented
     sh("grep -v '^#@user' /etc/macbox/instances/second | sed 's/^instance second/instance third/' > /etc/macbox/instances/third")
     out = sh("su -s /bin/sh -c 'doas -n /usr/sbin/macbox-run third' mac 2>&1; echo rc=$?; macbox-run third 2>&1; "

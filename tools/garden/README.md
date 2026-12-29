@@ -40,7 +40,7 @@ That fix is included in the script.
 
 Each run boots an isolated q800 with 128 MiB of Linux RAM, 800×600 indexed
 8-bit video, restricted QEMU networking and fresh qcow2 overlays. It calls
-Finder's `desk-import app` as the desktop user. The shared console Mac is
+Finder's `desk-import app` as the desktop user. The shared Bluebox is
 not started. These are private MacBox cold launches. The test stops the
 disposable VM after capturing the screens and logs. It does not exercise
 shutdown, the native archive expander or long-term persistence.

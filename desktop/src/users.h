@@ -190,7 +190,7 @@ static char *user_field(int i, const char **label)
 static void user_draw(Surface *s)
 {
 	static const char *titles[] = {"", "Users", "New User", "Change Password", "Account Access",
-		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Mac OS", "Choose a Password"};
+		"Screen Locked", "Switch User", "Log Out", "Log In", "Closing Bluebox", "Choose a Password"};
 	static const char *actions[] = {"", "Done", "Create", "Save", "Apply", "Unlock", "Switch", "Log Out", "Log In", "", "Save"};
 	int page = users.page;
 	Person *a = &users.people[users.index];
@@ -227,7 +227,7 @@ static void user_draw(Surface *s)
 		if (page == U_PASSWORD) snprintf(line, sizeof line, "Set a password for %s", a->name);
 		if (page == U_TOGGLE) snprintf(line, sizeof line, "%s login for %s?", a->locked ? "Enable" : "Disable", a->name);
 		if (page == U_ADD) strcpy(line, "Account name: lower-case letters, numbers, - or _");
-		if (page == U_WAIT) strcpy(line, "Waiting for Mac OS to shut down safely...");
+		if (page == U_WAIT) strcpy(line, "Waiting for the Bluebox to shut down safely...");
 		gfx_text(s, 16, 44, line, C_BLACK, 1);
 		if (page == U_OUT) {
 			gfx_text(s, 16, 87, "Log out and close your desktop applications?", C_BLACK, 1);
@@ -498,7 +498,7 @@ static void users_tick(uint32_t now)
 	if ((int)(now-users.deadline) >= 0) {
 		user_page(0);
 		plat_command(CMD_MACOS);
-		wm_note("Log Out", "Finish shutting down Mac OS, then try again.", 300, 58, -1, -1);
+		wm_note("Log Out", "Finish shutting down the Bluebox, then try again.", 300, 58, -1, -1);
 	}
 }
 

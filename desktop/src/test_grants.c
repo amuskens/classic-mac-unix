@@ -19,7 +19,7 @@ int main(void)
 	snprintf(dir, sizeof dir, "%s/grants.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
 	assert(mkdtemp(dir));
 
-	/* keys: the console Mac, a profile (every launch), a private MacBox */
+	/* keys: the Bluebox, a profile (every launch), a private MacBox */
 	assert(grants_key(501, "main", key) && !strcmp(key, "main"));
 	assert(grants_key(501, "app501-Photoshop-3", key) && !strcmp(key, "p-Photoshop"));
 	assert(grants_key(501, "app501-Simple-Text-12", key) && !strcmp(key, "p-Simple-Text"));
@@ -69,7 +69,7 @@ int main(void)
 	grants_who("p-Photoshop", "Finder", who);
 	assert(!strcmp(who, "Photoshop"));
 	grants_who("main", "Finder", who);
-	assert(!strcmp(who, "Mac OS"));
+	assert(!strcmp(who, "Bluebox"));
 	grants_who("second", "Finder", who);
 	assert(!strcmp(who, "the Mac \"second\""));
 	grants_who("i-0123456789abcdef", "Finder", who);

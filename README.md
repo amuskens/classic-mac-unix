@@ -30,6 +30,12 @@ Copland OS takes the Blue Box one step further. Each application gets its
 own complete Macintosh: its own copy of System 7, its own memory and its
 own process.
 
+The name lives on, too. In Copland OS the **Bluebox** is the shared System 7
+that starts with the desktop and keeps running behind it, with its own
+Finder: choose **Bluebox** in the Apple menu to bring it forward. An
+application can run in the Bluebox, beside the others, or in a MacBox of
+its own.
+
 - **MacBoxes.** A MacBox is not an emulator in the usual sense. The Mac's
   ROM, System 7.5.3 and its applications execute directly on the CPU, in
   user mode, with Mac memory mapped at address zero. MacBox started from

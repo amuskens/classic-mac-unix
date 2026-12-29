@@ -54,7 +54,7 @@ The supervisor sends macbox's output through `macbox-logcap` (at most
 
 When a Mac ends abnormally, Linux says why in words, with the exception's
 name: an alert on the desktop for an application's Mac, a line in the
-crash report and on the screen for the console Mac.
+crash report and on the screen for the Bluebox.
 
     "Speedometer" has unexpectedly quit.
     Cause: system error 16 (floating point error) at 00826204.
@@ -112,7 +112,7 @@ crash report and on the screen for the console Mac.
   Escape). It is black and white but for the red stop sign, so it reads
   the same on a 1-bit screen. Force Quit (137 with the Force Quit mark),
   a quit (80), `stopped` (143) and a restart (0) show nothing, as before.
-- **The console Mac**: macbox-supervise adds `cause: ...` to the crash
+- **The Bluebox**: macbox-supervise adds `cause: ...` to the crash
   report and uses the same words on the screen ("The Mac quit
   unexpectedly: segmentation fault (SIGSEGV) in Mac code at ... (status
   3)."). The automatic restarts are unchanged.

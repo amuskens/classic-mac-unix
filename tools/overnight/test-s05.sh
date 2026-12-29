@@ -52,7 +52,7 @@ check "second boot keeps a chosen hostname" '[ "$(cat /t/q/etc/hostname)" = mine
 mk /t/c "Centris 610" 68040 68040 20 8 640x480 DAFB b
 COPLAND_TEST_ROOT=/t/c sh /S05 > /dev/null 2>&1
 check "Centris 610 ROM counts as q610" '[ "$(v /t/c/run/copland/machine CLASS)" = q610 ]'
-check "20 MB: console Mac 4 MB, app Macs 2 MB" '[ "$(v /t/c/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/c/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ]'
+check "20 MB: Bluebox 4 MB, app Macs 2 MB" '[ "$(v /t/c/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/c/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ]'
 
 mk /t/i "IIcx" 68030 68882 32 8 640x480 "Toby" c
 COPLAND_TEST_ROOT=/t/i sh /S05 > /dev/null 2>&1
@@ -69,14 +69,14 @@ check "keep-wifi keeps profiles" '[ -e /t/d/etc/bluescsi-wifi/0-0-4-0 ]'
 
 mk /t/s "PowerBook Duo 230" 68030 none 8 1 640x400 "GSC" e
 COPLAND_TEST_ROOT=/t/s sh /S05 > /dev/null 2>&1
-check "8 MB: no console Mac" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
+check "8 MB: no Bluebox" '[ "$(v /t/s/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ]'
 check "1-bit Duo: no grey override" '! grep -q DESK_GRAYSCALE /t/s/run/copland/desk.env'
 
 # The owner's Macs (2026-12-21): a 12 MB Duo 230 has about 8 MB of
 # MemTotal, a 20 MB IIcx about 16 MB (3.5 to 4 MB go to the kernel)
 mk /t/d12 "PowerBook Duo 230" 68030 none 9 4 640x400 "GSC" h
 COPLAND_TEST_ROOT=/t/d12 sh /S05 > /dev/null 2>&1
-check "12 MB Duo: no console Mac, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "12 MB Duo: no Bluebox, 2 MB app Macs, one at a time" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 0 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/d12/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "12 MB Duo: no Finder indexer" 'grep -qx DESK_NO_INDEX=1 /t/d12/run/copland/desk.env'
 check "12 MB Duo: no print service or AppleTalk printers" '[ "$(v /t/d12/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 0 ]'
 check "12 MB Duo: 16 greys on the GSC panel" 'grep -qx DESK_GRAYSCALE=1 /t/d12/run/copland/desk.env'
@@ -89,7 +89,7 @@ COPLAND_TEST_ROOT=/t/dg sh /S05 > /dev/null 2>&1
 check "Duo, MiniDock monitor that macfb calls GSC: no grey override" '! grep -q DESK_GRAYSCALE /t/dg/run/copland/desk.env'
 mk /t/i20 "IIcx" 68030 68882 17 16 640x480 "Generic NuBus" m
 COPLAND_TEST_ROOT=/t/i20 sh /S05 > /dev/null 2>&1
-check "20 MB IIcx: console Mac 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
+check "20 MB IIcx: Bluebox 4 MB, app Macs 2 MB, one at a time" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_CONSOLE_RAM)" = 4 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_APP_RAM_MAX)" = 2 ] && [ "$(v /t/i20/run/copland/macbox.env COPLAND_MACS_MAX)" = 1 ]'
 check "20 MB IIcx: Finder indexer kept" '! grep -q DESK_NO_INDEX /t/i20/run/copland/desk.env'
 check "20 MB IIcx: print services kept" '[ "$(v /t/i20/run/copland/macbox.env COPLAND_MAC_SERVICES)" = 1 ]'
 check "20 MB IIcx: Thousands on the TrueColor 24 recorded" '[ "$(v /t/i20/run/copland/machine FB_BPP)" = 16 ] && [ "$(v /t/i20/run/copland/machine FB_NAME)" = Generic_NuBus ]'

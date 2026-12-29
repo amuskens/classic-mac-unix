@@ -507,7 +507,7 @@ static int controls(UiControl *c)
 	if (personal) {
 		c[n++] = (UiControl){PRIVATE, UI_RADIO, rect_make(16,30,149,20), "Private MacBox",
 		                     !edit.shared, .group=1};
-		c[n++] = (UiControl){SHARED, UI_RADIO, rect_make(182,30,150,20), "Use main Mac",
+		c[n++] = (UiControl){SHARED, UI_RADIO, rect_make(182,30,150,20), "Use Bluebox",
 		                     edit.shared, can_share ? 0 : UI_DISABLED, .group=1};
 	}
 	int off = edit.shared ? UI_DISABLED : dim;
@@ -763,7 +763,7 @@ static void draw(void)
 	gfx_hline(&s, 16, W - 16, 154 + dy, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (edit.shared) {
-		gfx_text(&s, 16, 172 + dy, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
+		gfx_text(&s, 16, 172 + dy, "Shares the Bluebox's RAM, screen and files.", C_BLACK, 1);
 		gfx_text(&s, 16, 189 + dy, "Apps in this Mac can affect each other.", C_BLACK, 0);
 	} else {
 		if (!eff.ram)
@@ -786,7 +786,7 @@ static void draw(void)
 	int priority = edit.priority ? edit.priority : defaults.priority;
 	const char *note = error		     ? error
 			   : !editable		     ? "Administrator access required."
-			   : edit.shared	     ? "Opens inside the Mac OS window."
+			   : edit.shared	     ? "Opens inside the Bluebox window."
 			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
 			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."

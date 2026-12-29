@@ -134,8 +134,8 @@ recorded and the next test runs.
 T8 repeats this cycle every `soak_period` seconds:
 - Start SimpleText from its snapshot, wait for the idle point, leave it
   for 30 s, then stop it.
-- Every sixth cycle, if memory allows and the machine has a console Mac
-  (`COPLAND_CONSOLE_RAM` is not 0), run the console Mac for 60 s.
+- Every sixth cycle, if memory allows and the machine has a Bluebox
+  (`COPLAND_CONSOLE_RAM` is not 0), run the Bluebox for 60 s.
 - On a machine that can start no Mac (too little memory, as on the 12 MB
   Duo, or no FPU), the cycle soaks the idle desktop instead. It passes
   while desk runs and no new kernel line matches the list below, and

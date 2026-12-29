@@ -20,7 +20,7 @@ static int force_eligible(Win *w)
 	int pid = plat_app_pid(w);
 	if (!pid) return 0;
 	/* Quitting a process takes all of its windows with it. Protect the
-	 * entire Finder, console Mac and maintenance jobs, including dialogs. */
+	 * entire Finder, Bluebox and maintenance jobs, including dialogs. */
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *a = wm_wins[i];
 		if ((a->flags & (DESK_WF_DESKTOP | DESK_WF_FINDER | DESK_WF_NOCLOSE |
@@ -95,7 +95,7 @@ static void force_draw(Surface *s)
 		gfx_text(s, 16, s->h-49, fq.error ? fq.error : "Unsaved changes will be lost.", C_BLACK, 0);
 	} else {
 		gfx_text(s, 16, 80, "No applications are available to force quit.", C_BLACK, 0);
-		gfx_text(s, 16, 104, "The desktop and the main Mac are protected.", C_BLACK, 0);
+		gfx_text(s, 16, 104, "The desktop and the Bluebox are protected.", C_BLACK, 0);
 	}
 	UiControl c[3];
 	int n = force_controls(c);

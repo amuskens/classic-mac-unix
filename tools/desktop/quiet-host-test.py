@@ -12,7 +12,7 @@ Boots `desktop macbox showmac rootshell` on a q800 with images/system753.dsk
 (a qcow2 overlay) and SSH forwarded to a local port. From the root serial
 console it checks:
 
-  1. desk's quiet hint: /run/desk/quiet is there while the console Mac is
+  1. desk's quiet hint: /run/desk/quiet is there while the Bluebox is
      the active window, and goes when Command-Tab brings another window
      forward
   2. remote-ssh-watch parks while desk's server listens: "parked" in its
@@ -195,7 +195,7 @@ def case_services():
     note("boot 1: services")
     # 1. the quiet hint
     hint = wait_for(lambda: sh("[ -e /run/desk/quiet ] && echo y", 10) == "y", 400, 10)
-    step("quiet hint while the console Mac is the active window", hint,
+    step("quiet hint while the Bluebox is the active window", hint,
          sh("grep 'quiet hint' /run/desk/desk.log | head -2"))
     # 2. the watch
     wpid = sh("cat /run/remote-ssh-watch.pid")

@@ -26,7 +26,7 @@ ap.add_argument("--geometry", default="800x600x8")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 
-# The console Mac's disk: a copy of the base with SF Probe in Startup Items
+# The Bluebox's disk: a copy of the base with SF Probe in Startup Items
 disk = os.path.join(a.out, "console.dsk")
 shutil.copyfile(a.base, disk)
 home = tempfile.mkdtemp()			# hfsutils keep their state in $HOME
@@ -57,7 +57,7 @@ def click_in(w, h, x, y):
     """A click at X,Y in the desktop's dialog of W x H over the Mac's window
     (where filedialog.c puts it). The pointer is there for some seconds
     first: the question that grants a place takes no answer in its first."""
-    _, mx, my, mw, mh, _ = d.window("Mac OS")
+    _, mx, my, mw, mh, _ = d.window("Bluebox")
     d.ptr_home(); time.sleep(3)
     d.ptr_to(mx + (mw - w) // 2 + x, max(my + (mh - h) // 3, 22) + y); time.sleep(1.5)
     d.press(); d.release(); time.sleep(2)
@@ -77,10 +77,10 @@ try:
     # The shared folder: a text file and a picture
     d.sh(f"su mac -c 'mkdir -p {SHARE} && printf \"Dear Mac\\n\" > {SHARE}/Letter.txt && "
          f"printf jpeg > {SHARE}/photo.jpg'")
-    # showmac: the console Mac's window is shown and in front (a hidden Mac
+    # showmac: the Bluebox's window is shown and in front (a hidden Mac
     # keeps its own dialogs, since nobody could see the desktop's)
-    check("Mac OS window", d.wait_log("/run/desk/desk.log", 'Mac window [0-9]+ "Mac OS"', 120, 2))
-    check("Mac OS booted", d.wait_log("/var/log/macbox.log", "Finder idle", 600, 5))
+    check("Bluebox window", d.wait_log("/run/desk/desk.log", 'Mac window [0-9]+ "Bluebox"', 120, 2))
+    check("Bluebox booted", d.wait_log("/var/log/macbox.log", "Finder idle", 600, 5))
     # Other places (docs/volume-grants.md): a home folder with a paper in
     # it, and things in the home that the Mac must never get
     d.sh("su mac -c 'mkdir -p /home/mac/Documents /home/mac/.private && printf paper > /home/mac/Documents/Paper.txt && "
@@ -203,7 +203,7 @@ try:
     check("macbox made the application's dialog and called its hook", made)
     time.sleep(2)
     d.screen("c-items")
-    _, mx, my, mw, mh, _ = d.window("Mac OS")
+    _, mx, my, mw, mh, _ = d.window("Bluebox")
     dx, dy = mx + (mw - 398) // 2, max(my + (mh - 250) // 3, 22)	# as filedialog.c places it
     def click(x, y):
         d.ptr_home(); time.sleep(3)

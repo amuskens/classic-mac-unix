@@ -2312,7 +2312,7 @@ int main(int argc, char **argv)
 	// The window at 0 (macbox_tt=16M@0) fits any Mac of up to 14 MB, so
 	// the first Mac to start would take it: only a Mac that box-resolve
 	// sized for it gets it (MACBOX_TT_LOW=1 from macbox-app and
-	// macbox-local; never the console Mac, the installer or a Mac sized
+	// macbox-local; never the Bluebox, the installer or a Mac sized
 	// by hand).
 	if (const char *tt = getenv("MACBOX_TT"); (!tt || strcmp(tt, "0")) && !snapshot_restoring()) {
 		tt_fd = open("/dev/macbox-tt", O_RDWR | O_CLOEXEC);

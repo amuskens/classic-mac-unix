@@ -57,7 +57,7 @@ review showed that Mac code gets them too, with no user action. Therefore:
 
 - `macbox-run` Macs have no Linux Terminal unless their instance file says
   `nolinuxterminal false` (section 3);
-- the console Mac keeps it (it was asked for), but **before the first
+- the Bluebox keeps it (it was asked for), but **before the first
   shell of each session macbox asks on the screen**: a box drawn by the
   sandbox's helper process straight into the frame buffer, "Allow this Mac
   to open a Linux shell? Return = allow, Esc = deny", answered only from
@@ -67,7 +67,7 @@ review showed that Mac code gets them too, with no user action. Therefore:
   private `/run` without the other Macs' and the desktop's sockets (2.6).
 
 `nolinuxterminal true` in `/etc/macbox/prefs` takes the shells' domain
-away from the console Mac too.
+away from the Bluebox too.
 
 **The desktop's session clipboard is a channel between Macs**
 (docs/desktop.md, "Clipboard"). Data now flows from one Mac to another
@@ -100,10 +100,10 @@ and to the user's Linux programs, which it did not before. What limits it
 three ways out that the layers below now close, and several weaker spots;
 each is listed with its fix and its test in section 5.1:
 
-- B1: the console Mac's state folder was `~/.macbox`, and the Landlock rule
+- B1: the Bluebox's state folder was `~/.macbox`, and the Landlock rule
   for it was made by path, following links: a link put there (possible from
   the Linux Terminal) would have widened the rule to the link's target.
-- B2: the console Mac's share was the whole home folder, so Mac code could
+- B2: the Bluebox's share was the whole home folder, so Mac code could
   write `~/.profile`, which runs later as the user with no sandbox, and from
   there reach the other Macs of the same user.
 - B3: on the .hda boot, a whole-disk device given to the Mac would hold the
@@ -216,8 +216,8 @@ newer.) Rules, from the prefs:
 |---|---|
 | `rom` | read |
 | each `disk`, `floppy`, `cdrom` | read, write, truncate, device ioctl |
-| `extfs` (the share, `~/Mac` for the console Mac) | read, write, make/remove files and folders, rename (refer), truncate; no exec, no device nodes, no symlinks |
-| `statedir` (XPRAM; `/var/lib/macbox/main/USER` for the console Mac) | same as the share |
+| `extfs` (the share, `~/Mac` for the Bluebox) | read, write, make/remove files and folders, rename (refer), truncate; no exec, no device nodes, no symlinks |
+| `statedir` (XPRAM; `/var/lib/macbox/main/USER` for the Bluebox) | same as the share |
 | `fbdevicefile` (`/dev/fb0`), `/dev/tty0`, `/dev/tty1` | read, write, device ioctl (not with `fbdevicefile none`) |
 | `/dev/input` | read, device ioctl |
 | `/dev/null`, `/dev/urandom`, `/proc`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/localtime` | read (null also write) |
@@ -229,7 +229,7 @@ Mac: folders of the home, other volumes
 ([volume-grants.md](volume-grants.md)). macbox cannot mount or unmount.
 
 Everything else, `/etc/passwd` included, is refused (`EACCES`) even where
-DAC would allow it; for the console Mac that includes the rest of the
+DAC would allow it; for the Bluebox that includes the rest of the
 user's home (`~/.profile`, `~/.ashrc`, ...). Root does not bypass Landlock,
 so this also covers the root phase (step 3).
 
@@ -432,7 +432,7 @@ program as the user. In a sandboxed Mac:
   and session hang-ups go through the helper, which also reports exits.
 - shells run as the Mac's user (never root; it used to hard-code
   `HOME=/root`, `USER=root`), `HOME` = the Mac's share (`~/Mac` for the
-  console Mac: the shells cannot write `~/.profile` either), in the box's
+  Bluebox: the shells cannot write `~/.profile` either), in the box's
   namespaces (they see only the box's processes, its `/tmp` and its
   pseudo-terminals)
 - their Landlock domain: read and run `/bin`, `/sbin`, `/usr`, `/lib`;
@@ -564,7 +564,7 @@ exit status 9. Boot paths:
   `/dev/sda` is the whole .hda: refused by the check (tested, 5.1).
 - **Penguin from the Mac's own disk** (docs/se30-boot.md: Penguin, the
   kernel and the initrd in `:Linux:` on the System 7 volume, `disk
-  /dev/sda` in the prefs): the console Mac gets that volume, so Mac code
+  /dev/sda` in the prefs): the Bluebox gets that volume, so Mac code
   can change the kernel, the initrd and Penguin's prefs (the kernel command
   line), that is, what runs as root at the next boot. This is not refused:
   on this path native Mac OS writes the same volume unconfined on every
@@ -586,7 +586,7 @@ influence. Since the review:
   `0700` and handed over with `fchown` on the descriptor (never a path); an
   existing one must already belong to the user. Otherwise macbox refuses to
   start (`REFUSING the share (extfs) /home/mac/Mac: ... (a symbolic link or
-  not a folder)`). The console Mac's state is in `/var/lib/macbox/main/USER`
+  not a folder)`). The Bluebox's state is in `/var/lib/macbox/main/USER`
   (root's `/var/lib/macbox/main`, 0755; the user's folder 0700), so the user
   cannot rename or replace it at all. XPRAM from an old `~/.macbox` is not
   carried over.
@@ -607,7 +607,7 @@ influence. Since the review:
   after a crash is left alone).
 - **`/run` is root's, mode 0755** (third review, R2). It used to be a
   plain `mount -t tmpfs`, so mode 1777: any user could make
-  `/run/cmdline-untrusted` (macbox-start then refused every console Mac
+  `/run/cmdline-untrusted` (macbox-start then refused every Bluebox
   start) or make `/run/macbox` first, before any Mac had started (a first
   login on the serial port), and get root to write pid files through
   their links (`/etc/shadow` truncated to a pid) and rename root's lock
@@ -734,7 +734,7 @@ prefs file. A comment line `#@user LOGIN` names its owner and is required:
 an instance without it is refused, for staff users and root alike (second
 review, E4). Only that user or root may start or stop it. Per Mac:
 
-| | console Mac ("main") | `macbox-run NAME` |
+| | Bluebox ("main") | `macbox-run NAME` |
 |---|---|---|
 | prefs | `/etc/macbox/prefs` | `/etc/macbox/instances/NAME` |
 | disk | `/dev/sda` (prefs) | its own: a device (`/dev/sdb`) or image files, which must not be another Mac's |
@@ -759,14 +759,14 @@ disks must be devices or files in root-owned folders (accounts.md).
 (SIGTERM to `macbox-ns`, forwarded; the box's init then ends everything in
 it). One process per instance name: macbox holds
 `/run/macbox/lock/NAME.lock`; macbox-start's old "a Mac is running" check
-(`pidof macbox`, which main still had) is gone, so the console Mac and
+(`pidof macbox`, which main still had) is gone, so the Bluebox and
 other Macs can run together.
 
 **Display.** Only one Mac can own the frame buffer and the input devices
 (`EVIOCGRAB`). A Mac with `fbdevicefile none` draws into an offscreen
 buffer and gets no input; `touch STATEDIR/screenshot` makes it write
 `STATEDIR/screen.ppm` (the tests copy it out over the serial console).
-The native desktop (main, round 3) runs the console Mac in a window when
+The native desktop (main, round 3) runs the Bluebox in a window when
 `desktop` is on the command line (`MACBOX_DESKTOP`): macbox connects to
 `/run/desk/socket` during `InitAll`, before seccomp (Landlock does not
 restrict `connect()`), and then only sends and receives on that socket and
@@ -855,14 +855,14 @@ round 4; the rest of this section is the first version's runs, kept for the numb
 
 The review's findings, each with its test in `out/sbx11` unless noted:
 
-- **B1, links into Landlock rules.** The console Mac's state folder is
+- **B1, links into Landlock rules.** The Bluebox's state folder is
   `/var/lib/macbox/main/mac` (`drwx------ mac staff`) in root's
   `/var/lib/macbox/main` (`drwxr-xr-x root root`). As user `mac` outside
   any sandbox: `mv /var/lib/macbox/main/mac ...` and `ln -s ...
   /var/lib/macbox/main/y`: Permission denied. A state folder that is a
   link (`statedir /home/mac/Mac/evil-state` -> Mac B's state, made by
   `mac`): `REFUSING the state folder`. `~/Mac` swapped by `mac` for a link
-  to the home, with the console Mac's prefs (`extfs ~/Mac`): `REFUSING the
+  to the home, with the Bluebox's prefs (`extfs ~/Mac`): `REFUSING the
   share`. From the Terminal: `symlink / /var/lib/macbox/main/mac/rootlink`
   blocked (allowed outside). Mac code: its own state folder opens (the rule
   is on the right inode).
@@ -914,7 +914,7 @@ g3 used the build before that fix, which differs only in `desk` and in
 | default boot `scripts/qemu-test.py --out out/boot-g3` | PASS | `out/boot-g3/serial.log` |
 | `desktop macbox` boot | PASS (boot only): Mac in a window, every layer on, `Linux Terminal off: macbox cannot ask ...`; desk's own clients connect; a process put in `macbox-main` as `mac` is refused | `out/desk-g6/serial.log`, `out/desk-g6.log` |
 
-- **E1, links in the share.** From the console Mac's Terminal (after
+- **E1, links in the share.** From the Bluebox's Terminal (after
   Return at the question): `symlink` into `~/Mac` and `mkfifo` there
   EACCES, a hard link from the home into it EXDEV (Landlock refuses links
   across rules), writing through a link fails; all allowed as `mac`
@@ -951,7 +951,7 @@ g3 used the build before that fix, which differs only in `desk` and in
   folder still 1002's.
 - **Linux Terminal default and question.** Mac B logs `Linux Terminal off`
   (no `nolinuxterminal` line in its file) and has three processes instead
-  of four. On the console Mac the first shell brings up the box drawn by
+  of four. On the Bluebox the first shell brings up the box drawn by
   `macbox-pty` (screenshot `03a-question.png`); Return:
   `allowed by the user`, shells work; Esc: `denied by the user`, no
   session, and the next try is refused without a second question.
@@ -1058,7 +1058,7 @@ the instance lock): 52/52 each.
   is empty, `macbox-run --list` says stopped; Mac A's four are untouched and
   its Linux Terminal still answers (`alive-after-crash main`); Mac B starts
   again with `macbox-run second`.
-- The instance lock: a second `macbox` with the console Mac's prefs
+- The instance lock: a second `macbox` with the Bluebox's prefs
   (`instance main`) started as root while Mac A runs prints `the Mac
   "main" is already running` and exits; still two macboxes afterwards.
 
@@ -1211,8 +1211,8 @@ between a user's Macs, readable logs, `macbox-pid` by name only, Mac text on the
 supervisor's exit-9 screen. What a hostile Mac, or someone at its Linux
 Terminal, can still do:
 
-- **Same uid as the user's other Macs.** All of a user's Macs (the console
-  Mac, `macbox-run` instances with `#@user` that user) run as one uid.
+- **Same uid as the user's other Macs.** All of a user's Macs (the Bluebox,
+  `macbox-run` instances with `#@user` that user) run as one uid.
   Inside a box, Landlock, the PID namespace and the signal scope keep them
   apart (tested). Anything that runs as the user *outside* a box (their
   login shell, a program they start from the share by hand) can reach every
@@ -1224,7 +1224,7 @@ Terminal, can still do:
   line skips it; a user-space HFS edit (hfsutils) as an unprivileged user
   would remove the surface.
 - **The Linux Terminal is the shells' domain for Mac code too** (section 1):
-  on the console Mac, once the user has said yes to the question, Mac code
+  on the Bluebox, once the user has said yes to the question, Mac code
   can run system programs, read `/etc`, `/proc` and `/sys` (including the
   other boxes' cgroup files: their process counts and limits), and use the
   network as the user, until the Mac quits. A Mac program can also draw a
@@ -1286,7 +1286,7 @@ Terminal, can still do:
   Linux Terminal is off unless the prefs say `linuxterminalconfirm false`
   (macbox cannot ask in a window).
 - **macbox-run's Macs have no supervisor** (round 4's `macbox-supervise`
-  runs only the console Mac): a crashed instance stays stopped until
+  runs only the Bluebox): a crashed instance stays stopped until
   `doas /usr/sbin/macbox-run NAME` again. Snapshot clones started by hand
   are not supervised either.
 - **Links already in the share** are followed by the user's own programs

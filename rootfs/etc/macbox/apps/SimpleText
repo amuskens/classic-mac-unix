@@ -24,7 +24,7 @@ nosound false
 nogui true
 seriala none
 serialb none
-# Documents: the user's share ~/Mac ("Unix" on the Mac), as on the console Mac
+# Documents: the user's share ~/Mac ("Unix" on the Mac), as on the Bluebox
 extfs ~/Mac
 bootdrive 0
 bootdriver 0

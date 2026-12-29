@@ -4,13 +4,13 @@
   python3 tools/desktop/qemu-test.py [--out out/desktop-windows]
 
 Boots `desktop macbox showmac rootshell` on a q800 with three SCSI disks (qcow2
-overlays of images/system753.dsk): the console Mac on sda (macbox-start, a
+overlays of images/system753.dsk): the Bluebox on sda (macbox-start, a
 window without a close box), and two extra Macs "second" (sdb) and "third"
 (sdc, an instance file made from "second") started with macbox-run as user
 mac. Checks, from the root serial console and screenshots:
 
-  1. three Mac windows, each reaching its Finder; titles "Mac OS", "second",
-     "third"; the extra ones with a close box, the console Mac without
+  1. three Mac windows, each reaching its Finder; titles "Bluebox", "second",
+     "third"; the extra ones with a close box, the Bluebox without
   2. the window menu (right end of the desk menu bar) lists the windows and
      brings the chosen one to the front
   3. keys and clicks reach only the front Mac (desk's per-window event
@@ -226,15 +226,15 @@ try:
     step("Linux boots", ok, f"{time.time() - t0:.0f} s")
     serial().sendall(b"\n"); time.sleep(2)
 
-    # ------------------------------------------------ the console Mac
-    ok = wait_for(lambda: "Mac OS" in mac_windows(), 300, 5)
-    step("the console Mac opens a window (no close box)", ok and not mac_windows()["Mac OS"][5],
-         str(mac_windows().get("Mac OS")))
+    # ------------------------------------------------ the Bluebox
+    ok = wait_for(lambda: "Bluebox" in mac_windows(), 300, 5)
+    step("the Bluebox opens a window (no close box)", ok and not mac_windows()["Bluebox"][5],
+         str(mac_windows().get("Bluebox")))
     W = mac_windows()
-    if "Mac OS" not in W: raise SystemExit
-    _, x0, y0, w, h, _ = W["Mac OS"]
+    if "Bluebox" not in W: raise SystemExit
+    _, x0, y0, w, h, _ = W["Bluebox"]
     ok = wait_for(lambda: finder_in(screen(), x0, y0, w), 900, 10)
-    step("the console Mac reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
+    step("the Bluebox reaches the Finder in its window", ok, f"{time.time() - t0:.0f} s after power on")
     if not ok: screen("fail-console"); raise SystemExit
     time.sleep(5)
     ptr_home()
@@ -256,8 +256,8 @@ try:
     step("their windows are titled with the instance name and have a close box",
          ok and W["second"][5] and W["third"][5])
     if not ok: raise SystemExit
-    # tile: second to the right of the console Mac, third below it
-    targets = {"second": (SW - W["second"][3] - 4, 42), "third": (2 + 60, 42 + W["Mac OS"][4] + 26)}
+    # tile: second to the right of the Bluebox, third below it
+    targets = {"second": (SW - W["second"][3] - 4, 42), "third": (2 + 60, 42 + W["Bluebox"][4] + 26)}
     for t in ("third", "second"):	# (third is in front: move it first)
         _, x, y, ww, hh, _ = mac_windows()[t]
         tx, ty = targets[t]
@@ -295,7 +295,7 @@ try:
     order = window_menu("third", "03-window-menu-third")
     ft = front_title()
     note(f"window menu listed {order}; front now {ft!r}")
-    ok1 = ft == "third" and order[:1] == ["second"] and {"Mac OS", "third", "Home", "Finder"} <= set(order)
+    ok1 = ft == "third" and order[:1] == ["second"] and {"Bluebox", "third", "Home", "Finder"} <= set(order)
     order = window_menu("second", "04-window-menu-second")
     ft = front_title()
     note(f"window menu listed {order}; front now {ft!r}")
@@ -310,26 +310,26 @@ try:
     click(xs + ws // 2, ys + hs // 2)
     time.sleep(1)
     s1, _ = stats()
-    d = {t: {k: s1[t][k] - s0[t][k] for k in ("keys", "buttons", "moves")} for t in ("Mac OS", "second", "third") if t in s0 and t in s1}
+    d = {t: {k: s1[t][k] - s0[t][k] for k in ("keys", "buttons", "moves")} for t in ("Bluebox", "second", "third") if t in s0 and t in s1}
     note(f"events sent while second was in front: {d}")
     step("keys, clicks and moves reach only the front Mac (second)",
          d.get("second", {}).get("keys", 0) >= 8 and d["second"]["buttons"] >= 2 and d["second"]["moves"] > 0 and
-         all(d[t][k] == 0 for t in ("Mac OS", "third") for k in ("keys", "buttons", "moves")))
+         all(d[t][k] == 0 for t in ("Bluebox", "third") for k in ("keys", "buttons", "moves")))
     # Apple menu of the front Mac: opens inside its window
     ptr_to(xs + 20, ys + 10); press(); time.sleep(2)
     img = screen("05-second-apple-menu")
     opened = dark(img, xs + 12, xs + 200, ys + 20, ys + 200) > 400
     release(); time.sleep(1)
     step("the front Mac's Apple menu opens in its window", opened)
-    # a click in a background Mac (the console Mac) only brings it forward
+    # a click in a background Mac (the Bluebox) only brings it forward
     s0, _ = stats()
-    _, xc, yc, wc, hc, _ = W["Mac OS"]
+    _, xc, yc, wc, hc, _ = W["Bluebox"]
     click(xc + 100, yc + 200)
     time.sleep(1)
     s1, _ = stats()
     ft = front_title()
     step("a click in a background Mac brings it forward without reaching it",
-         ft == "Mac OS" and s1["Mac OS"]["buttons"] == s0["Mac OS"]["buttons"], f"front {ft!r}, buttons {s0['Mac OS']['buttons']}->{s1['Mac OS']['buttons']}")
+         ft == "Bluebox" and s1["Bluebox"]["buttons"] == s0["Bluebox"]["buttons"], f"front {ft!r}, buttons {s0['Bluebox']['buttons']}->{s1['Bluebox']['buttons']}")
     screen("06-console-in-front")
 
     measure("three Macs at the Finder, second in front")
@@ -395,7 +395,7 @@ try:
          and "third: stopped" in out and f"alive {P.get('third')}" not in out)
     step("third's disk is clean after its Shut Down (hfsclean -n: nothing to fix)", "hfsclean=0" in out)
     st, _ = stats()
-    step("the console Mac and second still have their windows", {"Mac OS", "second"} <= set(mac_windows()))
+    step("the Bluebox and second still have their windows", {"Bluebox", "second"} <= set(mac_windows()))
 
     measure("two Macs (console, second) after third's Shut Down")
     rc = 0 if all(ok for _, ok in results) else 1

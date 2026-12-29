@@ -81,9 +81,9 @@ mactool ping             # is macbox / the agent there?
 
 Scripts find the box through `$MACBOX_TOOLBOX` (`off`: none), or
 `/run/macbox/<uid>/$MACBOX_INSTANCE/toolbox`, or else the only one of the
-user's Macs that runs (with several and no `MACBOX_INSTANCE`, the console
-Mac `main`). Each Mac has its own socket, `/run/macbox/<uid>/<instance>/toolbox`
-(the console Mac's instance is `main`; `macbox-run NAME` Macs are `NAME`).
+user's Macs that runs (with several and no `MACBOX_INSTANCE`, the Bluebox,
+`main`). Each Mac has its own socket, `/run/macbox/<uid>/<instance>/toolbox`
+(the Bluebox's instance is `main`; `macbox-run NAME` Macs are `NAME`).
 In a Mac's Linux Terminal both variables name that Mac. macbox reads
 `MACBOX_TOOLBOX` too; `off` turns the feature off.
 

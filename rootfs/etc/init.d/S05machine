@@ -53,7 +53,7 @@ case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 
 # RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
 # installed (docs/universal-image.md, "MacBox sizing"): a 12 MB Duo has
-# about 8 MB, a 20 MB IIcx about 16 MB. Console 0 = no console Mac; an
+# about 8 MB, a 20 MB IIcx about 16 MB. Console 0 = no Bluebox; an
 # empty value = the profile's own size. Stable per machine because the RAM
 # size is part of a snapshot's binding. macs_max 1: one Mac at a time
 # (macbox-app and macbox-start refuse a second). desk_index 0: no Finder

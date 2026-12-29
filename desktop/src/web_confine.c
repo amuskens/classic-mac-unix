@@ -1000,7 +1000,7 @@ static int test_desk(void)
 	static const struct { unsigned flags; int w, h; const char *what; } windows[] = {
 		{ DESK_WF_APP | DESK_WF_POLL | DESK_WF_RAW, 64, 64, "a frameless window with raw input, as an app Mac has" },
 		{ DESK_WF_POLL | DESK_WF_RAW, 64, 64, "a Mac's window" },
-		{ DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE, 64, 64, "the console Mac's window" },
+		{ DESK_WF_POLL | DESK_WF_RAW | DESK_WF_NOCLOSE, 64, 64, "the Bluebox window" },
 		{ DESK_WF_FINDER | DESK_WF_DESKTOP | DESK_WF_NOCLOSE, 0, 0, "the desktop's own window" },
 		{ DESK_WF_ZOOM | DESK_WF_FINDER, 200, 100, "a Finder window" },
 	};

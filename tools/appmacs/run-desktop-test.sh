@@ -3,7 +3,7 @@
 # base disk (as run-test.sh), then runs tools/appmacs/desktop-test.py
 # (through HEAVY, a command prefix such as a limiter, when set).
 #   tools/appmacs/run-desktop-test.sh [OUTDIR]   (default out/appmacs-desktop)
-# The console Mac runs on a qcow2 overlay of images/system753.dsk; the app
+# The Bluebox runs on a qcow2 overlay of images/system753.dsk; the app
 # base disk out/appbase.dsk is read through an overlay as well.
 set -euo pipefail
 clean=${COPLAND_SYSTEM753:-out/system753}
