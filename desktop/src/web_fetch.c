@@ -11,6 +11,8 @@
  *	status 200		then the reply's head: the HTTP status,
  *	url https://...		the address after redirections,
  *	type text/html		the Content-Type,
+ *	length 1234		the Content-Length, if the server gave one,
+ *	disposition TEXT	the Content-Disposition, if it gave one,
  *				an empty line, and the body.
  *	error TEXT		in place of all that: why there is no reply
  *
@@ -149,18 +151,21 @@ const char *web_fetch_jar(void)
 	return jar[0] ? jar : NULL;
 }
 
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies)
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies, const char *auth)
 {
 	memset(f, 0, sizeof *f);
-	f->pid = f->fd = -1;
+	f->pid = f->fd = f->sink = -1;
+	f->length = -1;
 	f->max = max;
 	snprintf(f->url, sizeof f->url, "%s", url);
 	if (strlen(url) >= sizeof f->url) return fail(f, "The address is too long.");
 	int scheme = web_url_scheme(url);
 	if (scheme == WEB_FILE) return read_file(f, url);
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS) return fail(f, "Expedition cannot open this kind of address.");
-	size_t post_n = post ? strlen(post) : 0;
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FTP) return fail(f, "Expedition cannot open this kind of address.");
+	size_t post_n = post ? strlen(post) : 0, auth_n = auth ? strlen(auth) : 0;
 	if (post_n > 60000) return fail(f, "The form holds more than Expedition can send.");
+	if (auth_n > 530 || (auth && web_url_scheme(url) == WEB_FTP)) return fail(f, "The name and password cannot be sent.");
+	int in_use = post || auth;
 	/* Not confined when it should be: nothing from the network is read. */
 	if (web_confine_state() == WEB_CONFINE_FAILED) return fail(f, web_confine_notice());
 	if (!helper_there)
@@ -168,18 +173,18 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 	int confined = web_confine_state() == WEB_CONFINED;
 	int out[2], in[2] = { -1, -1 };
 	if (pipe2(out, O_CLOEXEC)) return fail(f, "The network helper could not be started.");
-	if (post && pipe2(in, O_CLOEXEC)) {
+	if (in_use && pipe2(in, O_CLOEXEC)) {
 		close(out[0]);
 		close(out[1]);
 		return fail(f, "The network helper could not be started.");
 	}
 	/* Confined, the starter runs it, with these pipes; it is told which
 	 * use of the cookie jar is wanted, never where the jar is. */
-	pid_t pid = !confined ? fork() : web_launch(url, accept, cookies, in[0], out[1]) ? -1 : STARTERS;
+	pid_t pid = !confined ? fork() : web_launch(WEB_SLOT_PAGE, url, accept, cookies, post != NULL, auth != NULL, in[0], out[1]) ? -1 : STARTERS;
 	if (pid == -1) {
 		close(out[0]);
 		close(out[1]);
-		if (post) close(in[0]), close(in[1]);
+		if (in_use) close(in[0]), close(in[1]);
 		return fail(f, "The network helper could not be started.");
 	}
 	if (!pid && !confined) {
@@ -187,7 +192,7 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		/* without the jar the helper sends no cookies and keeps none */
 		const char *with = cookies != WEB_NO_COOKIES && jar[0] ? jar : NULL;
 		int n = 0, null = open("/dev/null", O_RDWR);
-		dup2(post ? in[0] : null, 0);
+		dup2(in_use ? in[0] : null, 0);
 		dup2(out[1], 1);
 		for (int fd = 3; fd < 64; fd++) close(fd);
 		argv[n++] = helper;
@@ -196,16 +201,19 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 		if (post) argv[n++] = "-p";
 		/* the jar is for this host: the helper goes to no other with it */
 		else if (with && cookies == WEB_COOKIES_HOST) argv[n++] = "-s";
+		if (auth) argv[n++] = "-u";
 		argv[n++] = url;
 		argv[n] = NULL;
 		execv(helper, (char *const *)argv);
 		_exit(127);
 	}
 	close(out[1]);
-	if (post) {
-		/* At most 60000 bytes: the pipe takes them without waiting. */
+	if (in_use) {
+		/* At most 60000 bytes and a name: the pipe takes them without
+		 * waiting. The name and the password come first. */
 		close(in[0]);
-		if (write(in[1], post, post_n) != (ssize_t)post_n) { /* the helper reports what it got */ }
+		if (auth && write(in[1], auth, auth_n) != (ssize_t)auth_n) { /* the helper reports what it got */ }
+		if (post && write(in[1], post, post_n) != (ssize_t)post_n) { /* likewise */ }
 		close(in[1]);
 	}
 	fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) | O_NONBLOCK);
@@ -230,11 +238,64 @@ static void read_head(WebFetch *f)
 		else if (len > 4 && !memcmp(line, "url ", 4) && len - 4 < sizeof f->url) snprintf(f->url, sizeof f->url, "%.*s", (int)len - 4, line + 4);
 		else if (len > 6 && !memcmp(line, "moved ", 6) && len - 6 < sizeof f->moved) snprintf(f->moved, sizeof f->moved, "%.*s", (int)len - 6, line + 6);
 		else if (len > 5 && !memcmp(line, "type ", 5)) snprintf(f->type, sizeof f->type, "%.*s", (int)len - 5, line + 5);
+		else if (len > 7 && !memcmp(line, "length ", 7)) f->length = atoll(line + 7);
+		else if (len > 11 && !memcmp(line, "auth basic ", 11)) snprintf(f->realm, sizeof f->realm, "%.*s", (int)len - 11, line + 11);
+		else if (len > 12 && !memcmp(line, "auth digest ", 12)) {
+			snprintf(f->realm, sizeof f->realm, "%.*s", (int)len - 12, line + 12);
+			f->digest = 1;
+		}
+		else if (len > 12 && !memcmp(line, "disposition ", 12))
+			snprintf(f->disposition, sizeof f->disposition, "%.*s", (int)len - 12, line + 12);
 		else if (len > 6 && !memcmp(line, "error ", 6)) snprintf(f->error, sizeof f->error, "%.*s", (int)len - 6, line + 6);
 	}
 }
 
 static int ended;	/* how the last helper ended: its wait status */
+static void reap(WebFetch *f, int kill_it);
+
+/* A download: what buf holds of the body, written to the sink. */
+static int flush(WebFetch *f)
+{
+	size_t at = f->body;
+	while (at < f->n) {
+		ssize_t w = write(f->sink, f->buf + at, f->n - at);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) {
+			f->sink_error = w < 0 ? errno : ENOSPC;
+			reap(f, 1);
+			return -1;
+		}
+		at += (size_t)w;
+		f->got += w;
+	}
+	f->n = f->parsed = f->body;
+	return 0;
+}
+
+int web_fetch_sink(WebFetch *f, int fd)
+{
+	f->sink = fd;
+	if (!f->head) return 0;
+	if (flush(f)) {
+		f->done = 1;
+		return -1;
+	}
+	/* what is left of buf is the head; a small one will do from now on */
+	return 0;
+}
+
+int web_fetch_keep(WebFetch *f)
+{
+	if (f->pid != STARTERS) return 0;	/* unconfined: the helper is ours */
+	if (web_launch_keep()) {
+		reap(f, 1);
+		f->done = 1;
+		snprintf(f->error, sizeof f->error, "The download could not be kept apart from the page.");
+		return -1;
+	}
+	f->slot = WEB_SLOT_DOWNLOAD;
+	return 0;
+}
 
 static void reap(WebFetch *f, int kill_it)
 {
@@ -242,7 +303,7 @@ static void reap(WebFetch *f, int kill_it)
 	f->fd = -1;
 	if (f->pid > 0 || f->pid == STARTERS) {
 		int status = 0;
-		if (f->pid == STARTERS) status = web_launch_reap(kill_it);
+		if (f->pid == STARTERS) status = web_launch_reap(f->slot, kill_it);
 		else {
 			if (kill_it) kill(f->pid, SIGKILL);
 			while (waitpid(f->pid, &status, 0) < 0 && errno == EINTR) ;
@@ -280,6 +341,14 @@ int web_fetch_read(WebFetch *f)
 		}
 		f->n += (size_t)r;
 		read_head(f);
+		if (f->head && f->sink >= 0) {
+			if (flush(f)) break;
+			continue;
+		}
+		if (f->sniff && !f->sniffed && f->head && f->n - f->body >= WEB_SNIFF) {
+			f->sniffed = 1;
+			return 2;
+		}
 		if (f->head && f->n - f->body > f->max) {
 			/* enough: more would not fit in memory */
 			f->n = f->body + f->max;
