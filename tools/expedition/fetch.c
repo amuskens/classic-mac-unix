@@ -242,7 +242,19 @@ static void fail(CURLcode code, const char *detail)
 			 "A wrong date on this computer's clock also causes this.", host, detail);
 		break;
 	case CURLE_SSL_CONNECT_ERROR:
-		snprintf(why, sizeof why, "A secure connection to %s could not be made (%s).", host, detail);
+	case CURLE_RECV_ERROR:
+		/* Mbed TLS's MBEDTLS_ERR_SSL_CONN_EOF in the handshake, or a read
+		 * that found the connection closed with no close_notify: what
+		 * Cloudflare does when the client's Finished comes more than
+		 * about 15 s after the connection was opened (measured
+		 * 2026-12-29). A 68k Mac may need longer for the handshake. */
+		if (strstr(detail, "-0x7280") || (code == CURLE_RECV_ERROR && !head_sent && strstr(detail, "(-0x0000)")))
+			snprintf(why, sizeof why, WEB_HUNG_UP " (%s). Some servers, Cloudflare's among them, give a computer "
+				 "about 15 seconds to make the secure connection, and a 68k Mac can take longer.", host);
+		else if (code == CURLE_SSL_CONNECT_ERROR)
+			snprintf(why, sizeof why, "A secure connection to %s could not be made (%s).", host, detail);
+		else
+			snprintf(why, sizeof why, "%s", detail);
 		break;
 	case CURLE_TOO_MANY_REDIRECTS:
 		snprintf(why, sizeof why, "The server %s sends the reader round in a circle.", host);

@@ -405,6 +405,21 @@ answered Expedition's requests with a test for robots that needs scripts.
 lead to its own reader, not to the sites: what Reading says of that reader
 holds for them too.
 
+Some servers will not wait for a slow computer. Cloudflare's, in front of
+a large part of the web (example.com among them), close the connection
+when the client's last handshake message comes more than about 15
+seconds after the connection was opened. Before that message a 68k Mac
+has to agree a key with the server and check two or three signatures on
+its certificates. How long that takes on a real Mac has not been
+measured. The helper then answers
+`error The server hung up before it answered (HOST)`,
+and Expedition's page for it carries a link, "Read it through FrogFind",
+to FrogFind's reader for that address. FrogFind fetches the page on a fast
+computer and sends its text. The link is only offered: nothing goes to
+FrogFind until it is clicked, and then FrogFind learns the address.
+Servers that wait longer (Hacker News, CNN Lite, NPR's text site,
+Gutenberg and FrogFind itself) are reached directly.
+
 ## Cookies
 
 A page, and what a form on it sends, is fetched with the cookie jar: the
@@ -1185,6 +1200,26 @@ site, or back from it, carried none, though the jar held a cookie for
 that site. FrogFind's reader answered the m68k helper's Mbed TLS over
 HTTPS, alone and from the confined browser, with its page that asks for
 one more click.
+
+On 29 December 2026 Cloudflare's limit was measured from a fast computer,
+with curl through a relay that held back the client's records: example.com
+answered when the client's Finished came 12 or 13 s after the connection
+was opened, and closed the connection at about 15 s when it came at 20 s
+(curl's error 56, the read that finds the connection closed) or when the
+ClientHello came at 30 s. A request held back 60 s after the handshake
+was still answered. The same day, in QEMU on a host so loaded (load
+average about 250) that a handshake took 26 to 105 s, the m68k helper
+reached Hacker News, CNN Lite, NPR's text site, Gutenberg, FrogFind,
+example.org and IANA, and was cut off by example.com (three times),
+www.cloudflare.com and 68k.news, all behind Cloudflare. On 23 December,
+on a quiet host, example.com had answered in the same emulator. With the
+guest held to about the speed of a 25 MHz 68040 (`-icount 6`), the helper
+was cut off by example.com after 25 s, with the message above, and
+reached www.cloudflare.com (38 s), Hacker News (50 s) and NPR's text
+site (10 s); Expedition showed the failure page with its FrogFind link
+for www.cloudflare.com, which cut it off that time. A Mac at about that
+speed is near Cloudflare's limit: some tries pass and some do not. These
+are emulator times, not a measurement of a real Mac.
 
 What confining costs, in QEMU only: `deskweb` and its starter confined
 themselves in 11 ms and the helper in 2 ms; ten fetches of the test page
