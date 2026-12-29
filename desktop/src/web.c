@@ -1429,11 +1429,17 @@ const char *web_saved(Web *w, size_t *n, char *name, size_t size)
 		web_set_status(w, "Only part of this came, so it was not saved. Expedition keeps at most half its memory budget of one file.");
 		return NULL;
 	}
-	/* the last part of the address, in letters a file name can have */
+	/* the last part of the address, in letters a file name can have: a
+	 * folder's (an address that ends in '/', as an FTP listing's does)
+	 * its own name, and a site's top page the site's name */
 	const char *u = e->url;
 	if (!strncmp(u, "view-source:", 12)) u += 12;
-	size_t end = strcspn(u, "?#"), start = end;
-	while (start && u[start - 1] != '/' && u[start - 1] != ':') start--;
+	size_t end = strcspn(u, "?#"), start;
+	const char *slashes = strstr(u, "//");
+	size_t path = slashes && (size_t)(slashes - u) < end ? (size_t)(slashes + 2 - u) + strcspn(slashes + 2, "/?#") : 0;
+	while (end > path && u[end - 1] == '/') end--;
+	start = end;
+	while (start > path && u[start - 1] != '/' && u[start - 1] != ':') start--;
 	size_t k = 0;
 	for (size_t i = start; i < end && k + 6 < size && k < 60; i++) {
 		unsigned char c = (unsigned char)u[i];

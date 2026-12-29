@@ -2164,6 +2164,16 @@ static void test_browse(const char *pages)
 	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web.status, "already"), "not twice");
 	data = web_saved(&web, &n, name, sizeof name);
 	CHECK(data && !strcmp(name, "example.test.html"), "a site is saved by its name: %s", name);
+	static const char *const folders[][2] = {
+		{ "http://example.test/news/", "news.html" }, { "ftp://example.test/pub/mac//", "mac.html" },
+		{ "http://example.test//", "example.test.html" }, { "http://example.test:8080/?q=a/b/", "example.test.html" },
+	};
+	for (int i = 0; i < 4; i++) {
+		web_open(&web, folders[i][0]);
+		web_page(&web, folders[i][0], "text/html", strdup("<p>x"), 4, 0);
+		data = web_saved(&web, &n, name, sizeof name);
+		CHECK(data && !strcmp(name, folders[i][1]), "%s is saved as %s: %s", folders[i][0], folders[i][1], name);
+	}
 	flags = key(48, DESK_MOD_META);
 	CHECK(!strcmp(web.url, "about:bookmarks") && strstr(all_text(&web.doc), "The Example"), "Command-B: the bookmarks");
 	int remove0 = -1;
