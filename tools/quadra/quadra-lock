@@ -1,0 +1,178 @@
+#!/bin/sh
+# quadra-lock: one agent at a time on the real Quadra 610.
+#
+# The lock lives on the build machine, not on the Quadra, so checking it
+# costs the Quadra nothing (each SSH login costs it 35-75 s of processor)
+# and it survives the Quadra's reboots. Every agent and worktree on this
+# machine shares it through $QUADRA_LOCK_DIR (default
+# ~/.cache/copland/quadra.lock).
+#
+# Hold the lock for anything that touches the Quadra: SSH, scp, installs,
+# reboots, benchmarks, even a quick look. A holder has a lease; renew it
+# at least every lease period during long work, or another agent may
+# break the lock once it has expired.
+#
+#   quadra-lock acquire NAME "what for" [-l MINUTES] [-w SECONDS]
+#   quadra-lock renew   NAME [-l MINUTES]
+#   quadra-lock release NAME
+#   quadra-lock status            # exit 0 free, 1 held, 2 expired
+#   quadra-lock run NAME "what for" [-l MINUTES] [-w SECONDS] -- CMD...
+#   quadra-lock break "reason"    # the owner only, for a stuck lock
+#
+# NAME identifies the agent (a branch name is a good choice). The lease
+# defaults to 60 minutes. -w waits up to SECONDS for the lock (default 0:
+# fail at once). `run` takes the lock, renews it while CMD runs, and
+# releases it when CMD ends, whatever its exit status.
+
+set -u
+
+LOCK=${QUADRA_LOCK_DIR:-$HOME/.cache/copland/quadra.lock}
+LOG=$(dirname "$LOCK")/quadra-lock.log
+
+now() { date +%s; }
+stamp() { date '+%Y-%m-%d %H:%M:%S'; }
+log() { mkdir -p "$(dirname "$LOCK")" && printf '%s %s\n' "$(stamp)" "$*" >>"$LOG"; }
+die() { echo "quadra-lock: $*" >&2; exit 1; }
+
+field() { sed -n "s/^$1=//p" "$LOCK/info" 2>/dev/null; }
+
+show() {
+	if [ ! -d "$LOCK" ]; then
+		echo "free"
+		return 0
+	fi
+	o=$(field owner); p=$(field purpose); a=$(field acquired); e=$(field expires)
+	t=$(now)
+	if [ -z "$e" ]; then
+		echo "held, being written (or broken: no info file in $LOCK)"
+		return 1
+	fi
+	printf 'held by %s since %s: %s\n' "$o" "$(date -r "$a" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$a")" "$p"
+	if [ "$t" -ge "$e" ]; then
+		printf 'lease EXPIRED %d min ago\n' $(( (t - e) / 60 ))
+		return 2
+	fi
+	printf 'lease ends in %d min\n' $(( (e - t + 59) / 60 ))
+	return 1
+}
+
+write_info() {  # owner purpose lease_min acquired
+	tmp="$LOCK/info.$$"
+	{
+		echo "owner=$1"
+		echo "purpose=$2"
+		echo "acquired=$4"
+		echo "expires=$(( $(now) + $3 * 60 ))"
+		echo "host=$(hostname -s)"
+	} >"$tmp" && mv "$tmp" "$LOCK/info"
+}
+
+# Remove an expired lock. Rename first, so two agents breaking it at
+# once cannot both succeed and then both take it.
+reap() {
+	[ -d "$LOCK" ] || return 0
+	e=$(field expires)
+	[ -n "$e" ] || {
+		# No info file: someone is between mkdir and write_info, or died
+		# there. Give it 30 s by the directory's age.
+		m=$(stat -f %m "$LOCK" 2>/dev/null || stat -c %Y "$LOCK" 2>/dev/null || echo 0)
+		[ $(( $(now) - m )) -gt 30 ] || return 1
+		e=0
+	}
+	[ "$(now)" -ge "$e" ] || return 1
+	dead="$LOCK.expired.$$"
+	mv "$LOCK" "$dead" 2>/dev/null || return 1
+	log "expired lock of $(sed -n 's/^owner=//p' "$dead/info" 2>/dev/null) removed"
+	rm -rf "$dead"
+}
+
+acquire() {  # name purpose lease wait
+	mkdir -p "$(dirname "$LOCK")"
+	deadline=$(( $(now) + $4 ))
+	while :; do
+		if mkdir "$LOCK" 2>/dev/null; then
+			write_info "$1" "$2" "$3" "$(now)"
+			log "acquired by $1 (${3} min): $2"
+			echo "quadra-lock: acquired by $1 for $3 min"
+			return 0
+		fi
+		if [ "$(field owner)" = "$1" ]; then
+			die "$1 already holds the lock; use renew"
+		fi
+		reap && continue
+		if [ "$(now)" -ge "$deadline" ]; then
+			show >&2
+			die "the Quadra is busy; try again later (or -w SECONDS to wait)"
+		fi
+		sleep 15
+	done
+}
+
+renew() {  # name lease
+	[ -d "$LOCK" ] || die "not held; acquire it again"
+	[ "$(field owner)" = "$1" ] || { show >&2; die "$1 does not hold the lock"; }
+	write_info "$1" "$(field purpose)" "$2" "$(field acquired)"
+}
+
+release() {  # name
+	[ -d "$LOCK" ] || { echo "quadra-lock: already free"; return 0; }
+	[ "$(field owner)" = "$1" ] || { show >&2; die "$1 does not hold the lock"; }
+	dead="$LOCK.released.$$"
+	mv "$LOCK" "$dead" && rm -rf "$dead"
+	log "released by $1"
+	echo "quadra-lock: released"
+}
+
+parse_opts() {  # sets LEASE WAIT REST
+	LEASE=60; WAIT=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-l) LEASE=$2; shift 2 ;;
+		-w) WAIT=$2; shift 2 ;;
+		--) shift; break ;;
+		*) break ;;
+		esac
+	done
+	case $LEASE$WAIT in *[!0-9]*) die "-l and -w take whole numbers" ;; esac
+	[ "$LEASE" -ge 1 ] || die "the lease must be at least 1 minute"
+	NREST=$#
+}
+
+cmd=${1:-status}; [ $# -gt 0 ] && shift
+case $cmd in
+status)
+	show ;;
+acquire)
+	[ $# -ge 2 ] || die "usage: acquire NAME \"what for\" [-l MIN] [-w SEC]"
+	n=$1 p=$2; shift 2; parse_opts "$@"
+	acquire "$n" "$p" "$LEASE" "$WAIT" ;;
+renew)
+	[ $# -ge 1 ] || die "usage: renew NAME [-l MIN]"
+	n=$1; shift; parse_opts "$@"
+	renew "$n" "$LEASE" && echo "quadra-lock: renewed for $LEASE min" ;;
+release)
+	[ $# -ge 1 ] || die "usage: release NAME"
+	release "$1" ;;
+run)
+	[ $# -ge 2 ] || die "usage: run NAME \"what for\" [-l MIN] [-w SEC] -- CMD..."
+	n=$1 p=$2; shift 2; parse_opts "$@"; shift $(( $# - NREST ))
+	[ $# -gt 0 ] || die "run needs a command after --"
+	acquire "$n" "$p" "$LEASE" "$WAIT" || exit 1
+	( while sleep $(( LEASE * 30 )); do renew "$n" "$LEASE" >/dev/null 2>&1 || exit; done ) &
+	keeper=$!
+	trap 'kill $keeper 2>/dev/null; release "$n" >/dev/null' EXIT
+	trap 'exit 130' INT TERM HUP
+	"$@"
+	rc=$?
+	exit $rc ;;
+break)
+	[ $# -ge 1 ] || die "usage: break \"reason\""
+	[ -d "$LOCK" ] || { echo "quadra-lock: already free"; exit 0; }
+	log "broken by hand ($1); was: $(tr '\n' ' ' <"$LOCK/info" 2>/dev/null)"
+	dead="$LOCK.broken.$$"; mv "$LOCK" "$dead" && rm -rf "$dead"
+	echo "quadra-lock: broken" ;;
+-h|--help|help)
+	sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+*)
+	die "unknown command $cmd (status, acquire, renew, release, run, break)" ;;
+esac
