@@ -6,14 +6,15 @@
 #   speedometer-start.sh SOCK
 #
 # Positions are for desk at 640x480 with the folder window where the
-# Finder opens it. The Performance Rating dialog keeps the ticks of the
+# Finder opens it; APPX,APPY is the application's icon in it (default
+# 200,118). The Performance Rating dialog keeps the ticks of the
 # last session: the run reads them (score-read.py --ticks) and leaves
 # CPU alone ticked.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sock=$1
 r() { python3 "$here/rfb.py" "$sock" "$@"; }
-r dclick 200 118 wait 75            # the application: the Mac boots
+r dclick ${APPX:-200} ${APPY:-118} wait 75            # the application: the Mac boots
 r click 320 200 wait 8              # splash
 r click 375 290 wait 10             # registration: Not Yet
 r key cmd-r wait 3                  # Performance Rating dialog
