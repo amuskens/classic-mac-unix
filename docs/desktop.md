@@ -2311,6 +2311,13 @@ a read-only CD. See [Networking](networking.md) for a browser example.
 
 Run `python3 tools/desktop/test-archives.py` from the repository root for
 host archive checks and `make -C desktop test` for window management tests.
+`HOME=<scratch dir> python3 tools/desktop/bluebox-test.py` checks in QEMU
+that the Bluebox's window is called Bluebox, that `desk box-route` takes
+`bluebox` and `private` for one request, that SimpleText opens in its own
+MacBox or in the Bluebox as asked, and that an installer run in the Bluebox
+is opened by its Finder while desk-local watches its catalog. hfsutils
+needs a writable `HOME`; run `tools/appmacs/run-across-test.sh` first for
+its disks.
 
 ### HyperCard on System 7 World
 

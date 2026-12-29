@@ -36,6 +36,10 @@ try:
     time.sleep(.8)
     d.screen("folder")
     d.click(114, 158, double=True)
+    # Finder asks where the installer installs: Return is Own MacBox.
+    time.sleep(1.5)
+    d.screen("install-where")
+    d.key("ret")
     assert d.wait_log("/run/desk/desk.log", "Mac window .*Netscape 2.0 Installer", 60, 1)
     assert "match" in d.sh("cd /home/mac && cmp Downloads/Browser/.rsrc/* Mac/Launch.*/Browser/.rsrc/* && echo match")
     assert d.wait_log("/run/desk/desk.log", "app Netscape 2.0 Installer: [1-9].*surfaces", 45, 1)
