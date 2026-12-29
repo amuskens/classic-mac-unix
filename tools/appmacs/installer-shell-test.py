@@ -112,8 +112,13 @@ try:
     d.click(82, 122, double=True)
     time.sleep(.8)
     d.screen("folder")
-    t0 = uptime()
     d.click(114, 158, double=True)
+    # Finder asks where the installer installs: Return is Own MacBox. The
+    # timing starts at the answer.
+    time.sleep(1.5)
+    d.screen("install-where")
+    t0 = uptime()
+    d.key("ret")
     ok = d.wait_log("/run/desk/desk.log", "app Netscape 2.0 Installer: [1-9].*surfaces", 120, 1)
     t1 = desk_time("app Netscape 2.0 Installer: [1-9].*surfaces")
     times["installer window"] = (t1 - t0) if ok and t1 else None
