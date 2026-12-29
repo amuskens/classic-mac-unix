@@ -3285,7 +3285,9 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 	Rect dirty = screen_rect();
 	screen_begin(dirty);
 	clear_direct(dirty);
-	gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
+	/* (a full-screen panel, power_screen.h: no pattern flashing under it) */
+	if (bounds.x0 > 0 || bounds.y0 > 0 || bounds.x1 < wm_screen->w || bounds.y1 < wm_screen->h)
+		gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
 	Surface panel;
 	surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0,
 	             bounds.x1-bounds.x0, bounds.y1-bounds.y0, wm_screen->stride);

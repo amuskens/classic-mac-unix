@@ -183,6 +183,10 @@ WORK=$WORK OUT=$OUT SRC=$SRC JOBS=$JOBS bash "$SRC/tools/accounts/build.sh"
 mkdir -p "$OUT/rootfs-extra/usr/sbin"
 bash "$SRC/macbox/romimport/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/sbin/macrom-import" \
     "$WORK/musl-1.2.5-m68k/bin/musl-gcc"
+# The startup extensions of private MacBoxes (docs/control-panels.md):
+# libhfs again, static musl, run by the desktop as the session's user
+bash "$SRC/macbox/extensions/build.sh" "$WORK/hfsutils-3.2.6" "$OUT/rootfs-extra/usr/bin/macbox-extensions" \
+    "$WORK/musl-1.2.5-m68k/bin/musl-gcc"
 # AppleTalk printers for the Macs (docs/appletalk.md): static musl, so after accounts
 WORK=$WORK OUT=$OUT SRC=$SRC M68K_PROFILE=$profile bash "$SRC/appletalk/build.sh"
 # native desktop (docs/desktop.md): one static binary, clients as symlinks
