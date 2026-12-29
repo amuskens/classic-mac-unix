@@ -199,9 +199,9 @@ Two differences from Basilisk:
 | VIA level-1 handler → "always 60 Hz" → EMUL_OP_IRQ | 1646-1659 | **M1** |
 
 Mapping Basilisk's drivers onto Linux (M2-M5): `.Disk` → `pread`/`pwrite`
-on an image or block device. SCSI Manager → `SG_IO` passthrough (Basilisk has
-`Unix/Linux/scsi_linux.cpp`); that is the route to the BlueSCSI and real
-drives. Video → fbdev mmap or a shared memfd. Ethernet (slot-ROM driver) →
+on an image or block device. SCSI Manager → `SG_IO` passthrough, done for
+scanners and other non-disk devices in `scsi_macbox.cpp`
+([scsi-passthrough.md](scsi-passthrough.md)); disks stay on `.Disk`. Video → fbdev mmap or a shared memfd. Ethernet (slot-ROM driver) →
 `/dev/net/tun` tap. Serial (SERD) → a tty. Sound (.AOut/ASC) → OSS/ALSA.
 ExtFS → a Linux directory. ADB → evdev.
 
