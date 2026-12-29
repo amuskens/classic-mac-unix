@@ -15,7 +15,7 @@ the old SCSI Manager, as on a real Mac.
 ### In MacBox Settings (an application's private MacBox)
 
 Select the application in Linux Finder and choose File > MacBox Settings.
-The **Scanner** menu lists the devices Linux sees that may be given
+The **SCSI device** menu lists the devices Linux sees that may be given
 (section 2), as "VENDOR MODEL (ID n)". Choose one and click Save. The
 choice takes effect the next time the application starts. The Mac sees the
 device at its real SCSI ID (a device at ID 7 or above is moved to ID 6).
@@ -135,7 +135,7 @@ two Macs given the same scanner cannot both have it: the second one logs
 - Long scans are untested on both buses. The Quadra's ESP pseudo-DMA still
   has an open timeout issue ([known-issues.md](known-issues.md)), and the
   IIcx's 5380 is polled.
-- The main Mac has no Scanner setting in a panel yet: use the pref.
+- The main Mac has no SCSI device setting in a panel yet: use the pref.
 
 ## 6. Tests
 

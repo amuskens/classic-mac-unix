@@ -863,7 +863,7 @@ static void draw(void)
 	gfx_text(&s, 16, 140, "CPU priority", ink, 1);
 	int sy = scanner_row ? SCANNER_ROW : 0, dy = sy + (finder_row ? FINDER_ROW : 0);
 	if (scanner_row)
-		gfx_text(&s, 16, 170, "Scanner", ink, 1);
+		gfx_text(&s, 16, 170, "SCSI device", ink, 1);
 	if (finder_row)
 		gfx_text(&s, 16, 168 + sy, "System", ink, 1);
 	gfx_hline(&s, 16, W - 16, 154 + dy, C_GRAY3);
@@ -894,7 +894,7 @@ static void draw(void)
 			   : !editable		     ? "Administrator access required."
 			   : edit.shared	     ? "Opens inside the Mac OS window."
 			   : scanner_row && scanner_missing && scanner_value() == 1 + nscanners
-						     ? "Switch the scanner on before Linux starts."
+						     ? "Switch the SCSI device on before Linux starts."
 			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
 			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."

@@ -74,10 +74,10 @@ Test the helper with `macbox/extensions/test.sh` (Docker, a made-up
 volume) and the panel with `make -C desktop test` (`test_boxsettings`,
 with a stand-in for the helper).
 
-## Scanner
+## SCSI devices (scanners)
 
 An application's private MacBox can be given a SCSI scanner. Choose one
-from the **Scanner** menu in File > MacBox Settings. The menu lists only
+from the **SCSI device** menu in File > MacBox Settings. The menu lists only
 devices MacBox may hand over: scanners, printers, processors (HP ScanJets
 report themselves as processors) and communications devices. It never
 lists disks, CD drives or the DaynaPort. The scanner's own Mac driver then
