@@ -251,6 +251,7 @@ extern void DeskBusy(void);
 extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);
 extern void DeskIdleAgain(void);
 static void note_idle_point(void);
+static inline void desk_busy_check(void);
 extern unsigned MacboxIdlePeriods(unsigned maximum, int32 period);
 void MacboxWakeOnInput(void);
 extern bool SoundActive(void);
@@ -327,6 +328,16 @@ static void GestaltReportIdlePoint(M68kRegisters *r)
 extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 {
 	snapshot_emulop_depth++;		// macbox snapshot: safe point only at depth 0
+	// Quiet front Mac (desk_busy.h): with the tick signal or the kernel's
+	// virtual interrupt the tick thread looks only once a second, so desk
+	// heard of a busy Mac 0.5 to 1.5 s after its last idle point, and a
+	// 5 s Speedometer CPU test on the Quadra 610 spent half its time under
+	// interactive polls. A computing Mac still makes EmulOps (75 a second
+	// there), so look here too: a few loads, and one message per busy
+	// spell (DeskBusy sends nothing once desk was told). Not at the idle
+	// point itself, which would send busy and idle again back to back.
+	if ((uint16)opcode != M68K_EMUL_OP_IDLE_TIME)
+		desk_busy_check();
 	// BlockMove is common even for small QuickDraw transfers. Avoid
 	// setting up the general EmulOp frame for this one leaf operation.
 	if (opcode == M68K_EMUL_OP_BLOCK_MOVE) {
@@ -726,6 +737,12 @@ static void note_idle_point(void)
 {
 	__atomic_store_n(&idle_heartbeat, desk_idle_stamp(tick_heartbeat), __ATOMIC_RELAXED);
 	DeskIdleAgain();
+}
+static inline void desk_busy_check(void)
+{
+	if (desk_busy_due(tick_heartbeat, __atomic_load_n(&idle_heartbeat, __ATOMIC_RELAXED),
+	                  __atomic_load_n(&nap_waiting, __ATOMIC_RELAXED) != 0))
+		DeskBusy();
 }
 
 // Linux/m68k syscall ABI. On this path the expected result is a timeout.
