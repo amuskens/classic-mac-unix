@@ -48,9 +48,30 @@ static int save_pins(int remove_index)
 	return -1;
 }
 
-static void send_pin(Item *i, int type)
+/* Whether a pin (path, aliases not yet followed) is a Mac application that
+ * may run in the Bluebox: a profile or a Mac program, not an installed
+ * shortcut (.macapp) on its own disk, as routable() decides in Finder. */
+static int pin_routable(const char *path, const MacInfo *mac)
+{
+	char real[FIND_PATH];
+	struct stat st;
+	if (!realpath(path, real) || stat(real, &st) || !S_ISREG(st.st_mode)) return 0;
+	if (below(real, PROFILES)) return 1;
+	if (below(real, appreg_dir)) return 0;
+	const char *ext = strrchr(real, '.');
+	if (ext && !strcasecmp(ext, ".macapp")) return 0;
+	if (!strcmp(real, path)) return !memcmp(mac->type, "APPL", 4);
+	MacInfo m = {0};
+	mac_info(real, &st, &m);
+	int ok = !memcmp(m.type, "APPL", 4);
+	free(m.icon);
+	return ok;
+}
+
+static void send_pin(Item *i, const char *path, int type)
 {
 	struct desk_dock_item m = {.h = {type, sizeof m, views->win->id}};
+	if (path && pin_routable(path, &i->mac)) m.flags |= DESK_PIN_ROUTE;
 	char label[256];
 	snprintf(m.name, sizeof m.name, "%.47s", display_name(i, label));
 	char *suffix = strrchr(m.name, '.');
@@ -87,7 +108,7 @@ static void refresh_pins(void)
 			}
 			item.app = application(pins[k], &item.mac);
 		}
-		send_pin(&item, DESK_DOCK_PIN);
+		send_pin(&item, pins[k], DESK_DOCK_PIN);
 		free(item.mac.icon);
 	}
 	View menu = {.mode = F_NAME};
@@ -101,7 +122,7 @@ static void refresh_pins(void)
 		if (path_of(&menu, i, path) || pinned_path(path)) continue;
 		if (!S_ISDIR(i->st.st_mode) && !i->app) continue;
 		strcpy(pins[npins++], path);
-		send_pin(i, DESK_DOCK_ITEM);
+		send_pin(i, path, DESK_DOCK_ITEM);
 	}
 	free_items(menu.items, menu.count);
 }
@@ -185,7 +206,13 @@ static void dock_event(View *v, struct desk_event e)
 	mac_info(path, &item.st, &item.mac);
 	if (e.code < manual && (!S_ISREG(item.st.st_mode) || !application(path, &item.mac)))
 		message(v, "This application is no longer available.");
-	else open_item(v, &item);
+	else {
+		/* Open in Bluebox / Open in Own MacBox from the Dock */
+		if (e.value == DESK_DOCK_BLUEBOX || e.value == DESK_DOCK_PRIVATE)
+			route_once = e.value == DESK_DOCK_BLUEBOX ? 1 : 2;
+		open_item(v, &item);
+		route_once = 0;
+	}
 	free(item.mac.icon);
 }
 

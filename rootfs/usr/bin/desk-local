@@ -82,11 +82,34 @@ if [ "$mode" = rescan ]; then
     if [ -n "$installed" ]; then reveal_app; fi
     exit 0
 fi
-# Only Unix files are visible to the console. Shortcuts belong to a private disk.
+# The creator code from a file's Finder information (the ExtFS sidecar
+# .finf/NAME beside it), or nothing.
+creator_of() {
+    finf=${1%/*}/.finf/${1##*/}
+    [ -f "$finf" ] && [ ! -L "$finf" ] || return 0
+    dd if="$finf" bs=1 skip=4 count=4 2>/dev/null | LC_ALL=C tr -d '\000'
+}
+# Only Unix files are visible to the Bluebox. Shortcuts belong to a private disk.
+# DESK_ROUTE (Open in Bluebox, Open in Own MacBox) overrides the saved
+# setting for this launch.
 if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
-    route=$(desk box-route "i-$key")
+    route=$(desk box-route "i-$key" "${DESK_ROUTE:-}")
+    if [ "$route" = main ] && [ -n "$doc" ]; then
+        # The Bluebox's Finder opens a document with the application of its
+        # creator. Only when that is this application does the document go
+        # to the Bluebox; otherwise this application opens it in a MacBox
+        # of its own, as asked.
+        app_file=$HOME/Mac/$(printf '%s' "${target#Unix:}" | tr : /)
+        want=$(creator_of "$app_file")
+        if [ -n "$want" ] && [ "$want" = "$(creator_of "$HOME/Mac/$rel")" ]; then
+            target=$(mactool utf8 "Unix:$(printf '%s' "$rel" | tr / :)") ||
+                fail "The Mac document path is too long."
+            doc=
+        else
+            route=private
+        fi
+    fi
     if [ "$route" = main ]; then
-        [ -z "$doc" ] || fail "Select a private MacBox in this application's settings to open documents with it."
         desk-main "$target"
         # The shared Mac opens it: no window of its own for the dialog.
         desk launch-progress end 2>/dev/null || :

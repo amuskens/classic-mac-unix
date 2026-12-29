@@ -27,7 +27,9 @@ app=${1:-}
 # (the names macbox-app accepts; it checks them again)
 case $app in ''|-*|*[!A-Za-z0-9_-]*) echo "desk-app: bad application name '$app'" >&2; exit 1;; esac
 [ ${#app} -le 15 ] || { echo "desk-app: bad application name '$app'" >&2; exit 1; }
-route=$(desk box-route "p-$app") || exit 1
+# DESK_ROUTE (Finder's Open in Bluebox, Open in Own MacBox) overrides the
+# application's saved setting for this launch.
+route=$(desk box-route "p-$app" "${DESK_ROUTE:-}") || exit 1
 if [ "$route" = main ]; then
     if [ -n "$doc" ]; then
         case "$doc" in "$HOME"/Mac/*) ;; *) exit 1;; esac

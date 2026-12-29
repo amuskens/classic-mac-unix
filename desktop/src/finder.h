@@ -74,13 +74,16 @@ enum {
 	F_MOVE_HERE,	/* paste copied items as a move */
 	F_RECENTS,
 	F_EMPTY_NOW,	/* Empty Trash without asking */
-	F_OPEN_RECENT	/* from the Apple menu: value names the item (deskproto.h) */
+	F_OPEN_RECENT,	/* from the Apple menu: value names the item (deskproto.h) */
+	F_OPEN_BLUEBOX,	/* open a Mac application in the Bluebox, this time only */
+	F_OPEN_PRIVATE	/* ... in a MacBox of its own, this time only */
 };
 /* The client describes the selection, the server owns all menu labels and commands. */
 enum {
 	FC_ITEM = 1, FC_SINGLE = 2, FC_FOLDER = 4, FC_FILES = 8, FC_EDIT = 16,
 	FC_PASTE = 32, FC_TRASH = 64, FC_APP = 128, FC_NOW = 256, FC_VIEW = 512,
 	FC_BOOT = 1024,
+	FC_ROUTE = 4096,	/* a Mac application that can run in the Bluebox or its own MacBox */
 	FC_MARQUEE = 2048 /* the press started a selection rectangle: forward plain moves */
 };
 #define FIND_PATH 1024

@@ -274,6 +274,8 @@ static Menu alternate[] = {
 	 {"New Folder", F_NEW, 1},
 	 {"New Folder with Selection", F_NEW_WITH, 1},
 	 {"Open", F_OPEN, 1},
+	 {"Open in Bluebox", F_OPEN_BLUEBOX, 1},
+	 {"Open in Own MacBox", F_OPEN_PRIVATE, 1},
 	 {"Close Window", CMD_CLOSE, 1},
 	 {"-", 0, 0},
 	 {"Get Info", F_INFO, 1},
@@ -290,7 +292,7 @@ static Menu alternate[] = {
 	 {"MacBox Settings...", F_MEMORY, 1},
 	 {"Sharing...", F_SHARING, 1},
      },
-     19},
+     21},
     {"Edit",
      {
 	 {"Undo", F_UNDO, 1},
@@ -800,7 +802,7 @@ static const char *shortcut(int cmd)
 {
 	/* macOS Finder equivalents (docs/finder-spec.md section 3.2). */
 	static const struct { int cmd; const char *key; } keys[] = {
-	    {F_NEW_WINDOW, "N"},	{F_NEW, "Shift+N"},	   {F_NEW_WITH, "Opt+N"},  {F_OPEN, "O"},
+	    {F_NEW_WINDOW, "N"},	{F_NEW, "Shift+N"},	   {F_NEW_WITH, "Opt+N"},  {F_OPEN, "O"}, {F_OPEN_BLUEBOX, "Opt+O"},
 	    {F_INFO, "I"},		{F_DUP, "D"},		   {F_ALIAS, "L"},	   {F_ORIGINAL, "R"},
 	    {F_LOOK, "Y"},		{F_FIND, "F"},		   {F_TRASH, "Delete"},	   {F_EJECT, "E"},
 	    {F_COPY, "C"},		{F_PASTE, "V"},		   {F_MOVE_HERE, "Opt+V"}, {F_ALL, "A"},
@@ -4098,7 +4100,8 @@ static void flash_finish(void)
 		plat_command(cmd);	/* (above F_NEW: not a Finder or an Edit command) */
 	} else if (!finder && !raw && cmd >= F_NEW && cmd != F_PATTERNS && cmd != F_ACCESS) {
 		native_edit(wm_front(), cmd);
-	} else if (cmd >= F_NEW && cmd <= F_EMPTY_NOW) {	/* every Finder command but F_OPEN_RECENT (below) */
+	} else if ((cmd >= F_NEW && cmd <= F_EMPTY_NOW) || cmd == F_OPEN_BLUEBOX || cmd == F_OPEN_PRIVATE) {
+		/* every Finder command but F_OPEN_RECENT (below) */
 		Win *f = (cmd == F_PATTERNS || cmd == F_ACCESS) ? desktop_window() : wm_front();
 		struct desk_event ev = { .kind = DESK_EV_MENU, .code = cmd };
 		if (f && (f->flags & DESK_WF_FINDER)) plat_event(f, &ev);

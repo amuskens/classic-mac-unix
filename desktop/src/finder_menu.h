@@ -27,6 +27,10 @@ static void context_open(void)
 	m->n = 0;
 	if (f & FC_ITEM) {
 		context_add("Open", F_OPEN, f & FC_SINGLE);
+		if (f & FC_ROUTE) {
+			context_add("Open in Bluebox", F_OPEN_BLUEBOX, 1);
+			context_add("Open in Own MacBox", F_OPEN_PRIVATE, 1);
+		}
 		context_add("Get Info", F_INFO, f & FC_SINGLE);
 		if ((f & (FC_BOOT | FC_SINGLE)) == (FC_BOOT | FC_SINGLE)) {
 			context_add("Boot in MacBox...", F_BOOT, 1);

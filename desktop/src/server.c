@@ -2618,7 +2618,8 @@ static void client_message(int slot)
 		if (m.h.type == DESK_BOX_SETTINGS)
 			box_open(sess_uid, &m.box, 0);
 		else {
-			int shared = box_shared(sess_uid, m.box.key);
+			int shared = m.box.shareable == BOX_ROUTE_BLUEBOX ? 1
+			           : m.box.shareable == BOX_ROUTE_PRIVATE ? 0 : box_shared(sess_uid, m.box.key);
 			struct desk_hdr answer = {DESK_BOX_ROUTE, sizeof answer, shared};
 			if (shared) plat_command(CMD_MACOS);
 			else if (!strncmp(m.box.key, "p-", 2) && route_app_ok(m.box.key + 2) &&

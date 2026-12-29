@@ -3,6 +3,7 @@
 /* D_SPACE - j for Spaces 1 to 9, D_WINDOW - id for windows. */
 enum { DOCK_HOLD_MS = 450, D_OPEN = -1, D_MIN = -2, D_CLOSE = -3,
        D_REVEAL = -4, D_NEW_TERM = -5, D_HIDE = -6, D_EMPTY = -7, D_UNPIN = -8,
+       D_BLUEBOX = -30, D_PRIVATE = -31, /* Open in Bluebox, Open in Own MacBox */
        D_NEW_SPACE = -9, D_NEW_WEB = -11, D_SPACE = -20, D_WINDOW = -100 };
 static char dock_titles[MAX_ITEMS][DESK_TITLE_LEN];
 
@@ -70,6 +71,10 @@ static void dock_open(void)
 		dock_add("Empty Trash...", D_EMPTY);
 	} else {
 		dock_add(w ? (w->minimized || w->shaded ? "Restore" : "Show") : "Open", D_OPEN);
+		if (!w && popup.pin >= 0 && (pinned[popup.pin].flags & DESK_PIN_ROUTE)) {
+			dock_add("Open in Bluebox", D_BLUEBOX);
+			dock_add("Open in Own MacBox", D_PRIVATE);
+		}
 		if (i == SLOT_TERMINAL && w) dock_add("New Window", D_NEW_TERM);
 		if (i == SLOT_BROWSER && w) dock_add("New Window", D_NEW_WEB);
 		if (popup.pin >= 0) {
@@ -145,8 +150,9 @@ static void dock_run(int cmd)
 	else if (cmd == D_MIN && w && !w->minimized) {
 		wm_select(w);
 		minimize_window(w);
-	} else if (cmd == D_REVEAL || cmd == D_EMPTY || cmd == D_UNPIN) {
-		struct desk_event e = {.kind = DESK_EV_DOCK, .value = cmd == D_UNPIN ? DESK_DOCK_UNPIN : DESK_DOCK_CONTEXT,
+	} else if (cmd == D_REVEAL || cmd == D_EMPTY || cmd == D_UNPIN || cmd == D_BLUEBOX || cmd == D_PRIVATE) {
+		struct desk_event e = {.kind = DESK_EV_DOCK, .value = cmd == D_UNPIN ? DESK_DOCK_UNPIN :
+		                       cmd == D_BLUEBOX ? DESK_DOCK_BLUEBOX : cmd == D_PRIVATE ? DESK_DOCK_PRIVATE : DESK_DOCK_CONTEXT,
 			.code = cmd == D_EMPTY ? DESK_DOCK_TRASH : popup.pin};
 		plat_event(desk, &e);
 	} else if (cmd <= D_WINDOW) {
