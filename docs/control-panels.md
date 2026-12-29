@@ -83,6 +83,15 @@ ROM: the Finder listed the seven extensions the helper reported, and
 QuickTime's icon appeared at startup, as it did not on the unchanged
 disk. Not yet tried in MacBox itself or on a real Mac.
 
+## SCSI devices (scanners)
+
+An application's private MacBox can be given a SCSI scanner. Choose one
+from the **SCSI device** menu in File > MacBox Settings. The menu lists only
+devices MacBox may hand over: scanners, printers, processors (HP ScanJets
+report themselves as processors) and communications devices. It never
+lists disks, CD drives or the DaynaPort. The scanner's own Mac driver then
+finds it at its SCSI ID. See [scsi-passthrough.md](scsi-passthrough.md).
+
 ## CPU priority
 
 * **Automatic** favors the front MacBox when Linux reports up to 64 MB of

@@ -113,8 +113,9 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress
+test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress $(OBJ)/test_scanners
 	$(OBJ)/test_printconf
+	$(OBJ)/test_scanners
 	$(OBJ)/test_direct
 	$(OBJ)/test_sync_row
 	$(OBJ)/test_gfx_memset
@@ -238,7 +239,10 @@ $(OBJ)/test_passwd_rule: ../tools/accounts/test_passwd_rule.c ../tools/accounts/
 $(OBJ)/test_alert: src/test_alert.c src/alert.c src/controls.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_alert.c src/alert.c src/controls.c src/gfx.c
-$(OBJ)/test_boxsettings: src/test_boxsettings.c src/boxsettings.c src/controls.c src/gfx.c $(HDRS)
+$(OBJ)/test_scanners: src/test_scanners.c src/scanners.h ../macbox/basilisk/scsi_pass.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ src/test_scanners.c
+$(OBJ)/test_boxsettings: src/test_boxsettings.c src/boxsettings.c src/controls.c src/gfx.c $(HDRS) ../macbox/basilisk/scsi_pass.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wno-sign-compare -DEXT_HELPER='"$(abspath $(OBJ))/fake-macbox-extensions"' \
 	    -DEXT_BASE='"/dev/null"' -o $@ src/test_boxsettings.c src/controls.c src/gfx.c
