@@ -874,6 +874,45 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the emblem menu brings that one forward (or starts it), whatever the
   other Macs are called.
 
+### Input hint
+
+From the first key press or mouse movement until 2 s after the last one,
+desk keeps the file `/run/desk/input` beside its socket. It makes the
+file once per burst of input and removes it once, so a moving pointer
+costs no extra system calls (`desktop/src/input_hint.h`). Background
+work that the kernel cannot hold back reads the file:
+
+* `deskindex` reads no folders while it is there ([search](search.md)).
+* `bluescsi-wifi` reads an idle adapter at its quiet rate, at most once
+  a second, as under the quiet hint
+  ([networking](networking.md#idle-polling),
+  [Quadra speed](quadra-speed.md#quiet-host)). A frame for the Mac or a
+  frame sent still makes it read at once.
+
+This is for the 68030 Macs with an NCR 5380 (IIcx, SE/30, Duo). There
+every SCSI command, a disk read of the indexer or a Wi-Fi poll, is driven
+by the CPU in the kernel's SCSI worker at normal priority. The kernel has
+no preemption and no I/O scheduler. `SCHED_IDLE`, nice and the idle I/O
+class do not stop that work from delaying the pointer, and the server's
+page faults wait behind it. Kernel patch 0217 lets the SCSI worker give
+way to the server while it waits for the target. Use
+`/sys/module/mac_scsi/parameters/poll_yield` to switch that off for a
+comparison.
+
+`DESK_INPUT_HOLD_MS` (0 to 10000, default 2000) sets how long the file
+stays after the last event. `/etc/desk/no-input-hint` or
+`DESK_NO_INPUT_HINT` turns it off when desk starts. `deskstat -u` shows
+the number of bursts.
+
+`deskload [SECONDS]` (default 20) shows who used the CPU over the
+interval, kernel threads included. It also shows interrupts a second,
+major page faults per thread and, as root, desk's pointer delay. That
+delay runs from the kernel's time stamp on the input event to desk
+reading the event ("mouse queue": reports, how many waited 17 ms or
+more and 50 ms or more, and the longest wait since desk started). Run
+it once with the mouse still and once while moving the mouse the whole
+time.
+
 ### Clipboard
 
 The desktop keeps one clipboard for the session, like Mac OS X's general
