@@ -102,7 +102,7 @@ volatile uint32_t stop_flag;
 volatile uint32_t trap_count, trap_nr;
 volatile uint32_t virq_intflags __attribute__((aligned(4)));
 volatile uint32_t virq_wake __attribute__((aligned(4)));
-volatile uint32_t irqv_count, irqv_target, irqv_bad_ipl;
+volatile uint32_t irqv_count, irqv_target, irqv_bad_ipl, irqv_last_pc;
 volatile uint32_t *volatile irqv_flagp = &virq_intflags;	/* the flags word irqv_handler clears */
 volatile uint32_t spin_sp, spin_saved_sp;	/* spin_virq_sp: the A7 to spin on */
 static uint8_t user_stack[4096] __attribute__((aligned(4)));
@@ -191,6 +191,7 @@ __asm__(
 "	.globl irqv_handler\n"
 "irqv_handler:\n"
 "	addql	#1,irqv_count\n"
+"	movel	%sp@(2),irqv_last_pc\n"		/* where it was taken */
 "	movel	%d0,%sp@-\n"
 "	movew	%sp@(4),%d0\n"
 "	andiw	#0x0700,%d0\n"
@@ -900,11 +901,17 @@ static void virq_tests(void)
 		if (pg == MAP_FAILED) {
 			check(0, "mmap a PROT_NONE page");
 		} else {
-			uint32_t pend0, per0, sr0;
+			uint32_t pend0, per0, sr0, flags0, per1, nv1, fb1;
+			unsigned long handler_calls0;
 
+			/* count-only before the clears and until every value is
+			 * taken: once it is off, the next signal (one comes
+			 * during the printf below on a 68030, where a line to
+			 * a terminal takes longer than a tick) raises the flags
+			 * and counts a period, as it should */
+			virq_handler_count_only = 1;
 			virq_intflags = 0;
 			v->pending = 0;
-			virq_handler_count_only = 1;
 			spin_sp = (uint32_t)pg + 2048;
 			irqv_count = 0;
 			stop_flag = 0;
@@ -916,14 +923,17 @@ static void virq_tests(void)
 			spin_virq_sp();
 			pend0 = v->pending;
 			sr0 = v->sr;
+			flags0 = virq_intflags;
+			per1 = virq_blk.periods;
+			nv1 = virq_blk.n_virq;
+			fb1 = virq_blk.n_fallback;
+			handler_calls0 = virq_handler_calls;
 			virq_handler_count_only = 0;
-			printf("  frame fault: handler %lu, kernel %u, fallback %u, periods %u\n",
-			       virq_handler_calls, virq_blk.n_virq - n0, virq_blk.n_fallback - f0,
-			       virq_blk.periods - per0);
-			check(virq_blk.n_virq == n0 && virq_blk.n_fallback - f0 == virq_handler_calls &&
-			      irqv_count == 0,
+			printf("  frame fault: handler %lu, kernel %u, fallback %u, periods %u; flags %x pending %x vSR %04x\n",
+			       handler_calls0, nv1 - n0, fb1 - f0, per1 - per0, flags0, pend0, sr0);
+			check(nv1 == n0 && fb1 - f0 == handler_calls0 && irqv_count == 0,
 			      "frame fault: no frame; every signal left to the handler");
-			check(virq_blk.periods == per0 && virq_intflags == 0 && pend0 == 0 &&
+			check(per1 == per0 && flags0 == 0 && pend0 == 0 &&
 			      (sr0 & SR_IPL) == 0x0700,
 			      "frame fault: nothing committed (counters, flags, pending)");
 			munmap(pg, 4096);
@@ -1000,30 +1010,49 @@ static void virq_tests(void)
 	virq_blk.pace_rest = 0;
 	check(virq_register(0xfffffff0) == 0, "PR_M68K_MACOS_VIRQ (pacing 1.5 periods an expiry)");
 	{
-		uint32_t s0 = virq_blk.signals, per0 = virq_blk.periods;
-		uint32_t exp, per;
+		uint32_t s0, per0;
+		uint32_t exp, per, hb, sig, nv, rest, bad;
+		unsigned long calls;
+		sigset_t usr1, old;
 
+		/* the counters' starting values with the signal held, so
+		 * that no interrupt falls between two of them */
+		sigemptyset(&usr1);
+		sigaddset(&usr1, SIGUSR1);
+		sigprocmask(SIG_BLOCK, &usr1, &old);
 		irqv_count = irqv_bad_ipl = 0;
 		irqv_target = 30;
 		stop_flag = 0;
 		virq_handler_calls = virq_handler_irqs = virq_handler_stop = 0;
+		s0 = virq_blk.signals;
+		per0 = virq_blk.periods;
 		n0 = virq_blk.n_virq;
 		h0 = virq_blk.heartbeat;
+		sigprocmask(SIG_SETMASK, &old, NULL);
 		spin_virq();
 		v->sr = 0x2700;
 		/* expiries = signals + the expiries their overruns stood for;
 		 * overruns counts periods - 1 after pacing, so count from the
 		 * periods instead: 2 * periods + rest/500 == 3 * expiries */
+		/* every value at once, with the signal held, and before the
+		 * printf: a signal during it (a line to a terminal takes
+		 * longer than a tick on a 68030) counts more periods */
+		sigprocmask(SIG_BLOCK, &usr1, &old);
 		per = virq_blk.periods - per0;
-		exp = (2 * per + virq_blk.pace_rest / 500) / 3;
+		hb = virq_blk.heartbeat - h0;
+		sig = virq_blk.signals - s0;
+		nv = virq_blk.n_virq - n0;
+		rest = virq_blk.pace_rest;
+		calls = virq_handler_calls;
+		bad = irqv_bad_ipl;
+		sigprocmask(SIG_SETMASK, &old, NULL);
+		exp = (2 * per + rest / 500) / 3;
 		printf("  pacing: %u signals, %u periods, rest %u; kernel %u, handler %lu\n",
-		       virq_blk.signals - s0, per, virq_blk.pace_rest, virq_blk.n_virq - n0,
-		       virq_handler_calls);
-		check(virq_blk.n_virq - n0 > 20, "pacing: the kernel took the interrupts");
-		check(virq_blk.pace_rest < 1000 && 2 * per + virq_blk.pace_rest / 500 == 3 * exp &&
-		      exp >= virq_blk.signals - s0 && per > virq_blk.signals - s0,
+		       sig, per, rest, nv, calls);
+		check(nv > 20, "pacing: the kernel took the interrupts");
+		check(rest < 1000 && 2 * per + rest / 500 == 3 * exp && exp >= sig && per > sig,
 		      "pacing: 1.5 periods an expiry, remainder kept");
-		check(virq_blk.heartbeat - h0 == per && irqv_bad_ipl == 0,
+		check(hb == per && bad == 0,
 		      "pacing: heartbeat follows the periods; frames only at IPL 0");
 	}
 	virq_blk.pace_period = virq_blk.pace_interval = virq_blk.pace_rest = 0;
@@ -1116,6 +1145,13 @@ static void tick_tests(void)
 	memset(&sa, 0, sizeof sa);
 	sa.sa_handler = tick_stop_alarm;
 	sa.sa_flags = SA_ONSTACK;
+	/* The alarm's handler runs on virq_sigstack, which lies below every
+	 * A7 limit used here.  A tick's signal taken at its first instruction
+	 * would get a Mac frame pushed there by the kernel (and by
+	 * virq_handler), as A7 is "in Mac RAM": "A7 outside the limit" saw
+	 * one on a IIcx, where a signal delivery takes 2 ms.  macbox's own
+	 * handlers run on a stack above its limit. */
+	sigaddset(&sa.sa_mask, SIGUSR1);
 	sigaction(SIGALRM, &sa, NULL);
 	vectors[25] = (uint32_t)irqv_handler;
 	irqv_flagp = &virq_intflags;
@@ -1215,8 +1251,9 @@ static void tick_tests(void)
 	c0 = tick_blk.n_counted;
 	tick_stop_after(400);
 	spin_virq();
-	printf("  A7 outside: counted %u, periods %u, handler %lu, interrupts %u\n",
-	       tick_blk.n_counted - c0, virq_blk.periods - p0, virq_handler_calls, irqv_count);
+	printf("  A7 outside: counted %u, periods %u, handler %lu, interrupts %u (last at %08x)\n",
+	       tick_blk.n_counted - c0, virq_blk.periods - p0, virq_handler_calls, irqv_count,
+	       irqv_last_pc);
 	check(tick_blk.n_counted - c0 >= 12 && virq_blk.periods - p0 >= 12 &&
 	      virq_blk.n_virq == n0 && irqv_count == 0 && virq_handler_calls <= 4,
 	      "A7 outside the limit: counted by the kernel, no frame");
@@ -1465,6 +1502,31 @@ static void bench(const char *label, long n, unsigned long fast)
 		double t_cache = now() - t0 - t_loop;
 		printf("CACR read + write: %ld   %.1f us each\n", n, t_cache / n * 1e6);
 	}
+}
+
+/* PT_MINBATCH=1: each figure is the fastest of 40 batches of 150, so the time
+ * lost to other tasks and interrupts drops out (the means above include it).
+ * On a 68030 with a 60 Hz tick a batch of 150 A-lines (about 6 ms) often runs
+ * between two ticks. */
+#define MINB(what, per, stmt) do { double best = 1e9; \
+	for (int r = 0; r < 40; r++) { double t1 = now(); \
+		for (int i = 0; i < 150; i++) { stmt; } \
+		double d = now() - t1; if (d < best) best = d; } \
+	printf("  min-batch %-28s %8.1f us\n", what, best / (150.0 * per) * 1e6); } while (0)
+static void bench_min(void)
+{
+	printf("== fast path, fastest of 40 batches of 150 ==\n");
+	MINB("empty loop", 1, __asm__ volatile("nop"));
+	vectors[10] = (uint32_t)aline_rts;
+	MINB("A-line (RTS return)", 1, __asm__ volatile(".short 0xA9FF" ::: "cc", "memory"));
+	vectors[10] = (uint32_t)aline_rte;
+	MINB("A-line + RTE", 1, __asm__ volatile(".short 0xA9FF" ::: "cc", "memory"));
+	vectors[10] = (uint32_t)aline_rts;
+	MINB("SR op (ORI/ANDI)", 2, __asm__ volatile("ori.w #0x0700,%%sr\n\tandi.w #0xF8FF,%%sr" ::: "cc", "memory"));
+	MINB("MOVE SR/ORI/MOVE SR (3)", 1, __asm__ volatile("move.w %%sr,-(%%sp)\n\tori.w #0x0700,%%sr\n\tmove.w (%%sp)+,%%sr" ::: "cc", "memory"));
+	if (emulop_bench)
+		MINB("EMUL_OP $7123", 1, __asm__ volatile("jsr do_emulop" ::: "cc", "memory", "d0", "d1", "a0", "a1"));
+	MINB("getpid", 1, syscall(SYS_getpid));
 }
 
 /* /proc/m68k_atc (patches/kernel/0098): one counter, or -1 */
@@ -2266,7 +2328,13 @@ static void tests(void)
 		expected_slow += 2;
 		munmap(pg, 4096);
 	}
-	fault_tests();
+	/* PT_SKIP_FAULTS: a 68020/030 kernel without patch 0235 oopses in
+	 * mactrap on the first faulting store of these, so leave them out to
+	 * get the rest (and the timings) from such a kernel */
+	if (getenv("PT_SKIP_FAULTS"))
+		printf("faults on each access of the trap path: skipped (PT_SKIP_FAULTS)\n");
+	else
+		fault_tests();
 
 	printf("process semantics\n");
 	{
@@ -2384,6 +2452,8 @@ int main(int argc, char **argv)
 	macos_vcpu.sr = 0x2000;
 	macos_vcpu.pending = 0;
 	bench("== fast path (PR_M68K_MACOS) ==", n, 1);
+	if (getenv("PT_MINBATCH"))
+		bench_min();
 	printf("virtual SR now:    $%04x\n", get_sr());
 
 	/* DISABLE puts SIGILL back */

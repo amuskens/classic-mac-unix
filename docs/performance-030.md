@@ -1385,3 +1385,82 @@ Not tested: adjtimex (BusyBox's applet crashes in this image, so the
 frequency-adjust path of 0176 ran only in its full-copy branch by code
 reading), the TCP orphan path (the test made no orphan), a real Mac.
 Results: `out/030-round5/tick/`.
+
+## personality_test on a real 68030 (IIcx, patch 0235)
+
+On a Macintosh IIcx (68030 at 15.67 MHz, 68882, 60 Hz kernel, kernel
+p0f4eb501 of `macbox/iicx-030-crash`), `personality_test --asm 200` failed
+four checks and then died with SIGSEGV. Snow and QEMU passed the same test.
+There were three causes: one in the kernel and two in the test.
+
+**The SIGSEGV was a kernel oops in mactrap.** dmesg on the IIcx:
+
+    Unable to handle kernel access at virtual address f02f1f1a
+    PC: [<0000666e>]  Frame format=A ssw=0709 daddr=c0000ffc dobuf=00000001
+    Code: ... 0ea9 3800 000c 200f <0280> ...
+
+The faulting store was `.Lmf14` (the `n_ipl0` counter on a read-only page,
+the "[mf14]" fault test). D0 held the stack pointer, so the `MOVEL %sp,%d0`
+after the store had already run. The frame's PC was the `ANDI` after that,
+which has no exception table entry. A 68030 keeps running instructions
+while a write is on the bus, and its format $A frame holds the PC of the
+first instruction that has not run. The second exception table entry per
+store (`.LmfNn`, the next instruction) was written for the 68040, which
+reports the next instruction before it runs. On a 68030 the frame can be
+further on, and the instructions in between have run. After `.Lmf5`,
+`.Lmf10` and `.Lmf17` that is a `MOVE An,USP`.
+
+Patch 0235 puts a NOP after every MOVES store of the fast path on a kernel
+with 68020 or 68030 support. A NOP does not start until every pending bus
+cycle has completed, so the fault is taken at the NOP (`.LmfNn`, which is
+in the table), and nothing after the store has run. `.Lmf8` gets its own
+entry. A 68040-only kernel is unchanged. `tools/speed/check-mactrap-extable.py`
+now also checks for the NOP: with `--sync`, or whenever any store in
+mactrap is followed by one, every store must be. With `--sync` it reports
+all 7 stores of p0f4eb501 as having no NOP. On p272aeb46 (with 0235) all
+7 stores are followed by a NOP and no entry is missing. Each NOP costs a
+68030 a few clocks beyond the write it waits for. An A-line trap passes
+two to four of them, which is under 1 us of its 39 us. QEMU and Snow restart a faulting store
+precisely, so this case cannot be forced in an emulator.
+
+**The four failures were the test**, and all of them came from timing.
+On the IIcx a signal delivery takes about 2 ms, and a line printed to the
+terminal takes longer than a 16.7 ms tick:
+
+- *frame fault: nothing committed* and *pacing: heartbeat follows the
+  periods* read the counters live, after a `printf`, and a tick arrived
+  during it (intflags 1, periods 177 -> 178; heartbeat 69 against 66
+  periods). Each value is now read once, with SIGUSR1 blocked, before
+  the printf. In the frame fault test, count-only mode is also set before
+  the flags are cleared.
+- *A7 outside the limit: counted by the kernel, no frame* and *flags and
+  pending level raised* found one Mac frame (n_virq 180 -> 181)
+  whose PC was in `tick_stop_alarm`. The tick tests' SIGALRM handler runs
+  on the alternate signal stack, which lies below the A7 limit. A tick
+  taken at its first instruction had a Mac frame pushed onto it: the kernel
+  was right, since A7 was "in Mac RAM". The alarm handler now masks
+  SIGUSR1. macbox's own handlers run above its limit.
+
+`PT_SKIP_FAULTS=1` leaves out the fault tests, so that the rest of the test
+can run on a 68020/030 kernel without 0235. `PT_MINBATCH=1` adds the
+fastest of 40 batches of 150 for each fast-path operation. The means of
+the normal benchmark include time lost to other tasks, and on a IIcx with
+macbox and the desktop running that is most of it.
+
+IIcx, kernel p0f4eb501 (without 0235), `PT_SKIP_FAULTS=1`, user level, load
+average about 2:
+
+| per operation | IIcx mean (200) | IIcx fastest batch | Snow SE/30 (section 5) |
+|---|---:|---:|---:|
+| A-line, RTS return | 220.6 us | 39.2 us | 54.0 us |
+| A-line + RTE | 259.8 us | 74.1 us | |
+| SR op (ORI/ANDI) | 83.3 us | 38.1 us | 47.8 us |
+| MOVE SR / ORI / MOVE SR (3) | 204.2 us | 224.4 us | 145.3 us |
+| EMUL_OP $7123 | 228.8 us | 39.2 us | 50.3 us |
+| getpid | | 67.5 us | |
+| empty loop | | 2.2 us | |
+
+The fast path on the IIcx costs about as much as `getpid` or less, and
+less than the 25 MHz SE/30 model in Snow. The exception is the
+three-instruction MOVE SR sequence, which costs twice its three traps.
+The slow path (SIGILL) took 2.8 to 5.7 ms per trap in the same run.
