@@ -91,14 +91,22 @@ enum { PANEL_W = 412, PANEL_H = 254 };
 
 static inline void user_frame(Surface *s, const char *title)
 {
-	gfx_fill(s, s->clip, C_WHITE);
-	gfx_frame(s, s->clip, C_BLACK);
-	gfx_frame(s, rect_inset(s->clip, 3), C_BLACK);
+	/* (the clip can be a part of the panel) */
+	Rect all = rect_make(0, 0, PANEL_W, PANEL_H);
+	gfx_fill(s, all, C_WHITE);
+	gfx_frame(s, all, C_BLACK);
+	gfx_frame(s, rect_inset(all, 3), C_BLACK);
 	for (int i = 9; i < 21; i += 2) gfx_hline(s, 9, PANEL_W-9, i, C_BLACK);
 	int width = gfx_text_width(title, 1);
 	gfx_fill(s, rect_make((PANEL_W-width)/2-7, 6, width+14, 18), C_WHITE);
 	gfx_text(s, (PANEL_W-width)/2, 19, title, C_BLACK, 1);
 }
+
+/* The parts of a page that change while it is used: field I with its focus
+ * frame, the status line, and the row of buttons */
+static inline Rect user_box_part(int i) { return rect_make(142, 53+i*29, 254, 26); }
+static inline Rect user_status_part(void) { return rect_make(12, 188, PANEL_W-24, 20); }
+static inline Rect user_buttons_part(void) { return rect_make(8, 211, PANEL_W-16, 34); }
 
 /* Field I of a page: a label and a box; passwords show as stars */
 static inline void user_box(Surface *s, int i, const char *label, const char *text, int masked, int focus)
@@ -235,6 +243,23 @@ static inline void first_draw(Surface *s, const FirstStep *f)
 	} else
 		first_button(s, f, FIRST_CANCEL, FIRST_CANCEL_X, FIRST_CANCEL_W, "Cancel");
 	first_button(s, f, FIRST_SAVE, FIRST_SAVE_X, FIRST_SAVE_W, f->rename ? "OK" : "Save");
+}
+
+/* What differs on the screen between two states of the step */
+enum { FIRST_PARTS = 5 };
+static inline int first_changed(const FirstStep *a, const FirstStep *b, Rect part[FIRST_PARTS])
+{
+	int n = 0;
+	for (int i = 0; i < first_rows(b); i++)
+		if ((a->field == i) != (b->field == i) ||
+		    strcmp(first_field((FirstStep *)a, i), first_field((FirstStep *)b, i)) ||
+		    (b->rename && !i && a->selected != b->selected))
+			part[n++] = user_box_part(i);
+	if (strcmp(a->status, b->status))
+		part[n++] = user_status_part();
+	if (a->down != b->down || a->busy != b->busy)
+		part[n++] = user_buttons_part();
+	return n;
 }
 
 static inline void first_clear(FirstStep *f)

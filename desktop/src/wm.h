@@ -176,6 +176,7 @@ void wm_mac_busy(Win *w, int busy, uint32_t now);
 int wm_fullscreen(const Win *w);
 void wm_init(Surface *screen);
 void wm_private_panel(void (*draw)(Surface *), Rect bounds);
+void wm_private_update(void (*draw)(Surface *), Rect bounds, const Rect *parts, int n);
 void wm_startup(Surface *screen, uint32_t now, int painted);
 void wm_welcome(const char *name);	/* before wm_startup: greet NAME, with a moving bar */
 void wm_wait_cursor(int on);	/* the pointer is a watch whose hand turns */

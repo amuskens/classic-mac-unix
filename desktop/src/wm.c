@@ -3207,6 +3207,44 @@ static void motion_finish(void)
 		finder_drag_outline();
 }
 
+/* Draw the part D of a private panel (in its own coordinates) in memory,
+ * then copy it to the screen: on direct video a panel that clears itself
+ * and draws again would flicker. DRAW keeps to the clip, which is D. */
+static void panel_part(void (*draw)(Surface *), Rect bounds, Rect d)
+{
+	int w = bounds.x1 - bounds.x0, h = bounds.y1 - bounds.y0;
+	d = rect_isect(d, rect_make(0, 0, w, h));
+	if (rect_empty(d)) return;
+	int dw = d.x1 - d.x0;
+	Rect to = rect_offset(d, bounds.x0, bounds.y0);
+	Surface panel;
+	uint8_t *buf = calloc(dw, d.y1 - d.y0);
+	if (buf) {
+		surface_init(&panel, buf - d.y0 * dw - d.x0, w, h, dw);
+		panel.clip = d;
+		draw(&panel);
+	}
+	screen_begin(to);
+	clear_direct(to);
+	if (buf) {
+		for (int y = to.y0; y < to.y1; y++)
+			memcpy(wm_screen->pix + y * wm_screen->stride + to.x0, buf + (y - to.y0) * dw, dw);
+	} else {
+		surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0, w, h, wm_screen->stride);
+		panel.clip = d;
+		draw(&panel);
+	}
+	screen_end(to);
+	free(buf);
+}
+
+/* Repaint only the N parts of the open private panel that changed. */
+void wm_private_update(void (*draw)(Surface *), Rect bounds, const Rect *parts, int n)
+{
+	if (!private_panel) return;
+	for (int i = 0; i < n; i++) panel_part(draw, bounds, parts[i]);
+}
+
 /* Server-owned modal panels suspend client painting and input. Only the
  * Force Quit panel keeps the frozen desktop visible around it. */
 void wm_private_panel(void (*draw)(Surface *), Rect bounds)
@@ -3229,10 +3267,14 @@ void wm_private_panel(void (*draw)(Surface *), Rect bounds)
 		private_panel = 1;
 		update_cursor_visibility();
 	}
-	Rect dirty = cover ? screen_rect() : bounds;
+	if (!cover) {
+		panel_part(draw, bounds, rect_make(0, 0, bounds.x1 - bounds.x0, bounds.y1 - bounds.y0));
+		return;
+	}
+	Rect dirty = screen_rect();
 	screen_begin(dirty);
 	clear_direct(dirty);
-	if (cover) gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
+	gfx_pattern(wm_screen, screen_rect(), desk_pat, C_DESK_FG, C_DESK_BG);
 	Surface panel;
 	surface_init(&panel, wm_screen->pix + bounds.y0*wm_screen->stride + bounds.x0,
 	             bounds.x1-bounds.x0, bounds.y1-bounds.y0, wm_screen->stride);

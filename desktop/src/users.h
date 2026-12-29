@@ -258,6 +258,7 @@ static void user_draw(Surface *s)
 }
 
 static void user_paint(void) { wm_private_panel(user_draw, user_bounds()); }
+static void user_update(const Rect *part, int n) { wm_private_update(user_draw, user_bounds(), part, n); }
 
 /* The step also asks for the account's name when it is the one the image
  * ships: the automatic login account, uid 501, whose home folder no
@@ -715,8 +716,13 @@ static void users_reaped(pid_t child, int status)
 static void first_key(int kind, int ch)
 {
 	int x = wm_ptr_x-user_bounds().x0, y = wm_ptr_y-user_bounds().y0;
-	switch (first_input(&first, kind, ch, x, y)) {
-	case FIRST_DRAW: user_paint(); break;
+	FirstStep was = first;
+	int did = first_input(&first, kind, ch, x, y);
+	Rect part[FIRST_PARTS];
+	int n = did == FIRST_DRAW ? first_changed(&was, &first, part) : 0;
+	pass_wipe(&was, sizeof was);
+	switch (did) {
+	case FIRST_DRAW: user_update(part, n); break;
 	case FIRST_SAVE: first_save(); break;
 	case FIRST_CANCEL:
 		first_clear(&first);
@@ -759,6 +765,8 @@ static void user_input(int code, int ch)
 		user_apply();
 		return;
 	}
+	Rect part[3];
+	int n = 0, focus = users.field;
 	if (users.page == U_LIST) {
 		if (!users.count) return;
 		if (code == KEY_UP && users.index) users.index--;
@@ -777,14 +785,21 @@ static void user_input(int code, int ch)
 				strcpy(users.status, "Use Password to set your own password first.");
 			else user_page(x < 96 ? U_ADD : U_TOGGLE);
 		}
+		if (users.page != U_LIST) return;	/* painted already */
+		part[n++] = rect_make(16, 51, UW-32, 130);
+		part[n++] = user_status_part();
+		part[n++] = user_buttons_part();
 	} else if (click) {
-		if (users.page == U_ADD && y >= 169 && y <= 187 && x >= 140 && x < 304) users.admin ^= 1;
+		if (users.page == U_ADD && y >= 169 && y <= 187 && x >= 140 && x < 304) {
+			users.admin ^= 1;
+			part[n++] = rect_make(145, 172, 12, 12);
+		}
 		if (x >= 144 && x < 394 && y >= 55 && y < 169 && user_field((y-55)/29, &label))
 			users.field = (y-55)/29;
 	} else if (code == KEY_TAB) {
-		int n = 0;
-		while (user_field(n, &label)) n++;
-		if (n) users.field = (users.field+(mods & DESK_MOD_SHIFT ? n-1 : 1))%n;
+		int rows = 0;
+		while (user_field(rows, &label)) rows++;
+		if (rows) users.field = (users.field+(mods & DESK_MOD_SHIFT ? rows-1 : 1))%rows;
 	} else {
 		char *p = user_field(users.field, &label);
 		if (!p) return;
@@ -792,12 +807,18 @@ static void user_input(int code, int ch)
 		/* a new password: at most PASS_MAX, and say so */
 		if ((p == users.pass || p == users.again) && ch >= 32 && ch < 127 && len >= PASS_MAX) {
 			snprintf(users.status, sizeof users.status, "%s", pass_message(PASS_LONG));
-			user_paint();
+			part[0] = user_status_part();
+			user_update(part, 1);
 			return;
 		}
 		if (code == KEY_BACKSPACE && len) p[len-1] = 0;
 		else if (ch >= 32 && ch < 127 && len+1 < limit) { p[len] = ch; p[len+1] = 0; }
 		else return;
+		part[n++] = user_box_part(focus);
 	}
-	user_paint();
+	if (focus != users.field) {
+		part[n++] = user_box_part(focus);
+		part[n++] = user_box_part(users.field);
+	}
+	user_update(part, n);
 }
