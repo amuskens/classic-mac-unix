@@ -849,7 +849,11 @@ a desktop, or for another user's desktop, the Mac runs offscreen as before.
   the picture is frozen. This also covers menus and dialogs that use fixed
   fonts. It leaves Mac OS preferences and screen coordinates unchanged.
 * **Launching apps.** Open Go > Applications in Finder, press
-  Command-Shift-A in Finder or choose a Dock icon. The switcher at the
+  Command-Shift-A in Finder or choose a Dock icon. File > Open in Bluebox
+  (Option-Command-O) and File > Open in Own MacBox choose where a Mac
+  application runs this time, whatever its MacBox Settings say; they are
+  also in the Control-click and Dock menus, and Option-double-click opens
+  in the Bluebox ([Sharing the Bluebox](control-panels.md#sharing-the-bluebox)). The switcher at the
   right of the menu bar lists running windows. To start a prepared
   [MacBox profile](app-macs.md) from Terminal, run `desk-app APP`.
 * **Opening documents.** Finder can open a shared file in another
@@ -2106,8 +2110,8 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   mount crossings. A loose app at a volume root or in a general folder such
   as Downloads or Desktop brings only its own forks. Use a permanent local
   copy for larger folders and for programs that write beside themselves.
-* File > MacBox Settings controls RAM, depth, CPU priority and whether a shared app opens
-  in the main Finder Mac. Installed shortcuts use their private disk. A
+* File > MacBox Settings controls RAM, depth, CPU priority and whether an app opens
+  in the Bluebox (**Run in**). Installed shortcuts use their private disk. A
   private MacBox starts its application without the Finder. Check **Start
   with the Finder** for an application that needs the Finder (see
   [App Macs](app-macs.md#private-macs-without-the-finder)).

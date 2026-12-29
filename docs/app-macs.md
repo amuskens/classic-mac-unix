@@ -610,7 +610,9 @@ FIFO. Before sending the Apple event the guest checks the current process
 and matches its executable's volume, parent directory and name against
 the requested Mac path. A different application sharing the installation
 disk cannot receive the request. The Bluebox uses its own Finder and
-associations. Choose a private MacBox to target a specific local program.
+associations: a document goes to an application set to the Bluebox only
+when the document's creator is that application. Otherwise the
+application opens it in a MacBox of its own (`desk-local`).
 
 The following steps concern launches initiated in the classic Mac Finder.
 The Bluebox needs the current Linux Toolbox in Startup Items. The

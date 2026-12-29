@@ -114,6 +114,8 @@ enum { DESK_DRAG_LEAVE, DESK_DRAG_OVER, DESK_DRAG_RAISE, DESK_DRAG_BLINK, DESK_D
 #define DESK_DOCK_TRASH 0xffff
 #define DESK_DOCK_CONTEXT 1 /* value: reveal a pin or confirm emptying Trash */
 #define DESK_DOCK_UNPIN 2
+#define DESK_DOCK_BLUEBOX 3	/* open the pin in the Bluebox, this time only */
+#define DESK_DOCK_PRIVATE 4	/* ... in a MacBox of its own */
 #define DESK_DROP_TRASH (-1)
 #define DESK_DROP_DOCK (-2) /* ch: 1 + the Finder pin under the pointer, or 0 */
 #define DESK_DROP_CONTEXT (-3)
@@ -322,13 +324,18 @@ struct desk_dock_item {
 	struct desk_hdr h;
 	char name[DESK_TITLE_LEN];
 	uint8_t pixels[32*32], mask[32*32/8];
+	uint32_t flags;	/* DESK_PIN_* */
 };
+#define DESK_PIN_ROUTE 1	/* a Mac application that can run in the Bluebox or its own MacBox */
 
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];
 	uint16_t legacy_ram, shareable, preferred_mb, minimum_mb;
 };
+/* In DESK_BOX_ROUTE, shareable says where this one launch runs instead of
+ * the saved setting: 0 as saved, BOX_ROUTE_BLUEBOX or BOX_ROUTE_PRIVATE. */
+enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE };
 
 struct desk_welcome {
 	struct desk_hdr h;

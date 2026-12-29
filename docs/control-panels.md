@@ -15,7 +15,7 @@ for the supported screen formats.
 
 Select an application in Linux Finder and choose File > MacBox Settings
 or Get Info > MacBox. Each setting can inherit its default independently.
-Use Defaults resets all three and selects Private MacBox. Save applies
+Use Defaults resets all three and selects **Run in: Its own MacBox**. Save applies
 CPU priority immediately. Relaunch for memory, color or sharing changes.
 Settings live in `/var/lib/macbox-settings`
 by user and profile or installation. They persist on a writable Linux
@@ -209,18 +209,33 @@ or suspends background work.
 
 ## Sharing the Bluebox
 
-Choose **Use Bluebox** for a trusted application in the Unix share or
-an application profile whose startup name identifies a unique app on the
-console disk outside the System Folder. The desktop starts or selects
-Mac OS and sends the request to its Finder. This requires a current Linux
+Set **Run in** to **Bluebox** for a trusted application in the Unix share
+or an application profile whose startup name identifies a unique app on
+the Bluebox's disk outside the System Folder. The desktop starts or
+selects the Bluebox and sends the request to its Finder. This requires a current Linux
 Toolbox in Startup Items. To prepare a fresh copy, run
 `scripts/install-mac-apps.sh --copy out/console-with-tools.dsk`.
 
 Shared apps appear inside the Bluebox window and share RAM, extensions,
 files and crashes. Their private settings take effect again when switched
 back. Quit individual apps normally. Shut down the Bluebox to reclaim its
-memory. Installers and shortcuts to private disks need their own Mac.
-Direct `macbox-app` invocations always request a private launch.
+memory. Installers and shortcuts to private disks need their own Mac:
+for those, **Bluebox** is dimmed. Copy the application's folder to Mac to
+run it in the Bluebox. Direct `macbox-app` invocations always request a
+private launch.
+
+To choose for one launch only, leaving the saved setting alone, select
+the application in Linux Finder and choose **File > Open in Bluebox**
+(Option-Command-O) or **File > Open in Own MacBox**. The same two
+commands are in the item's Control-click menu and in the Dock menu of a
+Mac application pinned to the Dock while it is not running.
+Option-double-click opens an application in the Bluebox.
+
+A document opened with an application set to the Bluebox goes to the
+Bluebox when its creator is that application, because the Bluebox's
+Finder opens a document with the application of its creator. Any other
+document, such as a plain `.txt` without Finder information, opens in
+that application's own MacBox instead.
 
 ## Control Panels list
 
