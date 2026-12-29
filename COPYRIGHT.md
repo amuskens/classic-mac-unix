@@ -40,9 +40,9 @@ own licences.
 
 Some hardware facts come from other projects' source and are written
 down in our own words, with no code taken: the RasterOps ColorBoard 264
-register addresses in kernel patch 0220 come from MAME's
+register addresses in kernel patches 0220 and 0222 come from MAME's
 `src/devices/bus/nubus/nubus_cb264.cpp` (BSD-3-Clause, R. Belmont), as
-the patch says.
+the patches say.
 
 ## Contributions
 
