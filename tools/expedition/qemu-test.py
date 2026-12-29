@@ -501,6 +501,7 @@ try:
 
     # Downloads (docs/expedition.md, "Downloads"), in the confined browser.
     def go(address):
+        # (no '?' in these: the keys QEMU is sent cannot type it)
         d.key("meta_l-l")
         d.type(address)
         d.key("ret")
@@ -514,7 +515,7 @@ try:
     d.screen("10c-downloaded")
     d.step("a link to an archive downloads all of it into Downloads/Expedition", bool(got), listing()[-400:])
     d.step("and leaves no part file behind", ".part" not in listing(), listing()[-400:])
-    go(f"10.0.2.2:{plain}/attach?1")
+    go(f"10.0.2.2:{plain}/attach-1")
     got = d.wait_for(lambda: "Report 1.html" in listing(), 30, 2)
     d.step("a page sent as an attachment is kept under the name the server gives", bool(got), listing()[-400:])
     # (http:// typed: an address without one is tried over https first,
@@ -528,11 +529,11 @@ try:
     after = listing()
     d.step("a download under way is written to a part file", "slow.bin.part" in part, part[-300:])
     d.step("Command-. stops it and removes the part", "slow.bin" not in after, after[-300:])
-    go(f"http://10.0.2.2:{plain}/slow.bin?2")
-    d.wait_for(lambda: "slow.bin.part" in listing(), 30, 1)
+    go(f"http://10.0.2.2:{plain}/slow-2.bin")
+    d.wait_for(lambda: "slow-2.bin.part" in listing(), 30, 1)
     d.step("a page opens while a download goes on", opens(f"10.0.2.2:{plain}/during.html", "during.html", 6) and
-           "slow.bin.part" in listing(), listing()[-400:])
-    got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow.bin 2>/dev/null"), 90, 3)
+           "slow-2.bin.part" in listing(), listing()[-400:])
+    got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow-2.bin 2>/dev/null"), 90, 3)
     d.step("and the download still comes whole", bool(got), listing()[-400:])
     got = d.sh("cat /tmp/loopback.got")
     d.step("and nothing was sent to the program listening there", "GET" not in got, got.strip()[:200])
