@@ -536,6 +536,14 @@ int wm_quiet_front = 1;
  * half a second without an idle point, typing in an application that
  * idles never makes it busy, and any input still polls at once. */
 #define QUIET_FRONT_AFTER_INPUT 700
+/* A computing Mac also reaches idle points: Speedometer's CPU test does
+ * every second or two to show its progress. Each one ended the quiet
+ * polls, and desk then polled at the interactive rate until the Mac had
+ * been busy for another half second: bursts of 30-45% of a Quadra 610
+ * inside the test. The idle point still brings one poll forward at once
+ * (wm_mac_busy), so the result shows; for QUIET_FRONT_HOLD after it the
+ * polls stay quiet unless there is input or a large change. */
+#define QUIET_FRONT_HOLD 1500
 int wm_display_share = WM_DISPLAY_SHARE;
 int wm_write_only = 1;
 static Win *fullscreen;
@@ -2343,6 +2351,7 @@ static void advance_poll(Win *w, uint32_t due)
  * its result at once instead of at the end of a quiet interval. */
 void wm_mac_busy(Win *w, int busy, uint32_t now)
 {
+	if (!busy && w->mac_busy) w->busy_ended = now ? now : 1;
 	w->mac_busy = busy;
 	if (!busy && w->quiet_front) advance_poll(w, now);
 }
@@ -5107,9 +5116,12 @@ static int poll_interval(Win *w, uint32_t now)
 	 * little. On a slow machine a poll costs as much CPU time as the
 	 * budget below gives it, so desk took a fixed fifth of an SE/30
 	 * (docs/desktop.md). Poll once or twice a second, then, at about 4%
-	 * of the time; input, the Mac's next idle point and a large change
-	 * end it at once. */
-	w->quiet_front = wm_quiet_front && w->mac_busy && idle >= QUIET_FRONT_AFTER_INPUT &&
+	 * of the time; input and a large change end it at once, and the
+	 * Mac's next idle point brings one poll forward and ends it after
+	 * QUIET_FRONT_HOLD. */
+	int busy = w->mac_busy ||
+	           (w->busy_ended && (uint32_t)(now - w->busy_ended) < QUIET_FRONT_HOLD);
+	w->quiet_front = wm_quiet_front && busy && idle >= QUIET_FRONT_AFTER_INPUT &&
 	                 !w->button_down && w->big_changes < 2;
 	if (w->quiet_front) {
 		int t = 25 * w->poll_cost;

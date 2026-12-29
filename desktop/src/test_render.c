@@ -3017,6 +3017,17 @@ int main(int argc, char **argv)
 	wm_mac_busy(mac, 0, t);
 	CHECK(mac->next_poll == mac->poll_earliest && (int32_t)(mac->next_poll - t) < 100,
 	      "an idle Mac is polled again at once (%d)", (int)(mac->next_poll - t));
+	/* ... and the polls stay quiet for QUIET_FRONT_HOLD after it (the
+	 * clock is not moved on: later tests depend on its phase) */
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t >= 1000,
+	      "an idle point inside a computation keeps the polls quiet (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1500;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000,
+	      "1.5 s after the idle point an idle Mac has its usual polls");
 	wm_mac_busy(mac, 1, t);
 	mac->next_poll = 0;
 	wm_tick(t += 100);

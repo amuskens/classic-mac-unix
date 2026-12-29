@@ -75,8 +75,10 @@ typedef struct Win {
 	uint8_t audit_phase, audit_slice, misses, quiet, small_change, favor_foreground;
 	/* Quiet front Mac (wm.c): the Mac said it is busy (DESK_BUSY), the
 	 * last complete polls that changed a quarter of the window or more,
-	 * and whether the current interval is a quiet one. */
+	 * and whether the current interval is a quiet one; busy_ended is
+	 * when the Mac last reached an idle point after a busy spell. */
 	uint8_t mac_busy, big_changes, quiet_front;
+	uint32_t busy_ended;
 	uint32_t ev_keys, ev_buttons, ev_moves;	/* events sent to the client (stats) */
 	/* Direct drawing (docs/desktop.md): the client has the frame buffer
 	 * under its screen. direct_fd is the server's end of the pipe the
