@@ -441,7 +441,8 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 			 * the fetch has; never the program, the jar's place or an
 			 * option of the helper's as text. */
 			int ok = fds[0] >= 0 && text_ok(q.url, sizeof q.url) && text_ok(q.accept, sizeof q.accept) &&
-				 (!strncmp(q.url, "http://", 7) || !strncmp(q.url, "https://", 8)) && (!q.post || fds[1] >= 0) &&
+				 (!strncmp(q.url, "http://", 7) || !strncmp(q.url, "https://", 8) || !strncmp(q.url, "ftp://", 6)) &&
+				 (!q.post || fds[1] >= 0) &&
 				 (q.cookies == WEB_NO_COOKIES || q.cookies == WEB_COOKIES || q.cookies == WEB_COOKIES_HOST);
 			pid_t pid = ok ? fork() : -1;
 			if (!pid) {

@@ -16,6 +16,7 @@
 #include "finder.h"
 #include "web.h"
 #include "web_confine.h"
+#include "web_local.h"
 
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -2163,6 +2164,16 @@ static void test_browse(const char *pages)
 	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web.status, "already"), "not twice");
 	data = web_saved(&web, &n, name, sizeof name);
 	CHECK(data && !strcmp(name, "example.test.html"), "a site is saved by its name: %s", name);
+	static const char *const folders[][2] = {
+		{ "http://example.test/news/", "news.html" }, { "ftp://example.test/pub/mac//", "mac.html" },
+		{ "http://example.test//", "example.test.html" }, { "http://example.test:8080/?q=a/b/", "example.test.html" },
+	};
+	for (int i = 0; i < 4; i++) {
+		web_open(&web, folders[i][0]);
+		web_page(&web, folders[i][0], "text/html", strdup("<p>x"), 4, 0);
+		data = web_saved(&web, &n, name, sizeof name);
+		CHECK(data && !strcmp(name, folders[i][1]), "%s is saved as %s: %s", folders[i][0], folders[i][1], name);
+	}
 	flags = key(48, DESK_MOD_META);
 	CHECK(!strcmp(web.url, "about:bookmarks") && strstr(all_text(&web.doc), "The Example"), "Command-B: the bookmarks");
 	int remove0 = -1;
@@ -2871,6 +2882,109 @@ static void test_downloads(void)
 	unsetenv("EXPEDITION_NOSANDBOX");
 }
 
+/* FTP (web_url.c, web_ftp.c, web.c): addresses, a server's listing as a
+ * page, and names typed without a scheme. */
+static void test_ftp(void)
+{
+	char out[WEB_URL_MAX];
+	int guessed = 1;
+	CHECK(web_url_scheme("FTP://a.test/") == WEB_FTP, "ftp: is a scheme of its own");
+	web_url_typed("ftp.example.org/pub", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "ftp://ftp.example.org/pub") && !guessed, "a name that begins with ftp. is FTP: %s", out);
+	web_url_typed("ftp://user:pw@a.test:2121/x y", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "ftp://user:pw@a.test:2121/x%20y"), "an ftp address typed whole: %s", out);
+	CHECK(!web_url_resolve("ftp://a.test/pub/mac/", "../../incoming/", out, sizeof out) && !strcmp(out, "ftp://a.test/incoming/"),
+	      "links resolve on an ftp page: %s", out);
+	CHECK(!web_url_resolve("ftp://a.test/pub/", "Disk%20Copy.sit", out, sizeof out) && !strcmp(out, "ftp://a.test/pub/Disk%20Copy.sit"),
+	      "a file in the folder: %s", out);
+
+	static const char unix_list[] =
+		"total 24\r\n"
+		"drwxr-xr-x    2 ftp      ftp          4096 Jan 01  2020 .\r\n"
+		"drwxr-xr-x    9 ftp      ftp          4096 Jan 01  2020 ..\r\n"
+		"drwxr-xr-x    2 ftp      ftp          4096 Mar 14 09:26 info-mac\r\n"
+		"-rw-r--r--    1 ftp      ftp        349184 Feb  3  1997 MacsBug 6.6.3.sit\r\n"
+		"-rw-r--r--    1 owner   2048 Dec 31 23:59 no-group.txt\r\n"
+		"lrwxrwxrwx    1 ftp      ftp            11 Jan 01  2020 latest -> info-mac/new\r\n"
+		"-rw-r--r--    1 ftp      ftp            12 Jan 01  2020 <b>\"bold\"</b>&x#y?z\r\n"
+		"-rw-r--r--    1 ftp      ftp      52428800 Jan 01  2020 big.img\r\n"
+		"a line the server meant for people <i>\r\n";
+	size_t n = 0;
+	char *page = web_ftp_page("ftp://a.test/pub/", unix_list, sizeof unix_list - 1, &n);
+	CHECK(page && n == strlen(page), "a listing makes a page");
+	if (page) {
+		CHECK(strstr(page, "<a href=\"info-mac/\">info-mac/</a>"), "a folder links to itself with a slash");
+		CHECK(strstr(page, "<a href=\"MacsBug%206.6.3.sit\">MacsBug 6.6.3.sit</a></td><td align=right>341 K</td><td>Feb 3 1997</td>"),
+		      "a file, its size and its date: %s", strstr(page, "MacsBug") ? strstr(page, "MacsBug") : page);
+		CHECK(strstr(page, "<a href=\"no-group.txt\">no-group.txt</a></td><td align=right>2 K"), "a line without a group");
+		CHECK(strstr(page, "<a href=\"latest\">latest</a>") && !strstr(page, "info-mac/new"), "a link by its own name only");
+		CHECK(strstr(page, "<a href=\"%3Cb%3E%22bold%22%3C%2Fb%3E%26x%23y%3Fz\">&lt;b>&quot;bold&quot;&lt;/b>&amp;x#y?z</a>"),
+		      "a name makes neither markup nor another address");
+		CHECK(strstr(page, ">50 MB<"), "large sizes in MB");
+		CHECK(strstr(page, "<td colspan=3>a line the server meant for people &lt;i></td>"), "a line in no form stays, as text");
+		CHECK(!strstr(page, "href=\".\"") && !strstr(page, "href=\"..\"") && !strstr(page, "total 24"), "no . or .. or total");
+		CHECK(strstr(page, "<a href=\"../\">Up to the folder above</a>") && strstr(page, "<title>Index of /pub/</title>"), "the way up, and a title");
+		free(page);
+	}
+	static const char dos_list[] =
+		"01-31-20  09:26AM       <DIR>          Mac Software\r\n"
+		"12-01-2019  11:05PM            1234 readme.txt\r\n";
+	page = web_ftp_page("ftp://b.test/", dos_list, sizeof dos_list - 1, &n);
+	CHECK(page && strstr(page, "<a href=\"Mac%20Software/\">Mac Software/</a>") &&
+	      strstr(page, "<a href=\"readme.txt\">readme.txt</a></td><td align=right>1 K</td><td>12-01-2019 11:05PM") &&
+	      !strstr(page, "Up to the folder above"), "a listing as DOS wrote it, at the top of the server");
+	free(page);
+	page = web_ftp_page("ftp://b.test/empty/", "total 0\n", 8, &n);
+	CHECK(page && strstr(page, "The folder is empty."), "an empty folder says so");
+	free(page);
+	page = web_ftp_page("ftp://b.test/u/", "-rw-r--r-- 1 a a 3 Jan 1 2020 caf\xc3\xa9\n", 37, &n);
+	CHECK(page && strstr(page, "charset=\"utf-8\"") && strstr(page, "caf%C3%A9"), "UTF-8 names are UTF-8");
+	free(page);
+	page = web_ftp_page("ftp://b.test/l/", "-rw-r--r-- 1 a a 3 Jan 1 2020 caf\xe9\n", 35, &n);
+	CHECK(page && strstr(page, "iso-8859-1") && strstr(page, "caf%E9"), "and the rest Latin-1");
+	free(page);
+	/* garbage of every length must not break it */
+	char junk[600];
+	for (int round = 0; round < 300; round++) {
+		size_t jn = (size_t)(rand() % (int)sizeof junk);
+		for (size_t i = 0; i < jn; i++) junk[i] = (char)(round & 1 ? "drwx- 0123456789 JanFeb:<>\n\r"[rand() % 27] : rand());
+		page = web_ftp_page("ftp://c.test/x/", junk, jn, &n);
+		CHECK(page && n == strlen(page), "a damaged listing, round %d", round);
+		free(page);
+	}
+
+	/* The view: the helper's listing is shown as a page of links. */
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_open(&web, "ftp://a.test/pub/");
+	CHECK(web.loading && !strcmp(web.req.url, "ftp://a.test/pub/"), "an ftp address is fetched");
+	web_page(&web, "ftp://a.test/pub/", WEB_FTP_LISTING, strdup(unix_list), sizeof unix_list - 1, 0);
+	/* (links as the page wrote them: web.c resolves them on its base) */
+	CHECK(!strcmp(web_title(&web), "Index of /pub/") && link_named("info-mac/") >= 0 &&
+	      link_named("MacsBug%206.6.3.sit") >= 0 && link_named("../") >= 0 && !strcmp(web.doc.base, "ftp://a.test/pub/"),
+	      "the folder's page: %s on %s", web_title(&web), web.doc.base);
+	CHECK(strstr(all_text(&web.doc), "MacsBug 6.6.3.sit") && strstr(all_text(&web.doc), "<b>\"bold\"</b>&x#y?z"),
+	      "its text, names as they are");
+	/* a page of the web that calls itself a listing is not made one */
+	web_open(&web, "http://a.test/fake");
+	web_page(&web, "http://a.test/fake", WEB_FTP_LISTING, strdup(unix_list), sizeof unix_list - 1, 0);
+	CHECK(link_named("info-mac/") < 0, "only an ftp address has its listing made a page");
+
+	/* Words that look like a name: searched for when there is no server. */
+	web_open(&web, "node.js");
+	CHECK(web.loading && !strcmp(web.req.url, "https://node.js/"), "a dotted word is tried as a name first: %s", web.req.url);
+	int flags = web_failed(&web, web.req.url, WEB_NO_SERVER "node.js could be found. Check the address and the network.");
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, WEB_SEARCH "?q=node.js"), "and searched for when there is no such server: %s", web.req.url);
+	web_open(&web, "example.org");
+	flags = web_failed(&web, web.req.url, "The server example.org did not answer.");
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://example.org/"), "a server that is there but silent: plain http next: %s", web.req.url);
+	flags = web_failed(&web, web.req.url, WEB_NO_SERVER "example.org could be found.");
+	CHECK(!(flags & WEB_GO) && !strcmp(web_title(&web), "Page not opened"), "a whole address is not searched for: %s", web_title(&web));
+	web_open(&web, "http://typo.test/");
+	flags = web_failed(&web, web.req.url, WEB_NO_SERVER "typo.test could be found.");
+	CHECK(!(flags & WEB_GO), "nor one typed with its scheme");
+}
+
 /* The order the application starts in (web_app.c): the window and its home
  * page first, then the confinement, and only then the bookmarks and the
  * reason Expedition is not confined, if there is one. */
@@ -2938,6 +3052,7 @@ int main(int argc, char **argv)
 	test_together(argv[2]);
 	test_start_order();
 	test_downloads();
+	test_ftp();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

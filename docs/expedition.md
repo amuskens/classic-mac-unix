@@ -21,8 +21,12 @@ or named after `deskweb` is the one file outside its own folders and
 `/usr/share/doc` that Expedition can read in that window, with the files
 beside it where [Local files](#local-files) says so. Type an address or
 some words in the address field and press Return. A name without `http://`
-is tried over HTTPS first and then over plain HTTP. Words that are not an
-address are searched for.
+is tried over HTTPS first and then over plain HTTP; a name that begins
+with `ftp.` (`ftp.example.org/pub`) is opened over FTP. Words that are not
+an address are searched for, and so is something that looks like a name
+but names no server (`node.js`): the search is the answer, not a page that
+says there is no such server. An address typed with its `http://` or
+`https://` is never searched for.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -86,6 +90,27 @@ Command-S saves what is in view, exactly as it came, in
 and write (see [Confinement](#confinement)). The file is
 named after the last part of its address, with `.html` added to a page
 without an ending and a number added if the name is taken.
+
+### FTP
+
+`ftp://` addresses open FTP servers, the way the Info-Mac and other
+archives of Mac software were reached. A folder is shown as a page: its
+folders and files in the order the server lists them, each with its size
+and date, and a link to the folder above. A file is downloaded (see
+Downloads below), or shown if it is a page, plain text or a picture
+Expedition can show. `ftp://ftp.example.org/pub` without the last `/`
+opens the folder `pub` when there is no file of that name.
+
+Expedition signs in as `anonymous`, as archives expect, unless the address
+gives a name and a password (`ftp://name:password@host/`). FTP sends both,
+and every file, as they are: anyone on the way can read them. There is no
+FTP over TLS. Connections are passive only (the server waits for
+Expedition, never the other way), which works through home routers; a
+server that answers only active connections cannot be used. A listing is
+read in the form Unix's `ls -l` writes and in the form Microsoft's servers
+write; a line in another form is shown as it is, without a link. Names in
+UTF-8 are shown as such, and other names as Latin-1. No cookies go to an
+FTP server, and a page on one cannot send a form.
 
 ### Downloads
 
@@ -479,6 +504,7 @@ almost all of its memory with it.
 | file | part |
 |---|---|
 | `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed; whether a reply is a download, and its name. |
+| `desktop/src/web_ftp.c` | An FTP server's listing of a folder, as a page of escaped links. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
 | `desktop/src/web_reader.c` | The tables the reader view and lean fetching go by: the names that mark furniture, the words of a page that asks for scripts, the addresses of counting pictures, which hosts are one site, FrogFind's reader. |
@@ -517,7 +543,10 @@ disposition attachment; filename=x   if it gave a Content-Disposition
 
 or `error TEXT` in place of all that, or with `-s` the line `moved URL`
 and an empty line for a redirect to another host, which it does not
-fetch. It follows only `http:` and `https:` redirects. Set
+fetch. It follows only `http:` and `https:` redirects. For an `ftp:`
+address the status is 200 and the type is `text/x-ftp-listing` for a
+folder (which `web_ftp.c` makes a page) and none for a file; a folder
+asked for without its `/` is fetched again with it. Set
 `EXPEDITION_FETCH` to use another program in its place; it must be a
 static program that lives with the helper's confinement and knows `-s`,
 or `EXPEDITION_NOSANDBOX=1` must be set too.
@@ -554,8 +583,8 @@ make no socket either. The starter is forked while there is nothing to
 inherit and takes requests from `deskweb` over a socket pair: an address,
 an Accept header, whether a form's body follows, which use of the cookie
 jar the fetch has ([Cookies](#cookies)), and the pipes for the body and
-the reply. It does not trust them. The address must begin with `http://`
-or `https://` and hold no control characters, the use of the jar must be
+the reply. It does not trust them. The address must begin with `http://`,
+`https://` or `ftp://` and hold no control characters, the use of the jar must be
 one of the three numbers the starter knows, and `deskweb` chooses neither
 the program that is run nor where the cookie jar is nor the helper's
 options nor the environment. A request names one of two slots, the page's
@@ -868,7 +897,7 @@ If a page takes over `deskweb` it can:
   ending when it is double-clicked (an archive is expanded, a disk image
   mounted, a `.macapp` shortcut followed), and Preview, Finder and the
   Macs that would open such a file are not confined like this;
-- ask the starter for any `http:` or `https:` address with any form body,
+- ask the starter for any `http:`, `https:` or `ftp:` address, with any form body for the first two,
   on the Internet and on the local network, and read the reply. That
   sends out anything it could read, and it carries the user's cookies:
   the page can act as the user on every site the user is signed in to.

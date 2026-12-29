@@ -4,8 +4,11 @@
  *
  *   expedition-fetch [-a ACCEPT] [-j COOKIE-JAR] [-p] [-s] URL
  *
- * Fetches one http or https address with libcurl and writes the reply to
- * standard output in the form web_fetch.c describes. With -p the body of
+ * Fetches one http, https or ftp address with libcurl and writes the reply
+ * to standard output in the form web_fetch.c describes. An FTP folder (an
+ * address that ends in '/', or one that is not a file) is answered with
+ * the server's listing of it, as the type WEB_FTP_LISTING (web.h), which
+ * deskweb makes into a page (web_ftp.c). With -p the body of
  * a POST is read from standard input (so that what a form holds is not on
  * a command line for others to read). With -s a redirection is followed
  * only while it stays with the host of URL: one that leads to another
@@ -37,7 +40,9 @@
 #include "web_local.h"
 
 static CURL *curl;
-static int head_sent, secure, stay;
+static int head_sent, secure, stay, ftp;
+/* the type the helper gives an FTP folder's listing: as WEB_FTP_LISTING */
+#define FTP_LISTING "text/x-ftp-listing"
 static char host[256];
 static int local_refused;	/* an address on this computer was asked for */
 
@@ -71,6 +76,14 @@ static void send_head(void)
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &url);
 	curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+	/* FTP has no status of HTTP's kind and no type: what failed has
+	 * failed before this, and a folder ends in '/' */
+	size_t un = url ? strcspn(url, "?#") : 0;
+	int folder = ftp && un && url[un - 1] == '/';
+	if (ftp) {
+		status = 200;
+		type = folder ? FTP_LISTING : NULL;
+	}
 	snprintf(num, sizeof num, "%ld", status);
 	line("status", num);
 	if (url) line("url", url);
@@ -78,12 +91,12 @@ static void send_head(void)
 	/* For a download (web_app.c): how much is coming, and the name and
 	 * the "attachment" a server gives a file. */
 	curl_off_t length = -1;
-	if (!curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) && length >= 0) {
+	if (!folder && !curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) && length >= 0) {
 		snprintf(num, sizeof num, "%lld", (long long)length);
 		line("length", num);
 	}
 	struct curl_header *disposition = NULL;
-	if (curl_easy_header(curl, "Content-Disposition", 0, CURLH_HEADER, -1, &disposition) == CURLHE_OK && disposition->value)
+	if (!ftp && curl_easy_header(curl, "Content-Disposition", 0, CURLH_HEADER, -1, &disposition) == CURLHE_OK && disposition->value)
 		line("disposition", disposition->value);
 	out("\n", 1);
 	head_sent = 1;
@@ -192,7 +205,7 @@ static void fail(CURLcode code, const char *detail)
 	}
 	switch (code) {
 	case CURLE_COULDNT_RESOLVE_HOST:
-		snprintf(why, sizeof why, "No server named %s could be found. Check the address and the network.", host);
+		snprintf(why, sizeof why, WEB_NO_SERVER "%s could be found. Check the address and the network.", host);
 		break;
 	case CURLE_COULDNT_CONNECT:
 		snprintf(why, sizeof why, "The server %s did not answer.", host);
@@ -211,7 +224,16 @@ static void fail(CURLcode code, const char *detail)
 		snprintf(why, sizeof why, "The server %s sends the reader round in a circle.", host);
 		break;
 	case CURLE_UNSUPPORTED_PROTOCOL:
-		snprintf(why, sizeof why, "Expedition opens only http:// and https:// addresses on the network.");
+		snprintf(why, sizeof why, "Expedition opens only http://, https:// and ftp:// addresses on the network.");
+		break;
+	case CURLE_LOGIN_DENIED:
+		snprintf(why, sizeof why, "The FTP server %s did not take the name and password (\"anonymous\" when the address gives none).", host);
+		break;
+	case CURLE_REMOTE_ACCESS_DENIED:
+		snprintf(why, sizeof why, "The FTP server %s does not let anyone in there.", host);
+		break;
+	case CURLE_REMOTE_FILE_NOT_FOUND:
+		snprintf(why, sizeof why, "There is no file or folder of that name on %s.", host);
 		break;
 	default:
 		snprintf(why, sizeof why, "%s", detail);
@@ -503,11 +525,13 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	const char *url = argv[optind];
-	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) {
+	if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8) && strncmp(url, "ftp://", 6)) {
 		fail(CURLE_UNSUPPORTED_PROTOCOL, "");
 		return 1;
 	}
 	secure = !strncmp(url, "https://", 8);
+	ftp = !strncmp(url, "ftp://", 6);
+	if (ftp && (post || stay)) return 2;	/* deskweb asks neither: pages and their parts are http */
 	host_of(url, host, sizeof host);
 	if (post) {
 		size_t cap = 0;
@@ -535,7 +559,9 @@ int main(int argc, char **argv)
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Macintosh; Linux m68k) Expedition/1.0");
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, stay ? 0L : 1L);
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+	/* FTP in passive mode only (libcurl's default): the helper may make
+	 * connections, not take them */
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https,ftp");
 	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -566,6 +592,16 @@ int main(int argc, char **argv)
 		/* With -s the redirections are followed here, one at a time,
 		 * and only to the host that was asked for. */
 		const char *to = code == CURLE_OK ? moved_to() : NULL;
+		/* ftp://host/pub is the folder pub when there is no file pub */
+		if (ftp && !head_sent && !next && (code == CURLE_REMOTE_FILE_NOT_FOUND || code == CURLE_FTP_COULDNT_RETR_FILE)) {
+			size_t un = strcspn(url, "?#");
+			if (un && url[un - 1] != '/' && (next = malloc(un + 2))) {
+				memcpy(next, url, un);
+				memcpy(next + un, "/", 2);
+				curl_easy_setopt(curl, CURLOPT_URL, next);
+				continue;
+			}
+		}
 		if (!to) break;
 		if (!same_host(to)) {
 			if (strncmp(to, "http://", 7) && strncmp(to, "https://", 8)) code = CURLE_UNSUPPORTED_PROTOCOL;

@@ -26,6 +26,7 @@ int web_url_scheme(const char *url)
 	if (n == 6 && !strncasecmp(url, "https:", 6)) return WEB_HTTPS;
 	if (n == 5 && !strncasecmp(url, "file:", 5)) return WEB_FILE;
 	if (n == 6 && !strncasecmp(url, "about:", 6)) return WEB_ABOUT;
+	if (n == 4 && !strncasecmp(url, "ftp:", 4)) return WEB_FTP;
 	return WEB_SCHEME_OTHER;
 }
 
@@ -113,7 +114,7 @@ int web_url_resolve(const char *base, const char *ref, char *out, size_t size)
 		int kind = web_url_scheme(ref);
 		for (size_t i = 0; i < sl; i++) put(&o, tolower((unsigned char)ref[i]));
 		rest = ref + sl;
-		if (kind == WEB_HTTP || kind == WEB_HTTPS || kind == WEB_FILE) {
+		if (kind == WEB_HTTP || kind == WEB_HTTPS || kind == WEB_FILE || kind == WEB_FTP) {
 			/* "http:page" and "http:/page" are written by nobody on purpose */
 			if (strncmp(rest, "//", 2)) return -1;
 			hier = 1;
@@ -122,7 +123,7 @@ int web_url_resolve(const char *base, const char *ref, char *out, size_t size)
 		if (!base) return -1;
 		size_t bs = scheme_len(base);
 		int kind = web_url_scheme(base);
-		if (kind != WEB_HTTP && kind != WEB_HTTPS && kind != WEB_FILE) {
+		if (kind != WEB_HTTP && kind != WEB_HTTPS && kind != WEB_FILE && kind != WEB_FTP) {
 			/* about: pages: only a whole address or a #place leads on */
 			if (rn && ref[0] == '#') {
 				put_n(&o, base, strcspn(base, "#"));
@@ -290,9 +291,11 @@ void web_url_typed(const char *typed, char *out, size_t size, int *guessed)
 	int name = !strchr(t, ' ') && host && kind == WEB_SCHEME_NONE &&
 		   (memchr(t, '.', host) || memchr(t, ':', host) || (host == 9 && !strncasecmp(t, "localhost", 9)));
 	if (name && t[0] != '.' && t[host - 1] != '.') {
-		snprintf(u, sizeof u, "https://%s", t);
+		/* ftp.example.org is an FTP server, as old browsers took it */
+		int ftp = !strncasecmp(t, "ftp.", 4);
+		snprintf(u, sizeof u, "%s://%s", ftp ? "ftp" : "https", t);
 		if (!web_url_resolve(NULL, u, out, size)) {
-			if (guessed) *guessed = 1;
+			if (guessed && !ftp) *guessed = 1;
 			return;
 		}
 	}

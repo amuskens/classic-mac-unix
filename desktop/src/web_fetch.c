@@ -161,7 +161,7 @@ int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *
 	if (strlen(url) >= sizeof f->url) return fail(f, "The address is too long.");
 	int scheme = web_url_scheme(url);
 	if (scheme == WEB_FILE) return read_file(f, url);
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS) return fail(f, "Expedition cannot open this kind of address.");
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FTP) return fail(f, "Expedition cannot open this kind of address.");
 	size_t post_n = post ? strlen(post) : 0;
 	if (post_n > 60000) return fail(f, "The form holds more than Expedition can send.");
 	/* Not confined when it should be: nothing from the network is read. */
