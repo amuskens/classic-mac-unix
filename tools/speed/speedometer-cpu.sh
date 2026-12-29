@@ -36,7 +36,7 @@ snap() {
 		grep -E "^(switch_mm|flush_mm|page|kflush_line|kflush_page) " /proc/m68k_atc
 		grep -E "timer|ESP|ADB" /proc/interrupts
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
-		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) >/dev/null 2>&1 &'
+		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
 }
 mkdir -p "$out"
 i=0

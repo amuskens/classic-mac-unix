@@ -910,6 +910,59 @@ an old one it warns in the log: each test then runs the whole quick
 table, up to 240 seconds with the processes paused, and makes a file
 beside the log.
 
+### Toward a Centris 610 (29 December 2026)
+
+Goal: Speedometer 4.02 CPU at 0.80 (the Centris 610's record) or better
+with the Mac's window visible. One Quadra 610 (48 MB, 640x480x8 on the
+built-in video), Speedometer alone in a 6 MB MacBox, CPU test only,
+driven over desk's RFB socket by `tools/speed/speedometer-cpu.sh` with
+scores read exactly by `score-read.py`. Medians of 5 visible and 3
+minimised runs; runs sat within about ±1% of their median, with an odd
+low run (0.688) now and then.
+
+| Build | Visible | Minimised |
+|---|---|---|
+| Card from 38f975c with PR #177 (start) | 0.735 | 0.773 |
+| desk: quiet a busy front Mac 0.7 s after input, not 2 s | 0.743 | 0.779 |
+| macbox: busy state from the Mac thread's EmulOps too | 0.745 | 0.775 |
+| kernel `macbox_tt=16M@0`: the whole Mac under the TT window | 0.747 | 0.775 |
+| desk: quiet polls held 1.5 s after an idle point | 0.749 | 0.777 |
+
+The TT window (patches 0185 and 0186) ran on the real Quadra for the
+first time: the kernel moved to physical 16 MB, `macbox_tt_owned 1`,
+"Mac RAM 0-14 MB (all of it ...) without ATC misses", and it worked, but
+it did not change the CPU score. ATC misses are not what holds this test
+back. The card was put back on its own kernel afterwards.
+
+Where the time goes during the test, from `tsamp` (`TS=`, 0.5 s
+samples, about 1% of the processor):
+
+* Minimised, macbox has 95 to 98% of the processor while the test
+  computes, desk about 1%, bluescsi-wifi under 1%, idle 0 to 3% at the
+  ends. In steady computation the Mac thread runs about 97% in user mode
+  (`MacBoxSamples`: kernel trap assembly 1 to 2%), yet it scores 0.775
+  against the Quadra 605's 1.0. What is left is inside the Mac thread:
+  the guess is the 2,100 A-line traps a second, each a kernel round trip
+  that also evicts part of the 4 KB caches. A native Mac OS run of the
+  same test on this Quadra would show how far 1.0 really is.
+* Visible, desk takes 12 to 13% during the test, in bursts of 30 to 45%
+  when Speedometer reaches an idle point to redraw its counter (about
+  every 1 to 2 s) and desk returns to its interactive polls; between them
+  it is near 0. The busy notice from macbox came 0.5 to 1.5 s after the
+  last idle point (the tick thread looked once a second), so the first
+  quiet interval started late.
+* Not the cause: the FSAVE/FRESTORE pair at 265 a second is taken by the
+  kernel's fast path (only about 6 privileged instructions a second reach
+  macbox as SIGILL), and bluescsi-wifi's slow back-off after SSH traffic
+  (waiting 25 s after the last SSH exec before Return changed nothing).
+
+Measuring lessons: every SSH exec costs the Quadra seconds of processor
+(the snapshots run outside the timed part); a busybox shell loop that
+reads `/proc` is far too heavy (it reads a byte per system call, and
+`/proc/stat` is rebuilt for each); reading every `/proc/PID/status`
+takes over a second. A sampler or a second SSH exec just before Return
+cost 5 to 40% of a run.
+
 ### Quiet host
 
 The Linux services that wake on a timer while a Mac computes. Each wake
