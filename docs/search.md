@@ -74,6 +74,18 @@ lock on `~/.cache/finder/indexer.pid`, which also holds its process ID.
 the idle I/O class (`ioprio_set`), so it only gets the CPU and the disk
 when nothing else wants them, including a MacBox.
 
+That is not enough on a 68030 Mac with an NCR 5380 (IIcx, SE/30, Duo).
+The kernel has no preemption and no I/O scheduler, so the idle I/O class
+does nothing. Each read is driven by the CPU in the SCSI worker
+(`kworker/...-ncr5380_0`), which runs at normal priority and busy-waits
+for the BlueSCSI to answer. The desktop's own page faults wait behind
+those reads. So while desk shows its [input hint](desktop.md#input-hint),
+`/run/desk/input`, the indexer reads no folders. It looks for the file
+before each folder and every 250 ms while it waits. Events from inotify
+are still collected and are read once the hint has gone, 2 s after the
+last key or mouse movement. Someone who keeps the mouse moving holds the
+crawl back for as long as that lasts.
+
 **What it indexes.** Home, `/etc/macbox/apps` (the application profiles),
 and local volumes mounted under `/Volumes`, `/media` or `/mnt`. It never
 indexes `/proc`, `/sys`, `/dev`, network shares (CIFS, SMB, NFS, FUSE,

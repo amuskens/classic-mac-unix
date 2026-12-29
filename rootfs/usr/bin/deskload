@@ -1,0 +1,81 @@
+#!/bin/sh
+# deskload: who takes the CPU over N seconds, and how late the pointer
+# was (docs/desktop.md, "Input hint"). Counts every thread, kernel
+# workers included (the NCR 5380's "kworker/...-ncr5380_0" does the SCSI
+# work of the indexer and of BlueSCSI Wi-Fi), the interrupts, the
+# desktop server's major page faults and, as root, desk's own pointer
+# delay (the "mouse queue" of deskstat -u).
+#   deskload [SECONDS]   default 20. Move the mouse during the run to
+#                        measure the pointer, or leave it to measure idle.
+seconds=${1:-20}
+case "$seconds" in ''|0*|*[!0-9]*) echo "usage: deskload [SECONDS]" >&2; exit 2;; esac
+tmp=$(mktemp -d /tmp/deskload.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT INT TERM
+server= # the desk whose parent is not a desk
+for d in /proc/[0-9]*; do
+    [ "$(cat "$d/comm" 2>/dev/null)" = desk ] || continue
+    ppid=$(cut -d' ' -f4 "$d/stat" 2>/dev/null)
+    [ "$(cat "/proc/$ppid/comm" 2>/dev/null)" = desk ] || { server=${d#/proc/}; break; }
+done
+mouse() { # the server's cumulative pointer delay, if it can be asked
+    [ -n "$server" ] && [ -r /run/desk/desk.log ] && kill -USR1 "$server" 2>/dev/null || return 0
+    sleep 1
+    awk '/stats:/ { m = "" } /  mouse queue:/ { m = $0 } /  input hint:/ { h = $0 } END { print m; print h }' /run/desk/desk.log
+}
+snap() { # $1: file. Lines: "task TID TICKS MAJFLT COMM" for every thread
+    # One cat for all threads: a process per thread would cost seconds.
+    cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null | awk '{
+        c = index($0, "("); e = 0
+        for (i = length($0); i > 0; i--) if (substr($0, i, 1) == ")") { e = i; break }
+        if (!c || !e) next
+        comm = substr($0, c + 1, e - c - 1); gsub(/ /, "_", comm)
+        n = split(substr($0, e + 2), f, " ")
+        # f[1] state, f[10] majflt, f[12] utime, f[13] stime
+        print "task", $1, f[12] + f[13], f[10], comm
+    }' > "$1"
+    head -1 /proc/stat >> "$1"
+    awk '/:/ { n = $1; sub(/:$/, "", n); print "irq", n, $2, $NF }' /proc/interrupts >> "$1"
+}
+mouse > "$tmp/m0"
+snap "$tmp/s0"
+sleep "$seconds"
+snap "$tmp/s1"
+mouse > "$tmp/m1"
+echo "deskload: ${seconds} s, $(cut -d' ' -f1 /proc/uptime) s after boot"
+awk -v secs="$seconds" '
+FNR == 1 { file++ }
+$1 == "cpu" { for (i = 2; i <= 9; i++) cpu[file, i] = $i }
+$1 == "task" { tid = $2; ticks[file, tid] = $3; maj[file, tid] = $4; name[tid] = $5 }
+$1 == "irq" { irq[file, $2] = $3; iname[$2] = $4 }
+END {
+    split("user nice system idle iowait irq softirq steal", label, " ")
+    for (i = 2; i <= 9; i++) { d[i] = cpu[2, i] - cpu[1, i]; total += d[i] }
+    if (total <= 0) total = 1
+    line = "CPU:"
+    for (i = 2; i <= 9; i++) if (d[i] || i <= 5) line = line sprintf(" %s %.1f%%", label[i - 1], 100 * d[i] / total)
+    print line " (" total " ticks)"
+    line = "interrupts/s:"
+    for (k in iname) { n = irq[2, k] - irq[1, k]; if (n > 0) line = line sprintf(" %s %.1f", iname[k], n / secs) }
+    print line
+    print "  TID  CPU%  TICKS MAJFLT THREAD"
+    for (tid in name) {
+        if (!((2, tid) in ticks)) continue
+        t = ticks[2, tid] - ((1, tid) in ticks ? ticks[1, tid] : 0)
+        m = maj[2, tid] - ((1, tid) in maj ? maj[1, tid] : 0)
+        if (t > 0 || m > 0) printf "%5d %5.1f %6d %6d %s\n", tid, 100 * t / total, t, m, name[tid]
+    }
+}' "$tmp/s0" "$tmp/s1" | {
+    # the header lines first, then the threads by CPU time
+    IFS= read -r a; echo "$a"; IFS= read -r b; echo "$b"; IFS= read -r c; echo "$c"
+    sort -k3,3nr | head -15
+}
+if [ -s "$tmp/m1" ]; then
+    echo "pointer before: $(sed -n 1p "$tmp/m0")"
+    echo "pointer after:  $(sed -n 1p "$tmp/m1")"
+    sed -n 2p "$tmp/m1" | grep . | sed 's/^ */desk: /'
+else
+    echo "pointer: run as root for desk's mouse queue (deskstat -u)"
+fi
+printf 'input hint: %s; SCSI poll yield: %s\n' "$([ -e /run/desk/input ] && echo shown || echo off)" \
+    "$(cat /sys/module/mac_scsi/parameters/poll_yield 2>/dev/null || echo 'not in this kernel')"
+grep -E '^(MemFree|MemAvailable):' /proc/meminfo | tr -s ' ' | tr '\n' ' '; echo

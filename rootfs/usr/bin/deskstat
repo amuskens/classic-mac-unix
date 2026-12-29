@@ -96,5 +96,5 @@ if [ "$opt" = -u ] && [ -n "$server" ]; then
     kill -USR1 $server
     sleep 1
     # the last stats block only
-    awk '/stats:/ { n = 0 } { l[n++] = $0 } END { for (i = 0; i < n; i++) print l[i] }' /run/desk/desk.log | grep -E 'stats:|  mouse queue:|  window |  client '
+    awk '/stats:/ { n = 0 } { l[n++] = $0 } END { for (i = 0; i < n; i++) print l[i] }' /run/desk/desk.log | grep -E 'stats:|  mouse queue:|  input hint:|  window |  client '
 fi

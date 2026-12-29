@@ -603,6 +603,16 @@ quiet second can lose up to 500 broadcast frames, once, before the rate
 rule catches up (100 without the hint). When the Mac is no longer in
 front the normal ceiling applies at the next check.
 
+desk's input hint, `/run/desk/input`, has the same effect on idle reads
+while someone types or moves the mouse, and for 2 s after
+([desktop](desktop.md#input-hint)). The driver looks for it before each
+read, since a burst of input is shorter than the 3 s between status
+reads. A spare on standby is read every 10 s meanwhile; its status is
+still read every 3 s. On an NCR 5380 Mac (IIcx, Duo) each
+read is a SCSI command driven by the CPU, and fewer reads leave the
+processor and the bus to the desktop while it follows the pointer.
+`BLUESCSI_WIFI_QUIET_MS=0` ignores both hints.
+
 `tools/speed/wifi-poll-test.c` checks the policy on the build host, and
 `tools/nettest/bluescsi-test.py` passes with it in QEMU against the mock
 adapter (29 checks, among them the ARP round trip and DHCP after
