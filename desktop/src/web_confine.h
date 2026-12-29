@@ -55,12 +55,13 @@ const char *web_confine_notice(void);
  * are read. */
 enum { WEB_SLOT_PAGE, WEB_SLOT_DOWNLOAD, WEB_SLOTS };
 /* Start the helper for one address through the starter, in slot: out
- * becomes its standard output and in, if not -1, its standard input (-p).
+ * becomes its standard output and in, if not -1, its standard input, with
+ * a name and a password first if auth (-u) and a form's body if post (-p).
  * cookies is one of WEB_NO_COOKIES, WEB_COOKIES and WEB_COOKIES_HOST
  * (web.h): the starter turns it into the helper's -j and -s itself, with
  * the jar it was given at the start. The helper that was in that slot
  * before is ended. 0 or -1. */
-int web_launch(int slot, const char *url, const char *accept, int cookies, int in, int out);
+int web_launch(int slot, const char *url, const char *accept, int cookies, int post, int auth, int in, int out);
 /* Wait for the helper in slot, ending it first if kill_it. Its wait
  * status, or -1. */
 int web_launch_reap(int slot, int kill_it);

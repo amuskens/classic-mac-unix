@@ -426,8 +426,9 @@ static void stop_fetch(void)
 static int start_part(int kind, const char *url)
 {
 	int own = web_wants_cookies(&web, url);
+	/* a name and a password given for the server go with its pictures too */
 	if (web_fetch_start(&fetch, url, NULL, kind == SHEET ? "text/css,*/*;q=0.1" : "image/png,image/jpeg,image/gif,image/bmp;q=0.8,*/*;q=0.1",
-			    (size_t)web.budget / (kind == SHEET ? 8 : 4), own ? WEB_COOKIES_HOST : WEB_NO_COOKIES))
+			    (size_t)web.budget / (kind == SHEET ? 8 : 4), own ? WEB_COOKIES_HOST : WEB_NO_COOKIES, web_login_for(&web, url)))
 		return -1;
 	what = kind;
 	return 0;
@@ -446,6 +447,14 @@ static int deliver(void)
 	snprintf(type, sizeof type, "%s", fetch.type);
 	snprintf(why, sizeof why, "%s", fetch.error);
 	int status = fetch.status, partial = fetch.truncated;
+	if (was == PAGE && status == 401 && fetch.realm[0] && !web.req.source && !why[0]) {
+		/* the server asks for a name and a password: Expedition's own
+		 * page asks the user, for the server the reply came from */
+		char realm[sizeof fetch.realm];
+		snprintf(realm, sizeof realm, "%s", fetch.realm);
+		web_fetch_stop(&fetch);
+		return flags | web_login_asked(&web, url, realm);
+	}
 	if (was == PAGE && fetch.head && dl_wanted(&fetch)) {
 		/* all of a file to keep came at once */
 		dl_begin(&fetch);
@@ -483,7 +492,8 @@ static int start_page(void)
 {
 	stop_fetch();
 	want_images = 0;
-	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2, WEB_COOKIES)) return web_failed(&web, web.req.url, fetch.error);
+	if (web_fetch_start(&fetch, web.req.url, web.req.post, NULL, (size_t)web.budget / 2, WEB_COOKIES, web_login_for(&web, web.req.url)))
+		return web_failed(&web, web.req.url, fetch.error);
 	fetch.sniff = !web.req.source;
 	what = PAGE;
 	if (fetch.done) return deliver();	/* a file: it is all here */

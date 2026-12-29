@@ -630,10 +630,12 @@ const char *web_home_notice;
 /* Expedition's own pages: about:home (the home page with the bookmarks),
  * about:bookmarks, about:blank. */
 static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep);
+static int signin_page(Web *w);
 static int about(Web *w, const char *url)
 {
 	int flags = 0;
 	if (!strcmp(url, "about:blank")) return show(w, url, "text/html", strdup(""), 0, 1);
+	if (!strcmp(url, "about:signin") && w->ask.url[0]) return signin_page(w);
 	PageText b;
 	if (!strncmp(url, "about:bookmarks", 15)) {
 		int i;
@@ -1105,6 +1107,126 @@ int web_wants_cookies(const Web *w, const char *url)
 	return web_same_site(url, w->url);
 }
 
+/* ------------------------------------------------------------ signing in */
+
+/* scheme://host:port of an http or https address, in small letters,
+ * without a name and password in it; 0, or -1 for another address. */
+static int origin_of(const char *url, char *out, size_t size)
+{
+	int scheme = web_url_scheme(url);
+	if ((scheme != WEB_HTTP && scheme != WEB_HTTPS) || size < 16) return -1;
+	const char *h = strstr(url, "://") + 3;
+	size_t hn = strcspn(h, "/?#");
+	const char *at = memchr(h, '@', hn);
+	if (at) {
+		hn -= (size_t)(at + 1 - h);
+		h = at + 1;
+	}
+	int n = snprintf(out, size, "%s://", scheme == WEB_HTTPS ? "https" : "http");
+	for (size_t i = 0; i < hn && (size_t)n + 1 < size; i++) out[n++] = (char)tolower((unsigned char)h[i]);
+	out[n] = 0;
+	return hn && (size_t)n + 1 < size ? 0 : -1;
+}
+
+const char *web_login_for(const Web *w, const char *url)
+{
+	char origin[256];
+	if (origin_of(url, origin, sizeof origin)) return NULL;
+	for (int i = 0; i < WEB_LOGINS; i++)
+		if (w->logins[i].cred[0] && !strcmp(w->logins[i].origin, origin)) return w->logins[i].cred;
+	return NULL;
+}
+
+/* MacRoman as UTF-8, without a line end: what a field holds, as sent. */
+static size_t utf8_of(const char *text, char *out, size_t size)
+{
+	size_t k = 0;
+	for (const unsigned char *p = (const unsigned char *)text; *p && k + 4 < size; p++) {
+		unsigned c = doc_unicode(*p);
+		if (c == '\n' || c == '\r') continue;
+		if (c < 0x80) out[k++] = (char)c;
+		else if (c < 0x800) {
+			out[k++] = (char)(0xc0 | c >> 6);
+			out[k++] = (char)(0x80 | (c & 63));
+		} else {
+			out[k++] = (char)(0xe0 | c >> 12);
+			out[k++] = (char)(0x80 | (c >> 6 & 63));
+			out[k++] = (char)(0x80 | (c & 63));
+		}
+	}
+	out[k] = 0;
+	return k;
+}
+
+static void login_keep(Web *w, const char *url, const char *user, const char *pass)
+{
+	char origin[256], u[256], p[256];
+	if (origin_of(url, origin, sizeof origin)) return;
+	int slot = -1;
+	for (int i = 0; i < WEB_LOGINS && slot < 0; i++)
+		if (!strcmp(w->logins[i].origin, origin)) slot = i;
+	if (slot < 0) {
+		slot = w->login_next;
+		w->login_next = (w->login_next + 1) % WEB_LOGINS;
+	}
+	utf8_of(user, u, sizeof u);
+	utf8_of(pass, p, sizeof p);
+	snprintf(w->logins[slot].origin, sizeof w->logins[slot].origin, "%s", origin);
+	snprintf(w->logins[slot].cred, sizeof w->logins[slot].cred, "%s\n%s\n", u, p);
+}
+
+/* about:signin, of Expedition's own: a page from the network cannot make
+ * it, and its form is read here (submit), never sent anywhere. */
+static int signin_page(Web *w)
+{
+	char host[300], realm[sizeof w->ask.realm * 5], h[sizeof host * 5];
+	const char *u = strstr(w->ask.url, "://");
+	u = u ? u + 3 : w->ask.url;
+	size_t hn = strcspn(u, "/?#");
+	const char *at = memchr(u, '@', hn);
+	if (at) {
+		hn -= (size_t)(at + 1 - u);
+		u = at + 1;
+	}
+	snprintf(host, sizeof host, "%.*s", (int)(hn < sizeof host ? hn : sizeof host - 1), u);
+	html_text(h, sizeof h, host);
+	html_text(realm, sizeof realm, w->ask.realm);
+	PageText b;
+	page_start(&b);
+	page_add(&b, "<title>Sign in to %s</title><h2>Sign in to %s</h2>", h, h);
+	page_add(&b, "<p>The server asks for a name and a password for \"%s\".</p>", realm);
+	if (w->ask.failed) page_add(&b, "<p><b>It did not take the name and password that were sent.</b></p>");
+	if (web_url_scheme(w->ask.url) != WEB_HTTPS)
+		page_add(&b, "<p><b>The connection is not secure: anyone on the way can read the name and password.</b></p>");
+	page_add(&b, "<form action=\"about:signin\"><p>Name: <input name=\"user\" size=\"24\"></p>"
+		     "<p>Password: <input type=\"password\" name=\"pass\" size=\"24\"></p>"
+		     "<p><input type=\"submit\" value=\"Sign In\"></p></form>"
+		     "<p>Expedition keeps them until it quits, for this server only.</p>");
+	if (!b.p) return 0;
+	return show(w, "about:signin", "text/html", b.p, b.n, 1);
+}
+
+int web_login_asked(Web *w, const char *url, const char *realm)
+{
+	w->req.source = 0;
+	w->loading = 0;
+	free(w->req.post);
+	w->req.post = NULL;
+	w->ask.failed = web_login_for(w, url) != NULL;
+	snprintf(w->ask.url, sizeof w->ask.url, "%s", url);
+	snprintf(w->ask.realm, sizeof w->ask.realm, "%s", realm);
+	int flags = signin_page(w);
+	/* the name field has the keys */
+	for (int i = 0; i < w->doc.n_controls; i++)
+		if (w->doc.controls[i].type == WC_TEXT) {
+			w->focus = 1 + i;
+			w->caret = 0;
+			break;
+		}
+	web_set_status(w, "");
+	return flags | WEB_REDRAW | WEB_TITLE;
+}
+
 int web_next_image(Web *w, char *url, size_t size)
 {
 	if (!w->show_images || w->loading || w->sheet_next < w->doc.n_need) return -1;
@@ -1468,6 +1590,20 @@ const char *web_saved(Web *w, size_t *n, char *name, size_t size)
 static int submit(Web *w, int form, int by)
 {
 	char url[WEB_URL_MAX], *post = NULL;
+	/* the sign-in page: kept here, and the address asked for again */
+	if (!strcmp(w->url, "about:signin") && w->ask.url[0]) {
+		const char *user = "", *pass = "";
+		for (int i = 0; i < w->doc.n_controls; i++) {
+			const WebControl *c = &w->doc.controls[i];
+			if (c->form != form || !c->edit) continue;
+			if (!strcmp(web_str(&w->doc, c->name), "user")) user = c->edit;
+			else if (!strcmp(web_str(&w->doc, c->name), "pass")) pass = c->edit;
+		}
+		login_keep(w, w->ask.url, user, pass);
+		snprintf(url, sizeof url, "%s", w->ask.url);
+		w->refreshes = 0;
+		return go(w, url, NULL, w->hist_at, 0);
+	}
 	if (web_form_submit(&w->doc, form, by, url, sizeof url, &post)) {
 		web_set_status(w, "This form cannot be sent.");
 		return WEB_REDRAW;
@@ -1586,6 +1722,20 @@ static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *da
 		if (w->doc.controls[w->focus - 1].form >= 0) return submit(w, w->doc.controls[w->focus - 1].form, -1);
 		return 0;
 	case KEY_TAB:
+		/* the page's next field, or the one before with Shift; past the
+		 * last (or the first), the address field, as before */
+		if (w->focus > 0) {
+			int back = (e->mods & DESK_MOD_SHIFT) != 0, next = 0;
+			for (int i = w->focus - 1 + (back ? -1 : 1); i >= 0 && i < w->doc.n_controls; i += back ? -1 : 1)
+				if (w->doc.controls[i].edit) {
+					next = i + 1;
+					break;
+				}
+			if (next) {
+				focus_field(w, next, 1);
+				return WEB_REDRAW;
+			}
+		}
 		w->focus = 0;
 		return WEB_REDRAW;
 	case KEY_BACKSPACE:
