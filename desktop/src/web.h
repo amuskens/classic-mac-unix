@@ -32,14 +32,16 @@
 
 /* ------------------------------------------------- addresses (web_url.c) */
 
-enum { WEB_SCHEME_NONE, WEB_HTTP, WEB_HTTPS, WEB_FILE, WEB_ABOUT, WEB_SCHEME_OTHER };
+enum { WEB_SCHEME_NONE, WEB_HTTP, WEB_HTTPS, WEB_FILE, WEB_ABOUT, WEB_FTP, WEB_SCHEME_OTHER };
 int web_url_scheme(const char *url);
 /* The address `ref` on a page at `base`, complete and escaped. base may be
  * NULL for an address that must stand alone. 0, or -1 if there is none. */
 int web_url_resolve(const char *base, const char *ref, char *out, size_t size);
 /* What was typed in the address field as an address: a name gets
  * https:// (*guessed is then 1: plain http is worth a try if that
- * fails), a path file://, and anything else becomes a search. */
+ * fails, and a search if there is no server of that name), a name that
+ * begins with "ftp." ftp://, a path file://, and anything else becomes a
+ * search. */
 void web_url_typed(const char *typed, char *out, size_t size, int *guessed);
 /* MacRoman text as a form submits it: UTF-8, percent-escaped, + for a
  * blank. Returns the length, without the NUL it always writes. */
@@ -52,6 +54,25 @@ int web_url_file(const char *path, char *out, size_t size);
 const char *web_url_fragment(const char *url);
 /* 1 if a and b name the same page (they differ at most after #). */
 int web_url_same_page(const char *a, const char *b);
+/* Is a reply a file to keep rather than a page to show? 1 if its
+ * Content-Disposition says "attachment", or it is of a kind Expedition
+ * cannot show (web_content_kind 0); body is its first n bytes. */
+int web_download_wanted(const char *type, const char *disposition, const char *body, size_t n, const char *url);
+/* The name to keep a download under: the file name the server gives
+ * (filename*= before filename=), else the last part of the address, else
+ * its host; in letters a file name may have, at most 63 bytes, no leading
+ * dot. Always a name, "download" at worst. */
+void web_download_name(const char *url, const char *disposition, char *name, size_t size);
+
+/* ------------------------------------------- FTP folders (web_ftp.c) */
+
+/* The type the helper gives what an FTP server lists of a folder. */
+#define WEB_FTP_LISTING "text/x-ftp-listing"
+/* No folder's page is made larger than this. */
+#define WEB_FTP_PAGE_MAX (2u << 20)
+/* The listing of the folder at url (n bytes) as a page of links: malloc,
+ * *out_n its length; NULL if there is no memory for it. */
+char *web_ftp_page(const char *url, const char *list, size_t n, size_t *out_n);
 
 /* ------------------------------------------------ the page (web_html.c) */
 
@@ -83,6 +104,7 @@ typedef struct {
 	int32_t ref;		/* WI_IMAGE, WI_CONTROL: which one */
 } WebItem;
 
+enum { WEB_LOGINS = 4 };	/* servers whose names and passwords are kept at once */
 enum { WEB_INDENT = 4, WEB_MARGIN = 8 };
 
 /* How light a palette entry is, 0 to 255. */
@@ -313,8 +335,24 @@ typedef struct {
 	char find[64];		/* the field shown in place of the address while focus is -2 */
 	/* bookmarks: lines of "address<Tab>title" */
 	char *bookmarks;
+	/* Names and passwords given on the sign-in page, for this run only:
+	 * "basic\nname\npassword\n" (or "digest\n...", the way the server
+	 * asked) for each server (scheme://host:port). */
+	struct {
+		char origin[256];
+		char cred[530];
+	} logins[WEB_LOGINS];
+	int login_next;
+	/* The sign-in page in view asks for this address's server. */
+	struct {
+		char url[WEB_URL_MAX];
+		char realm[200];
+		int digest;	/* it asked for HTTP Digest, not Basic */
+		int failed;	/* a name and a password were sent and not taken */
+	} ask;
 	/* loading */
 	int loading;
+	int downloading;	/* the application has a download under way: Command-. stops it */
 	int refreshes;		/* <meta refresh> followed in a row */
 	char status[200];
 	/* What web_event asks the application to fetch (WEB_GO). */
@@ -323,6 +361,7 @@ typedef struct {
 		char *post;	/* to free, or NULL */
 		int at;		/* the history entry it fills, or -1 for a new one */
 		int guessed;	/* https was assumed: try http if it fails */
+		char typed[256];	/* what was typed, when guessed: searched for if there is no such server */
 		int source;	/* show the page's source as text (view-source:) */
 	} req;
 	/* presses */
@@ -396,6 +435,13 @@ const char *web_status(const Web *w);
  * the address asked for; where the server sends the fetch on to another
  * host it is asked again (WEB_COOKIES_HOST). */
 int web_wants_cookies(const Web *w, const char *url);
+/* The name and password given for url's server in this run, as a fetch
+ * sends them (web_fetch_start), or NULL. */
+const char *web_login_for(const Web *w, const char *url);
+/* A reply 401 from url, whose server asks a name and a password for
+ * realm (by HTTP Digest, or else Basic): the sign-in page, of
+ * Expedition's own, in its place. Flags. */
+int web_login_asked(Web *w, const char *url, const char *realm, int digest);
 /* web_init made the home page before the application could read the
  * bookmarks or set web_home_notice (it confines itself in between). Make
  * it again where it stands, if it is the page in view and no other page
@@ -421,7 +467,23 @@ typedef struct {
 	char type[64];
 	char stage[96];		/* what the helper is doing, for the status line */
 	char error[400];
+	char disposition[300];	/* the Content-Disposition, or "" */
+	char realm[200];	/* a reply 401: what the server asks a name and a password for, or "" */
+	int digest;		/* and it asks by HTTP Digest, not Basic */
+	long long length;	/* the Content-Length, or -1 */
+	/* A download: the body goes to sink as it comes, not into buf, and
+	 * max does not hold. got counts what was written; sink_error is the
+	 * errno of a write that failed (the fetch is then ended). */
+	int sink, sink_error;
+	long long got;
+	/* With sniff set, web_fetch_read returns 2 once, when the head and the
+	 * first WEB_SNIFF bytes of the body (or all of a shorter one) are in
+	 * buf: enough to tell a page from a file to keep. */
+	int sniff, sniffed;
+	int slot;		/* the starter's slot of the helper (web_confine.h) */
 } WebFetch;
+
+enum { WEB_SNIFF = 1024 };
 
 /* Which cookies a fetch has. */
 enum {
@@ -430,11 +492,20 @@ enum {
 	WEB_COOKIES_HOST	/* the jar, for the host of the address only: a redirection to another host is
 				 * not followed but reported in f->moved (what belongs to a page) */
 };
-/* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
-int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies);
+/* Start fetching. post, accept and auth may be NULL. auth is a name and a
+ * password, "name\npassword\n" in UTF-8, for a server that asks for them
+ * (web_login_for). 0, or -1 with f->error. */
+int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies, const char *auth);
 /* Read what has arrived. 1 when the reply is complete (or failed: then
- * f->error is set), 0 while there is more to come. */
+ * f->error is set), 0 while there is more to come, 2 (with f->sniff) when
+ * there is enough of it to decide what it is. */
 int web_fetch_read(WebFetch *f);
+/* From here on write the body to fd, starting with what buf holds: the
+ * fetch becomes a download. 0, or -1 with f->sink_error. */
+int web_fetch_sink(WebFetch *f, int fd);
+/* Move the helper of a page's fetch to the download slot, so that pages
+ * can be fetched while it goes on. 0, or -1 (it is then ended). */
+int web_fetch_keep(WebFetch *f);
 void web_fetch_stop(WebFetch *f);
 /* The body, handed over (malloc; the fetch forgets it). */
 char *web_fetch_take(WebFetch *f, size_t *n);

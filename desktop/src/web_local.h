@@ -20,6 +20,11 @@
 
 #include <string.h>
 
+/* How the helper's answer begins when no server has the name asked for:
+ * deskweb then searches for a name that was typed without a scheme
+ * ("node.js"), in place of showing the failure. */
+#define WEB_NO_SERVER "No server named "
+
 /* a: the 4 or 16 bytes of an IPv4 or IPv6 address, as they go on the wire.
  * 1 for 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, ::, ::1, fe80::/10, and
  * an IPv4 address of those written as IPv6 (::ffff:127.0.0.1, ::127.0.0.1,
