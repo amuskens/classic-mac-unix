@@ -1981,7 +1981,7 @@ static void test_view(const char *pages, const char *pics)
 	CHECK(web.loading && !strcmp(web.req.url, "http://example.org/y") && web.req.at == 1, "a page that was not kept is fetched again: %s", web.req.url);
 	flags = web_page(&web, "http://example.org/y", "text/plain", strdup("plain"), 5, 0);
 	CHECK(web.hist_at == 1 && web.hist_n == 4 && web.doc.kind == 2, "it takes its old place");
-	flags = click(130, 12);	/* Home */
+	flags = click(109, 12);	/* Home */
 	CHECK(!(flags & WEB_GO) && web.hist_n == 3 && web.hist_at == 2 && !strcmp(web.url, "about:home"), "Home: %d entries", web.hist_n);
 
 	/* A page that only sends the reader on. */
@@ -2227,6 +2227,70 @@ static int as_drawn(void)
 	memcpy(now, pix, sizeof pix);
 	web_draw(&web, &surf);
 	return !memcmp(now, pix, sizeof pix);
+}
+
+/* Drive the icon toolbar through the same partial redraw path as the app. */
+static void test_toolbar(void)
+{
+	int saved_bits = gfx_screen_bits;
+	static uint8_t resting[sizeof pix];
+	for (int mono = 0; mono < 2; mono++) {
+		gfx_screen_bits = mono ? 1 : 8;
+		surface_init(&surf, pix, W, H, SW);
+		web_init(&web, 2 << 20);
+		web_resize(&web, W, H);
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-disabled-mono" : "toolbar-disabled");
+		CHECK(!present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0) && !web.pressed,
+		      "disabled Back cannot be pressed");
+		CHECK(!present(DESK_EV_MOUSE_DOWN, 49, 12, 0, 0, 0) && !web.pressed,
+		      "disabled Forward cannot be pressed");
+		web_open(&web, "https://example.org/one");
+		web_page(&web, "https://example.org/one", "text/plain", strdup("one"), 3, 0);
+		web_open(&web, "https://example.org/two");
+		web_page(&web, "https://example.org/two", "text/plain", strdup("two"), 3, 0);
+		CHECK(click(19, 12) & WEB_TITLE && !strcmp(web.url, "https://example.org/one"), "Back icon navigates");
+		CHECK(click(49, 12) & WEB_TITLE && !strcmp(web.url, "https://example.org/two"), "Forward icon navigates");
+		click(19, 12);
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-normal-mono" : "toolbar-normal");
+		memcpy(resting, pix, sizeof pix);
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		CHECK(web.pressed && web.press_in && memcmp(resting, pix, sizeof pix) && as_drawn(),
+		      "pressed toolbar artwork repaints consistently");
+		shot(mono ? "toolbar-pressed-mono" : "toolbar-pressed");
+		present(DESK_EV_MOUSE_MOVE, 200, 50, 0, 0, 0);
+		CHECK(!web.press_in && !memcmp(resting, pix, sizeof pix), "dragging out restores the raised button");
+		present(DESK_EV_MOUSE_MOVE, 19, 12, 0, 0, 0);
+		CHECK(web.press_in && as_drawn(), "dragging back in depresses the same button");
+		present(DESK_EV_MOUSE_UP, 109, 12, 0, 0, 0);
+		CHECK(!web.pressed && !strcmp(web.url, "https://example.org/one") && as_drawn(),
+		      "release over another button cancels without navigating");
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		send(DESK_EV_MOUSE_UP, 19, 12, 0, 0, DESK_CANCEL, 0);
+		CHECK(!web.pressed && !strcmp(web.url, "https://example.org/one"), "cancelled press does not navigate");
+		present(DESK_EV_MOUSE_DOWN, 19, 12, 0, 0, 0);
+		present(DESK_EV_DEACTIVATE, 0, 0, 0, 0, 0);
+		CHECK(!web.pressed && as_drawn(), "deactivation releases the toolbar");
+		CHECK(click(79, 12) & WEB_GO && web.loading, "Reload icon starts a request");
+		web_draw(&web, &surf);
+		shot(mono ? "toolbar-stop-mono" : "toolbar-stop");
+		if (mono) {
+			int bw = 1;
+			for (int y = 0; y < WEB_TOOLBAR_H; y++)
+				for (int x = 0; x < W; x++)
+					if (pix[y*SW+x] != C_BLACK && pix[y*SW+x] != C_WHITE) bw = 0;
+			CHECK(bw, "one-bit toolbar contains only black and white");
+		}
+		CHECK(click(79, 12) & WEB_STOP, "same button stops the request while loading");
+		web_stopped(&web);
+		web_draw(&web, &surf);
+		CHECK(!web.loading && click(109, 12) & WEB_TITLE && !strcmp(web.url, "about:home"), "Home icon navigates");
+		present(DESK_EV_MOUSE_DOWN, 140, 12, 0, 0, 0);
+		CHECK(web.focus == -1, "the expanded address field accepts clicks");
+		web_close(&web);
+	}
+	gfx_screen_bits = saved_bits;
 }
 
 /* Is every piece of text in view drawn inverted in `on` against `off`? */
@@ -2981,6 +3045,7 @@ int main(int argc, char **argv)
 	test_reader_rules(argv[1]);
 	test_reading(argv[1], argv[2]);
 	test_view(argv[1], argv[2]);
+	test_toolbar();
 	test_browse(argv[1]);
 	test_select_edges();
 	test_files_edges();

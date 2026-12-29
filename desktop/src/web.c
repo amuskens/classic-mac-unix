@@ -14,6 +14,7 @@
 #include "finder.h"
 #include "web.h"
 #include "web_local.h"
+#include "web_toolbar.h"
 
 /* Linux input key codes (linux/input.h), so that this file also builds
  * for the host tests on other systems. */
@@ -80,14 +81,12 @@ enum { B_BACK = 1, B_FWD, B_RELOAD, B_HOME, B_COUNT };
 
 static Rect button(int id)
 {
-	static const uint8_t x[B_COUNT] = { 0, 6, 30, 58, 112 };
-	static const uint8_t bw[B_COUNT] = { 0, 22, 22, 50, 44 };
-	return rect_make(x[id], 4, bw[id], 18);
+	return rect_make(6 + (id-1)*30, 2, 26, 22);
 }
 
 static Rect addr_rect(const Web *w)
 {
-	int x = 164, r = w->w - 8;
+	int x = 132, r = w->w - 8;
 	return rect_make(x, 4, r - x > 40 ? r - x : 40, 18);
 }
 
@@ -112,14 +111,13 @@ static int enabled(const Web *w, int id)
 
 static void draw_toolbar(const Web *w, Surface *s)
 {
-	static const char *const labels[B_COUNT] = { "", "<", ">", "Reload", "Home" };
 	Rect bar = rect_make(0, 0, w->w, WEB_TOOLBAR_H);
 	gfx_set_clip(s, bar);
 	gfx_fill(s, bar, gfx_screen_bits == 1 ? C_WHITE : C_GRAY1);
 	gfx_hline(s, 0, w->w, WEB_TOOLBAR_H - 1, C_BLACK);
 	for (int id = 1; id < B_COUNT; id++)
-		gfx_button(s, button(id), id == B_RELOAD && w->loading ? "Stop" : labels[id],
-			   (w->pressed == id ? BUTTON_DOWN : 0) | (enabled(w, id) ? 0 : BUTTON_DISABLED));
+		web_toolbar_button(s, button(id), id == B_RELOAD && w->loading ? WEB_ICON_STOP : id-1,
+		                   w->pressed == id && w->press_in, !enabled(w, id));
 	if (w->focus == -2) {
 		Rect r = addr_rect(w);
 		gfx_text(s, r.x0, r.y0 + 13, "Find:", C_BLACK, 1);
@@ -1636,6 +1634,8 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			for (int id = 1; id < B_COUNT; id++)
 				if (rect_contains(button(id), e->x, e->y) && enabled(w, id)) {
 					w->pressed = id;
+					w->press_in = 1;
+					toolbar_damage(w, s, damage);
 					return WEB_REDRAW;
 				}
 			Rect r = addr_rect(w);
@@ -1719,6 +1719,13 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 		return was || had ? WEB_REDRAW : 0;
 	}
 	case DESK_EV_MOUSE_MOVE:
+		if (w->pressed) {
+			int in = rect_contains(button(w->pressed), e->x, e->y);
+			if (in == w->press_in) return 0;
+			w->press_in = in;
+			toolbar_damage(w, s, damage);
+			return WEB_REDRAW;
+		}
 		if (w->grab) {
 			Rect bar = bar_rect(w);
 			int t = bar_travel(w), at = e->y - bar.y0 - w->grab_at - WEB_BAR;
@@ -1753,7 +1760,9 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			return 0;
 		}
 		if (id) {
-			if (e->value != DESK_CANCEL && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
+			w->press_in = 0;
+			if (e->value != DESK_CANCEL && enabled(w, id) && rect_contains(button(id), e->x, e->y)) flags = act(w, id);
+			if (!flags) toolbar_damage(w, s, damage);
 			return flags | WEB_REDRAW;
 		}
 		if (w->press_link < 0 && w->press_control < 0) return 0;

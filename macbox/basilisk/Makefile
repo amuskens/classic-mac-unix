@@ -19,7 +19,7 @@ COMMON = main rom_patches rsrc_patches emul_op macos_util xpram timer adb serial
          ether sony disk cdrom scsi video audio extfs user_strings prefs prefs_items slot_rom
 UNIX   = sys_unix prefs_unix xpram_unix timer_unix user_strings_unix extfs_unix ether_unix
 # clip_dummy is replaced by the shared clipboard in rtb_macbox (Remote Toolbox)
-DUMMY  = scsi_dummy serial_dummy
+DUMMY  = serial_dummy
 LOCAL  = audio_macbox main_macbox video_fbdev net_macbox pty_macbox rtb_macbox print_macbox video_desk crash_macbox pvsr_macbox \
          snapshot_macbox snapshot_format disk_overlay nubus_pt appmac_macbox opendoc_macbox qdprobe_macbox sf_macbox sf_proxy syserr_macbox wm_sync_macbox
 # Basilisk's user-mode NAT (qemu 0.9 slirp), for "ether slirp"
@@ -39,6 +39,8 @@ OBJS = $(COMMON:%=$(OBJ)/%.o) $(UNIX:%=$(OBJ)/%.o) $(DUMMY:%=$(OBJ)/%.o) \
 LOCAL += user_macbox
 # Sandbox: namespaces, Landlock, seccomp, limits (docs/sandbox.md)
 LOCAL += sandbox_macbox
+# SCSI Manager passthrough to scanners and the like (docs/scsi-passthrough.md)
+LOCAL += scsi_macbox
 # Screen depths below the surface's own (docs/desktop.md "Lower screen depths")
 LOCAL += video_shadow
 # The Mac thread's thread pointer without get_thread_area (fast_tp.h)
@@ -97,12 +99,14 @@ clean:
 
 # Host tests: plain C pieces built with the host's compiler (HOSTCC)
 HOSTCC ?= cc
-host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy $(OBJ)/test_buserr_frame $(OBJ)/test_fb_map
+host-test: $(OBJ)/test_host_fpu $(OBJ)/test_fast_tp $(OBJ)/test_desk_busy $(OBJ)/test_buserr_frame $(OBJ)/test_fb_map \
+           $(OBJ)/test_scsi_pass
 	$(OBJ)/test_host_fpu
 	$(OBJ)/test_fast_tp
 	$(OBJ)/test_desk_busy
 	$(OBJ)/test_buserr_frame
 	$(OBJ)/test_fb_map
+	$(OBJ)/test_scsi_pass
 	sh ../test_crash_cause.sh ../../rootfs/usr/sbin/macbox-crash-cause
 	sh ../test_desk_app_end.sh ../../rootfs/usr/bin/desk-app
 $(OBJ)/test_fast_tp: test_fast_tp.c fast_tp.h
@@ -121,6 +125,10 @@ $(OBJ)/test_fb_map: test_fb_map.c fb_map.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_fb_map.c
 .PHONY: host-test
+$(OBJ)/test_scsi_pass: test_scsi_pass.c scsi_pass.h
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ test_scsi_pass.c
+$(OBJ)/scsi_macbox.o: scsi_pass.h
 $(OBJ)/pvsr_macbox.o: pvsr_sites.h
 $(OBJ)/main_macbox.o: background.h irq_mutex.h tick_clock.h wait_pace.h fpe_frame.h buserr_frame.h host_fpu.h desk_busy.h
 $(OBJ)/timer.o: tick_clock.h timer_bound.h

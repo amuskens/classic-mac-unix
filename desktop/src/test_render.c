@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "rom_note.h"
 #include "launch_progress.h"
+#include "power_screen.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -189,6 +190,12 @@ static void check_consistent(const char *what)
 	free(before);
 }
 
+/* A chosen menu item blinks before its command runs (General Controls,
+ * Menu blinking); run the blink out. */
+static void blink_out(uint32_t *t)
+{
+	for (int i = 0; i < 7 && wm_timeout(*t) <= 42; i++) wm_tick(*t += 42);
+}
 static void move_to(int x, int y, uint32_t *t) { wm_mouse_abs(x, y, *t += 16); }
 /* Rows of the Apple menu > Control Panels submenu opened at (205, 60). */
 static int panel_y(const char *name) { return 60 + 16 * wm_panel_row(name); }
@@ -1041,6 +1048,7 @@ static void test_paged_menu(const char *dir, uint32_t *clock)
 	move_to(x, up + 16, &t);
 	wm_button(0, 1, ++t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(wm_front() == windows[11],
 	      "held arrow advances exactly one page before release");
 	for (int escape = 0; escape < 2; escape++) {
@@ -1414,6 +1422,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	shot(dir, "08o-recent-documents");
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 0 << 8 | 1) == 1,
 	      "a recent document goes to the Finder by kind, index and generation");
 	move_to(13, 10, &t);
@@ -1423,6 +1432,7 @@ static void test_apple_menu(const char *dir, uint32_t *clock)
 	move_to(245, 76, &t);
 	nev = 0;
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(desk, DESK_EV_MENU, F_OPEN_RECENT, 7 << 16 | 1 << 8 | 0) == 1, "a recent application");
 	/* Submenus off: the row below Control Panels is a separator. */
 	CHECK(!panels_set_pref(P_SUBMENUS, 0) && !desk_prefs.v[P_SUBMENUS], "turn submenus off");
@@ -1946,11 +1956,12 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	wm_button(0, 0, ++t);
 	CHECK(ncommands == 2 && commands[1] == CMD_TERMINAL, "Terminal tile still starts Terminal");
 	move_to(20, 40, &t);
-	/* The globe: the equator in the grid colour, the sea beside the
-	 * middle meridian. The tile rests seven pixels above the edge. */
+	/* The compass: a red north needle, white tail and blue dial.
+	 * The tile rests seven pixels above the edge. */
 	int top = H - 7 - 32, x0 = web_x - 16;
-	CHECK(pix[(top+16)*W + x0+16] == C_BLUE && pix[(top+13)*W + x0+19] == C_FACE2 &&
-	      pix[(top+16)*W + x0] == C_GRAY2, "Expedition globe in colour");
+	CHECK(pix[(top+13)*W + x0+20] == C_RED && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+19)*W + x0+20] == C_BLUE && pix[(top+16)*W + x0] == C_GRAY2,
+	      "Expedition compass in colour");
 	int saved_bits = gfx_screen_bits;
 	gfx_screen_bits = 1;
 	wm_redraw_all();
@@ -1958,8 +1969,8 @@ static void test_dock_expedition(const char *dir, uint8_t *guest, int left, uint
 	for (int y = top; y < top+32; y++)
 		for (int x = x0; x < x0+32; x++)
 			if (pix[y*W+x] != C_BLACK && pix[y*W+x] != C_WHITE) only_bw = 0;
-	CHECK(only_bw && pix[(top+16)*W + x0+16] == C_BLACK && pix[(top+13)*W + x0+19] == C_WHITE,
-	      "Expedition globe in black and white");
+	CHECK(only_bw && pix[(top+13)*W + x0+20] == C_BLACK && pix[(top+19)*W + x0+13] == C_WHITE &&
+	      pix[(top+7)*W + x0+16] == C_BLACK, "Expedition compass in black and white");
 	shot(dir, "12b-dock-expedition-1bit");
 	gfx_screen_bits = saved_bits;
 	wm_redraw_all();
@@ -2182,13 +2193,14 @@ static void test_dock_modes(const char *dir, uint8_t *guest, uint32_t *clock)
 	press_at(x+25,y+64,&t);
 	move_to(20,40,&t);
 	shot(dir,"08d-dock-settings");
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "visibility changes wait for Save");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "visibility changes wait for Save");
 	press_at(x+288,y+189,&t);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "save overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "save any-window mode");
 	dock_prefs_init(502);
-	CHECK(wm_dock_mode() == DOCK_WINDOWS, "Dock preferences are per user");
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "Dock preferences are per user, overlap by default");
 	dock_prefs_init(501);
-	CHECK(wm_dock_mode() == DOCK_OVERLAP, "reload overlap mode");
+	CHECK(wm_dock_mode() == DOCK_WINDOWS, "reload any-window mode");
+	wm_set_dock_mode(DOCK_OVERLAP);
 	move_to(20,40,&t);
 	Win *w = wm_create(100,80,12,H-90,"Small",0,guest,W,NULL,WK_CLIENT);
 	CHECK(scr.pix[top] == C_BLACK, "window beside the Dock leaves it visible");
@@ -2651,6 +2663,65 @@ static void test_private_update(void)
 	wm_private_panel(NULL, (Rect){0});
 }
 
+/* Shut Down and Restart (power_screen.h): black and white on a 512x342
+ * 1-bit screen; the pole's step changes nothing outside the bar; as a
+ * full-screen private panel it covers everything, with no pattern. */
+static int power_restart, power_step;
+static void power_test_panel(Surface *s) { power_draw(s, power_restart, power_step); }
+static void test_power_screen(const char *dir)
+{
+	int bits = gfx_screen_bits;
+	gfx_screen_bits = 1;
+	enum { PW = 512, PH = 342 };
+	static uint8_t a[PW * PH], b[PW * PH], part[POWER_BAR_W * POWER_BAR_H];
+	Surface s;
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 0);
+	/* (the emblem's grays are the 1-bit display's dithers, as at startup) */
+	Rect emblem = rect_make((PW - 64) / 2, PH / 2 - 113, 66, 67);
+	int other = 0, black = 0;
+	for (int i = 0; i < PW * PH; i++) {
+		other += a[i] != C_WHITE && a[i] != C_BLACK && !rect_contains(emblem, i % PW, i / PW);
+		black += a[i] == C_BLACK;
+	}
+	CHECK(!other, "the shutdown screen is black and white outside the emblem (%d other pixels)", other);
+	CHECK(black > 500, "the shutdown screen shows its text and pole");
+	Rect bar = power_bar(PW, PH);
+	CHECK(bar.y1 < PH && bar.x0 >= 0, "the pole fits a 512x342 screen");
+	CHECK(gfx_text_width(power_text(0), 1) < PW && gfx_text_width(power_text(1), 1) < PW,
+	      "the shutdown text fits a 512x342 screen");
+	/* the next step drawn as wm_private_update does: the bar alone, in a
+	 * buffer of its size */
+	memcpy(b, a, sizeof b);
+	surface_init(&s, part - bar.y0 * POWER_BAR_W - bar.x0, PW, PH, POWER_BAR_W);
+	s.clip = bar;
+	power_draw(&s, 0, 1);
+	for (int y = 0; y < POWER_BAR_H; y++)
+		memcpy(b + (bar.y0 + y) * PW + bar.x0, part + y * POWER_BAR_W, POWER_BAR_W);
+	surface_init(&s, a, PW, PH, PW);
+	power_draw(&s, 0, 1);
+	CHECK(!memcmp(a, b, sizeof a), "a pole step repaints only the bar, and the same pixels");
+	power_draw(&s, 0, 2);
+	CHECK(memcmp(a, b, sizeof a), "the pole moves");
+	gfx_screen_bits = bits;
+
+	power_restart = 1;
+	power_step = 0;
+	wm_private_panel(power_test_panel, rect_make(0, 0, scr.w, scr.h));
+	static uint8_t want[800 * 600];
+	surface_init(&s, want, scr.w, scr.h, scr.w);
+	power_draw(&s, 1, 0);
+	/* (but for the pointer, drawn over it) */
+	Rect pointer = rect_make(wm_ptr_x - 20, wm_ptr_y - 20, 40, 40);
+	int wrong = 0;
+	for (int y = 0; y < scr.h; y++)
+		for (int x = 0; x < scr.w; x++)
+			wrong += scr.pix[y * scr.stride + x] != want[y * scr.w + x] && !rect_contains(pointer, x, y);
+	CHECK(!wrong && scr.w <= 800 && scr.h <= 600, "the restart screen covers the whole screen (%d pixels differ)", wrong);
+	shot(dir, "power_restart");
+	wm_private_panel(NULL, (Rect){0});
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2660,6 +2731,8 @@ int main(int argc, char **argv)
 	palette_init();
 	test_buttons();
 	wm_dock_slide = 0;	/* older checks expect instant hiding; see test_dock_slide */
+	CHECK(wm_dock_mode() == DOCK_OVERLAP, "the Dock hides by default when a window overlaps it");
+	wm_set_dock_mode(DOCK_WINDOWS);	/* older checks expect hiding for any window */
 	uint32_t t = 1000;
 	wm_effects = 0;
 	wm_startup(&scr, t, 0);
@@ -2706,6 +2779,7 @@ int main(int argc, char **argv)
 		free(one);
 	}
 	test_private_update();
+	test_power_screen(dir);
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};
@@ -2783,6 +2857,7 @@ int main(int argc, char **argv)
 	move_to(55, 60, &t);
 	shot(dir, "02a-native-quit");
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(closes == 1 && closed_win == clock, "File > Quit closes the native window");
 	wm_key(16, 1, 'q', DESK_MOD_META, ++t);
 	wm_key(16, 0, 0, DESK_MOD_META, ++t);
@@ -2802,6 +2877,7 @@ int main(int argc, char **argv)
 	clock->edit_mask = DESK_EDIT_ALL | DESK_EDIT_COPY | DESK_EDIT_PASTE;
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 76, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "native Edit > Copy follows the selection");
 	wm_key(47, 1, 'v', DESK_MOD_META, ++t);
 	CHECK(!count_ev(clock, DESK_EV_MENU, F_PASTE, -1), "empty text disables Paste");
@@ -2819,6 +2895,7 @@ int main(int argc, char **argv)
 	CHECK(count_ev(clock, DESK_EV_MENU, F_COPY, -1) == 1, "stale Copy rechecked at dispatch");
 	move_to(85, 9, &t); wm_button(0, 1, ++t);
 	move_to(100, 156, &t); wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_SHOWCLIP, "Show Clipboard works without an editor");
 	test_app_menus(dir, clock, &t);
 	have_text = ncommands = nev = 0;
@@ -2845,7 +2922,8 @@ int main(int argc, char **argv)
 	wm_button(0, 1, t += 16);
 	move_to(40, 20 + 8, &t);
 	shot(dir, "03-menu");
-	wm_effects = 1;
+	/* The chosen item blinks also with effects off (low-overhead Macs). */
+	CHECK(!wm_effects, "menu flash checked with effects off");
 	uint8_t selected = pix[27*W+5];
 	wm_button(0, 0, t += 16);
 	for (int k = 0; k < 4; k++) {
@@ -2853,7 +2931,6 @@ int main(int argc, char **argv)
 		CHECK(wm_timeout(t) <= 42, "menu repaint scheduled");
 		wm_tick(t += 42);
 	}
-	wm_effects = 0;
 	CHECK(ncommands == 1 && commands[0] == CMD_ABOUT, "About chosen (%d commands, first %d)", ncommands,
 	      ncommands ? commands[0] : -1);
 	check_consistent("after menu");
@@ -3094,6 +3171,7 @@ int main(int argc, char **argv)
 	move_to(scr.w - 60, 20 + k2 * 16 + 8, &t);
 	shot(dir, "07-windowmenu");
 	wm_button(0, 0, t += 16);
+	blink_out(&t);
 	CHECK(wm_front() == mac2, "window list brought \"second\" to the front");
 	CHECK(count_ev(mac3, DESK_EV_KEY, 30, 0) == 1, "the Mac that lost the front got the key-up");
 	CHECK(count_ev(mac3, DESK_EV_DEACTIVATE, -1, -1) == 1 && count_ev(mac2, DESK_EV_ACTIVATE, -1, -1) == 1,
@@ -3448,6 +3526,7 @@ int main(int argc, char **argv)
 			wm_redraw_all();
 		}
 		wm_button(0, 0, ++t);
+		blink_out(&t);
 		CHECK(ncommands && commands[ncommands-1] == CMD_AUDIO, "native Sound remains accessible");
 	}
 	free(native_menu);
@@ -3457,6 +3536,7 @@ int main(int argc, char **argv)
 	move_to(205, 60, &t);
 	move_to(245, panel_y("Startup Disk"), &t);
 	wm_button(0, 0, ++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_STARTUP_DISK, "Startup Disk opens the native control panel");
 	wm_open_panel("Startup Disk");
 	CHECK(ncommands >= 2 && commands[ncommands-2] == CMD_STARTUP_DISK &&
@@ -3467,6 +3547,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Mission Control"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_MISSION, "Mission Control in Control Panels");
 	wm_open_panel("Mission Control");
 	CHECK(commands[ncommands-1] == CMD_MISSION, "Mission Control opens by name");
@@ -3478,6 +3559,7 @@ int main(int argc, char **argv)
 	move_to(205,60,&t);
 	move_to(245,panel_y("Dock"),&t);
 	wm_button(0,0,++t);
+	blink_out(&t);
 	CHECK(ncommands && commands[ncommands-1] == CMD_DOCK, "Dock in Control Panels");
 	wm_open_panel("MacTCP");
 	CHECK(commands[ncommands-1] == CMD_TCPIP, "direct MacTCP opens native TCP/IP");
