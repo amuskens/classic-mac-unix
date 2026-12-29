@@ -309,9 +309,12 @@ the lane, and whether the Bt473 is in its 8-bit or 6-bit mode (6-bit
 would show as colours that are too bright or wrong in the top bits). MAME
 on this host has no 264 ROM (`264-1914.bin`/`264-1915.bin`), so the card
 was not run in MAME either. In QEMU (`q800`, `-global
-nubus-macfb.romfile=` with a synthetic 0x13B ROM) the writer is selected
-and its writes go to an address where QEMU's card has nothing; only the
-selection and the absence of a fault are checked there.
+nubus-macfb.romfile=` with a synthetic 0x13B ROM) the writer is selected,
+but QEMU's card has no register at +0xFF7000 and an access there is a bus
+error. `mkdeclrom.py --rom-size 131072` pads the ROM so that QEMU maps it
+from +0xFE0000 and the writes land in ROM, where they are dropped; only
+the selection, the absence of a fault and the ROM file are checked there
+(`tools/desktop/screen-depth-test.py` on the Displays branch).
 
 **Checking it on the IIcx** (as root, kernel with 0220 and 0221):
 
