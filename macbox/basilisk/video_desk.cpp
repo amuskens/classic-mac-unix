@@ -933,6 +933,8 @@ static void wm_page_arrived(void)
 	printf("macbox: window sync: the desktop holds this Mac's pixels during window moves and closes\n");
 }
 
+static bool desk_told_busy(void);
+
 static void *desk_input_func(void *arg)
 {
 	sigset_t set;
@@ -979,6 +981,16 @@ static void *desk_input_func(void *arg)
 	// spell comes up to 2 s later instead of 0.5 s (docs/background-wakes.md).
 	// MACBOX_QUIET_SCAN_MS=500 or /etc/macbox/no-quiet-wakes keeps 500 ms.
 	enum { QUIET_SCAN_TICKS = 60, QUIET_SCAN_MS = 500, QUIET_LONG_TICKS = 300 };
+	// A Mac with windows in front scans its window shapes every 35 ms, so
+	// a dragged or opened window follows at once. While it computes (desk
+	// has been told it is busy, DESK_BUSY) and nothing has come from desk
+	// for BUSY_SCAN_TICKS (0.7 s, desk's QUIET_FRONT_AFTER_INPUT), it moves
+	// no windows of its own accord, and the Window Manager calls it makes
+	// publish their shapes from the Mac thread (DeskWmEnd); the scan then
+	// runs every 100 ms, the background rate. On the Quadra 610 those 35 ms
+	// wakes were about 20 a second more, each two switches, a poll and
+	// clock reads, during Speedometer's CPU test with the window visible.
+	enum { BUSY_SCAN_TICKS = 42 };
 	extern int CrashQuietMs(int max_ms);
 	const char *qs = getenv("MACBOX_QUIET_SCAN");
 	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
@@ -1016,8 +1028,9 @@ static void *desk_input_func(void *arg)
 		// shape scan runs less often while the Mac is behind other windows.
 		// The socket always triggers an immediate wake. Passive window
 		// scans can wait while the Mac thread itself is parked.
+		const bool computing = shapes && desk_told_busy() && now - last_msg >= BUSY_SCAN_TICKS;
 		int interval = MacboxLongWait() ? 150 :
-			shapes && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
+			shapes && !computing && !__atomic_load_n(&desk_background, __ATOMIC_RELAXED) ? 35 : 100;
 		if (quiet_scan && interval == 100 && ticking && now - last_msg >= QUIET_SCAN_TICKS) {
 			interval = QUIET_SCAN_MS;
 			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
@@ -1658,6 +1671,12 @@ void DeskFileCancel(uint32 id)
  */
 static pthread_mutex_t desk_busy_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32 desk_busy_sent;
+
+// Input thread: has desk been told that the Mac is busy?
+static bool desk_told_busy(void)
+{
+	return __atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED) != 0;
+}
 
 static void desk_busy_send(uint32 busy)
 {

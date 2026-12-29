@@ -3191,6 +3191,22 @@ int main(int argc, char **argv)
 	wm_mac_busy(mac, 0, t);
 	CHECK(mac->next_poll == mac->poll_earliest && (int32_t)(mac->next_poll - t) < 100,
 	      "an idle Mac is polled again at once (%d)", (int)(mac->next_poll - t));
+	/* ... and the polls stay quiet for QUIET_FRONT_HOLD after it (the
+	 * clock is not moved on: later tests depend on its phase) */
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t >= 1000,
+	      "an idle point inside a computation keeps the polls quiet (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1200;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t <= 300,
+	      "a quiet poll near the end of the hold waits only for its end (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1500;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(!mac->quiet_front && mac->next_poll - t < 1000,
+	      "1.5 s after the idle point an idle Mac has its usual polls");
 	wm_mac_busy(mac, 1, t);
 	mac->next_poll = 0;
 	wm_tick(t += 100);
@@ -3200,6 +3216,15 @@ int main(int argc, char **argv)
 	CHECK(!mac->next_poll || (int32_t)(mac->next_poll - t) <= 17, "pointer motion overrides a quiet poll");
 	wm_tick(t += 20);
 	CHECK(!mac->quiet_front && mac->next_poll - t < 1000, "recent input polls at the usual rate");
+	/* the key that starts a computation: quiet again 0.7 s after it */
+	mac->last_input = t - 400;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(!mac->quiet_front, "half a second after input keeps the usual polls");
+	mac->last_input = t - 800;
+	mac->next_poll = 0;
+	wm_tick(t += 100);
+	CHECK(mac->quiet_front, "a busy Mac is polled quietly 0.7 s after the key that started it");
 	/* animation: two polls in a row that change much of the window */
 	mac->last_input = t - 3000;
 	for (int i = 0; i < 3; i++) {
