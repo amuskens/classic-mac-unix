@@ -13,6 +13,7 @@
 #include "doc.h"
 #include "finder.h"
 #include "web.h"
+#include "web_local.h"
 
 /* Linux input key codes (linux/input.h), so that this file also builds
  * for the host tests on other systems. */
@@ -585,7 +586,7 @@ const char *web_bookmarks(const Web *w)
 static int bookmark(Web *w)
 {
 	int s = web_url_scheme(w->url);
-	if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+	if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FTP && s != WEB_FILE) {
 		web_set_status(w, "Only a page from the network or a file can be bookmarked.");
 		return WEB_REDRAW;
 	}
@@ -718,9 +719,9 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	if (!strncmp(url, "view-source:", 12)) {
 		const char *inner = url + 12;
 		int s = web_url_scheme(inner);
-		if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+		if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FTP && s != WEB_FILE) {
 			w->req.at = -1;
-			return was | show_failure(w, url, "Expedition shows the source of pages that come by http, https or file.");
+			return was | show_failure(w, url, "Expedition shows the source of pages that come by http, https, ftp or file.");
 		}
 		/* the page in view: its source is at hand */
 		const WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
@@ -740,9 +741,9 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 		snprintf(w->req.url, sizeof w->req.url, "%s", inner);
 		scheme = s;
 	}
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FILE) {
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FTP && scheme != WEB_FILE) {
 		w->req.at = -1;
-		return was | show_failure(w, url, "Expedition opens addresses that start with http://, https:// or file://.");
+		return was | show_failure(w, url, "Expedition opens addresses that start with http://, https://, ftp:// or file://.");
 	}
 	w->loading = 1;
 	char text[sizeof w->status];
@@ -765,6 +766,7 @@ int web_open(Web *w, const char *typed)
 	web_url_typed(typed, url, sizeof url, &guessed);
 	if (!url[0]) return 0;
 	w->refreshes = 0;
+	snprintf(w->req.typed, sizeof w->req.typed, "%s", guessed && strlen(typed) < sizeof w->req.typed ? typed : "");
 	return go(w, url, NULL, -1, guessed);
 }
 
@@ -778,6 +780,17 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 		if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;	/* not saved in part */
 		web_set_status(w, partial ? "The page was cut short." : "");
 		return flags;
+	}
+	/* An FTP server's folder: its listing becomes a page of links. */
+	if (web_url_scheme(url) == WEB_FTP && type && !strncasecmp(type, WEB_FTP_LISTING, strlen(WEB_FTP_LISTING))) {
+		size_t pn = 0;
+		char *page = web_ftp_page(url, body, n, &pn);
+		if (page) {
+			free(body);
+			body = page;
+			n = pn;
+			type = "text/html";
+		}
 	}
 	int flags = show(w, url, type, body, n, 1);
 	if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;
@@ -795,6 +808,15 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 int web_failed(Web *w, const char *url, const char *why)
 {
 	w->req.source = 0;
+	/* "node.js" looks like the name of a server: if there is none of that
+	 * name, it was words to look up */
+	if (w->req.guessed && w->req.typed[0] && !strncmp(why, WEB_NO_SERVER, strlen(WEB_NO_SERVER))) {
+		char search[WEB_URL_MAX];
+		int at = snprintf(search, sizeof search, WEB_SEARCH "?q=");
+		web_url_escape(w->req.typed, search + at, sizeof search - at);
+		w->req.typed[0] = 0;
+		return go(w, search, NULL, w->req.at, 0);
+	}
 	if (w->req.guessed && !strncmp(url, "https://", 8)) {
 		/* The name was typed without a scheme: an old server may only
 		 * speak plain http. */

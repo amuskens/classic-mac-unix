@@ -48,6 +48,8 @@ from pathlib import Path
 import os
 import re
 import shutil
+import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -156,6 +158,76 @@ def serve(tls):
 
 
 plain, secure = serve(False), serve(True)
+
+# An FTP server for the ftp:// steps, with only what libcurl asks of one in
+# passive mode: the standard library has none. ftp_root/pub holds a folder
+# with a blank in its name and an archive, checked by its digest.
+ftp_root = out / "ftp"
+(ftp_root / "pub" / "Mac Tools").mkdir(parents=True, exist_ok=True)
+(ftp_root / "pub" / "tool.sit").write_bytes(os.urandom(200_000))
+(ftp_root / "pub" / "README").write_text("Read me: this is an FTP server for the test.\n")
+ftp_logins = []
+
+
+class FTPHandler(socketserver.StreamRequestHandler):
+    def reply(self, text):
+        self.wfile.write((text + "\r\n").encode())
+
+    def data(self):
+        conn, _ = self.passive.accept()
+        self.passive.close()
+        return conn
+
+    def handle(self):
+        cwd, self.passive = Path("/"), None
+        self.reply("220 test server")
+        for raw in self.rfile:
+            line = raw.decode("latin-1").rstrip("\r\n")
+            cmd, _, arg = line.partition(" ")
+            cmd = cmd.upper()
+            here = ftp_root / str(cwd).lstrip("/")
+            if cmd == "USER": ftp_logins.append(arg); self.reply("331 password")
+            elif cmd == "PASS": self.reply("230 in")
+            elif cmd == "PWD": self.reply(f'257 "{cwd}"')
+            elif cmd in ("TYPE", "MODE", "STRU"): self.reply("200 ok")
+            elif cmd == "SYST": self.reply("215 UNIX Type: L8")
+            elif cmd == "CWD":
+                to = (cwd / arg) if not arg.startswith("/") else Path(arg)
+                if (ftp_root / str(to).lstrip("/")).is_dir(): cwd = Path(os.path.normpath(str(to))); self.reply("250 ok")
+                else: self.reply("550 no such folder")
+            elif cmd in ("EPSV", "PASV"):
+                self.passive = socket.socket()
+                self.passive.bind(("127.0.0.1", 0))
+                self.passive.listen(1)
+                port = self.passive.getsockname()[1]
+                if cmd == "EPSV": self.reply(f"229 passive (|||{port}|)")
+                else: self.reply(f"227 passive (127,0,0,1,{port >> 8},{port & 255})")
+            elif cmd == "SIZE":
+                f = here / arg
+                self.reply(f"213 {f.stat().st_size}" if f.is_file() else "550 not a file")
+            elif cmd == "RETR":
+                f = here / arg
+                if not f.is_file() or not self.passive: self.reply("550 not a file"); continue
+                self.reply("150 here it comes")
+                with self.data() as c: c.sendall(f.read_bytes())
+                self.reply("226 done")
+            elif cmd in ("LIST", "NLST"):
+                if not self.passive: self.reply("425 no data connection"); continue
+                self.reply("150 the list")
+                rows = []
+                for f in sorted(here.iterdir()):
+                    kind = "d" if f.is_dir() else "-"
+                    rows.append(f"{kind}rw-r--r--    1 ftp      ftp      {f.stat().st_size:8d} Jan 01  2020 {f.name}")
+                with self.data() as c: c.sendall(("\r\n".join(rows) + "\r\n").encode())
+                self.reply("226 done")
+            elif cmd == "QUIT": self.reply("221 bye"); return
+            else: self.reply("502 not here")
+
+
+ftp_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTPHandler)
+ftp_server.daemon_threads = True
+threading.Thread(target=ftp_server.serve_forever, daemon=True).start()
+ftp_port = ftp_server.server_address[1]
 
 # The pages for reading. Their words are enough for the reader view to keep.
 STORY = ("<p>The harbour was quiet when the ferry came in, and the men on the quay watched it without much interest. "
@@ -537,6 +609,22 @@ try:
            "slow-2.bin.part" in listing(), listing()[-400:])
     got = d.wait_for(lambda: f"{SLOW_CHUNKS * SLOW_CHUNK} " in d.sh(f"ls -l {saved}/slow-2.bin 2>/dev/null"), 90, 3)
     d.step("and the download still comes whole", bool(got), listing()[-400:])
+
+    # FTP (docs/expedition.md, "FTP"), in the confined browser.
+    ftp = f"ftp://10.0.2.2:{ftp_port}"
+    d.step("an FTP server's top folder opens as a page", opens(f"{ftp}/", "10.0.2.2.html", 8) and
+           'href="pub/"' in d.sh(f"cat {saved}/10.0.2.2.html"), d.sh(f"cat {saved}/10.0.2.2.html")[:400])
+    d.screen("10e-ftp-top")
+    d.step("a folder asked for without its / opens too", opens(f"{ftp}/pub", "pub.html", 8) and
+           "Mac%20Tools/" in d.sh(f"cat {saved}/pub.html"), d.sh(f"cat {saved}/pub.html")[:600])
+    d.screen("10f-ftp-pub")
+    want = __import__("hashlib").md5((ftp_root / "pub" / "tool.sit").read_bytes()).hexdigest()
+    go(f"{ftp}/pub/tool.sit")
+    got = d.wait_for(lambda: want in d.sh(f"md5sum {saved}/tool.sit 2>/dev/null"), 60, 3)
+    d.step("a file on the FTP server downloads whole", bool(got), listing()[-400:])
+    d.step("a text file on it is shown", opens(f"{ftp}/pub/README", "README", 8) and
+           "Read me" in d.sh(f"cat {saved}/README"))
+    d.step("Expedition signs in as anonymous", ftp_logins and all(u == "anonymous" for u in ftp_logins), str(ftp_logins))
     got = d.sh("cat /tmp/loopback.got")
     d.step("and nothing was sent to the program listening there", "GET" not in got, got.strip()[:200])
     # (the same address with the user's switch: the program was listening)

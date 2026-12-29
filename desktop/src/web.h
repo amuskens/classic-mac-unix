@@ -32,14 +32,16 @@
 
 /* ------------------------------------------------- addresses (web_url.c) */
 
-enum { WEB_SCHEME_NONE, WEB_HTTP, WEB_HTTPS, WEB_FILE, WEB_ABOUT, WEB_SCHEME_OTHER };
+enum { WEB_SCHEME_NONE, WEB_HTTP, WEB_HTTPS, WEB_FILE, WEB_ABOUT, WEB_FTP, WEB_SCHEME_OTHER };
 int web_url_scheme(const char *url);
 /* The address `ref` on a page at `base`, complete and escaped. base may be
  * NULL for an address that must stand alone. 0, or -1 if there is none. */
 int web_url_resolve(const char *base, const char *ref, char *out, size_t size);
 /* What was typed in the address field as an address: a name gets
  * https:// (*guessed is then 1: plain http is worth a try if that
- * fails), a path file://, and anything else becomes a search. */
+ * fails, and a search if there is no server of that name), a name that
+ * begins with "ftp." ftp://, a path file://, and anything else becomes a
+ * search. */
 void web_url_typed(const char *typed, char *out, size_t size, int *guessed);
 /* MacRoman text as a form submits it: UTF-8, percent-escaped, + for a
  * blank. Returns the length, without the NUL it always writes. */
@@ -61,6 +63,16 @@ int web_download_wanted(const char *type, const char *disposition, const char *b
  * its host; in letters a file name may have, at most 63 bytes, no leading
  * dot. Always a name, "download" at worst. */
 void web_download_name(const char *url, const char *disposition, char *name, size_t size);
+
+/* ------------------------------------------- FTP folders (web_ftp.c) */
+
+/* The type the helper gives what an FTP server lists of a folder. */
+#define WEB_FTP_LISTING "text/x-ftp-listing"
+/* No folder's page is made larger than this. */
+#define WEB_FTP_PAGE_MAX (2u << 20)
+/* The listing of the folder at url (n bytes) as a page of links: malloc,
+ * *out_n its length; NULL if there is no memory for it. */
+char *web_ftp_page(const char *url, const char *list, size_t n, size_t *out_n);
 
 /* ------------------------------------------------ the page (web_html.c) */
 
@@ -333,6 +345,7 @@ typedef struct {
 		char *post;	/* to free, or NULL */
 		int at;		/* the history entry it fills, or -1 for a new one */
 		int guessed;	/* https was assumed: try http if it fails */
+		char typed[256];	/* what was typed, when guessed: searched for if there is no such server */
 		int source;	/* show the page's source as text (view-source:) */
 	} req;
 	/* presses */
