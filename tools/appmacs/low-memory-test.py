@@ -41,7 +41,7 @@ try:
         assert d.wait_log(log, "Launch event sent to Finder", 100)
         time.sleep(6)
         d.screen("shared")
-        assert [w[0] for w in d.windows().values()] == ["Mac OS"]
+        assert [w[0] for w in d.windows().values()] == ["Bluebox"]
         d.key("meta_l-q")
         time.sleep(3)
         sh("""su mac -c 'desk-app --open SimpleText "/home/mac/Mac/Read Me.txt" 0' >/tmp/doc 2>&1 & true""")

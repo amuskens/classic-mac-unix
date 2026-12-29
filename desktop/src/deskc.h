@@ -24,7 +24,9 @@ typedef struct {
 
 /* One item of an application menu (docs/sdk.md). label is UTF-8; "-" is a
  * separator line. cmd is yours, 0 to DESK_MENU_APP - 1. key is a letter
- * or digit for Command-key, or 0. flags: DESK_MI_ENABLED, DESK_MI_CHECKED. */
+ * or digit for Command-key, or 0. flags: DESK_MI_ENABLED, DESK_MI_CHECKED,
+ * DESK_MI_ABOUT (shown at the top of the Apple menu). A menu titled "File"
+ * joins the desktop's File menu (docs/sdk.md, "Menus"). */
 typedef struct { const char *label; int cmd; char key; int flags; } DeskMenuItem;
 /* Show menu INDEX (0 to DESK_MENUS - 1) after Edit while w is in front.
  * Call it again whenever an item changes; it sends only what changed.

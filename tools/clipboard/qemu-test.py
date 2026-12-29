@@ -3,7 +3,7 @@
 
 Boots `desktop macbox showmac rootshell` with two copies of a System 7.5.3 disk that
 has Linux Toolbox and Note Pad in Startup Items (tools/toolbox/make-test-disk.sh):
-the console Mac in a desktop window, and a second Mac ("clip2", started by
+the Bluebox in a desktop window, and a second Mac ("clip2", started by
 hand from the serial console with macbox-run and MACBOX_DESKTOP) in another.
 Then, driving the pointer and keys through the QEMU monitor:
 

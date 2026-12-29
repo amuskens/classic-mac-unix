@@ -33,7 +33,7 @@ application code (a filter or a hook), except for the applications
 listed under "Customised dialogs, by proxy". A call also falls back to the Mac's
 dialog whenever the desktop refuses: the Mac window is not in front, it is
 full screen, there is no shared folder, another dialog is open, or the
-desktop has gone away. The console Mac is hidden after boot until it is
+desktop has gone away. The Bluebox is hidden after boot until it is
 opened from the desktop (`showmac` on the kernel command line shows it), so
 until then its applications get their own dialogs.
 
@@ -435,7 +435,7 @@ in the desktop's system font, which is the ROM's Chicago on a Mac.
   with Return alone, which opens the file saved by the fourth because the
   history selects it, and the test reads `~/.desk-file-history` at the
   end. It boots with `showmac`, so
-  the console Mac's window is in front. Last, with `SFPR` put on the
+  the Bluebox's window is in front. Last, with `SFPR` put on the
   list of proxied applications, the probe calls `CustomPutFile` with a
   `DLOG` of its own (a pop-up menu, a checkbox, a label and a button) and
   a dialog hook that adds a menu item, disables another and toggles the

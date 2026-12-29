@@ -3125,6 +3125,101 @@ static void test_start_order(void)
 	web_close(&web);
 }
 
+/* Expedition's File menu items (web_app.c sends them, the desktop puts
+ * them in its File menu and About in the Apple menu): each pick does what
+ * its key does, once; Save As is a field of its own with rules for the
+ * name; about:expedition is Expedition's own page. */
+static int menu(int item)
+{
+	struct desk_event e = { .kind = DESK_EV_MENU, .code = DESK_MENU_APP + item };
+	Rect damage;
+	return web_event(&web, &surf, &e, &damage);
+}
+static int save_name_ok(const char *typed, char *out, size_t size)
+{
+	snprintf(web.save_as, sizeof web.save_as, "%s", typed);
+	return web_save_as_name(&web, out, size);
+}
+static void test_menus(void)
+{
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	char name[WEB_SAVE_NAME];
+	/* a page to save */
+	char *page = strdup("<title>Quay</title><p>The quay.");
+	web_open(&web, "http://example.test/dir/quay.html");
+	web_page(&web, "http://example.test/dir/quay.html", "text/html", page, strlen(page), 0);
+	int flags = menu(WEB_MENU_LOCATION);
+	CHECK(flags & WEB_REDRAW && web.focus == -1 && web.select_all, "Open Location... is Command-L: the address, chosen");
+	key(1, 0);
+	CHECK((menu(WEB_MENU_SAVE) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "Save is Command-S");
+	CHECK((key(31, DESK_MOD_META) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "and Command-S still saves from the keyboard");
+	/* Save As: the field, with the name Save would use */
+	flags = menu(WEB_MENU_SAVE_AS);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3 && !strcmp(web.save_as, "quay.html") &&
+	      strstr(web.status, "Downloads/Expedition"), "Save As... opens a name field with Save's name: %s", web.save_as);
+	web_draw(&web, &surf);
+	shot("30-save-as");
+	CHECK(!(type("x") & (WEB_SAVE | WEB_SAVE_AS)) && !strcmp(web.save_as, "quay.htmlx"), "typing edits the name, saves nothing");
+	flags = key(14, 0);	/* Backspace */
+	flags = key(28, 0);	/* Return */
+	CHECK(flags & WEB_SAVE_AS && web.focus == -3, "Return asks to save under the name; the field stays until it is saved");
+	CHECK(web_save_as_name(&web, name, sizeof name) && !strcmp(name, "quay.html"), "under the name typed: %s", name);
+	web_saved_as(&web);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "once saved the address is back");
+	/* the rules for a name */
+	CHECK(!save_name_ok("", name, sizeof name) && strstr(web.status, "Type a name"), "an empty name is refused");
+	CHECK(!save_name_ok("   ", name, sizeof name), "and one of spaces");
+	CHECK(!save_name_ok("../x", name, sizeof name) && strstr(web.status, "/"), "a name with a / is refused");
+	CHECK(!save_name_ok("a/b", name, sizeof name), "anywhere in it");
+	CHECK(!save_name_ok(".profile", name, sizeof name) && strstr(web.status, "hidden"), "a hidden name is refused");
+	CHECK(!save_name_ok("..", name, sizeof name), "and so are . and ..");
+	CHECK(!save_name_ok("a\tb", name, sizeof name), "and control characters");
+	CHECK(save_name_ok("My page.html", name, sizeof name) && !strcmp(name, "My page.html"), "a plain name is taken as it is");
+	CHECK(save_name_ok("Caf\x8e", name, sizeof name) && !strcmp(name, "Caf\xc3\xa9"), "MacRoman becomes UTF-8: %s", name);
+	char small[4];
+	CHECK(!save_name_ok("abcdef", small, sizeof small), "a name too long for the buffer is refused");
+	/* Escape cancels, Shift-Command-S opens it too */
+	flags = key(31, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3, "Shift-Command-S is Save As");
+	key(1, 0);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "Esc cancels Save As");
+	/* a Save As field and a dot at the start: Return refuses, the field stays */
+	menu(WEB_MENU_SAVE_AS);
+	snprintf(web.save_as, sizeof web.save_as, ".x");
+	flags = key(28, 0);
+	CHECK(!(flags & WEB_SAVE_AS) && web.focus == -3 && strstr(web.status, "hidden"), "Return with a refused name says why and stays");
+	key(1, 0);
+	/* About */
+	flags = menu(WEB_MENU_ABOUT);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, WEB_ABOUT_PAGE) && has(&web.doc, "no JavaScript") && has(&web.doc, "confined") &&
+	      has(&web.doc, "libcurl " WEB_LIBCURL) && has(&web.doc, "Mbed TLS " WEB_MBEDTLS) && has(&web.doc, "zlib " WEB_ZLIB) &&
+	      has(&web.doc, "version 2 or later"), "About Expedition shows about:expedition");
+	CHECK(!strcmp(web_title(&web), "About Expedition"), "titled About Expedition: %s", web_title(&web));
+	CHECK(link_named("file:///usr/share/doc/curl/COPYING") >= 0, "with the licences in /usr/share/doc");
+	web_draw(&web, &surf);
+	shot("31-about");
+	/* a page from the network may link to it: it only shows itself */
+	page = strdup("<a href=\"about:expedition\">about</a>");
+	web_open(&web, "http://evil.test/");
+	web_page(&web, "http://evil.test/", "text/html", page, strlen(page), 0);
+	flags = web_open(&web, "about:expedition");
+	CHECK(!(flags & (WEB_GO | WEB_SAVE | WEB_SAVE_AS | WEB_BOOKMARKS | WEB_PREFS)) && !strcmp(web.url, WEB_ABOUT_PAGE),
+	      "a link to it changes nothing");
+	/* the versions are those the helper is built with */
+	FILE *f = fopen("../tools/linux-apps/git.sh", "r");
+	if (f) {
+		static char sh[16384];
+		size_t n = fread(sh, 1, sizeof sh - 1, f);
+		sh[n] = 0;
+		fclose(f);
+		CHECK(strstr(sh, "curl-" WEB_LIBCURL ".tar") && strstr(sh, "mbedtls-" WEB_MBEDTLS ".tar") &&
+		      strstr(sh, "zlib-" WEB_ZLIB ".tar"), "about:expedition names the libraries git.sh builds");
+	}
+	web_close(&web);
+}
+
 /* The faces: families from style sheets, <font face> and elements, and
  * each face measured as it is drawn. */
 static int family_of(const WebItem *it) { return it ? it->style & WS_FAMILY : -1; }
@@ -3277,6 +3372,7 @@ int main(int argc, char **argv)
 	test_files_edges();
 	test_together(argv[2]);
 	test_start_order();
+	test_menus();
 	test_fonts(argv[1]);
 	test_downloads();
 	test_ftp();

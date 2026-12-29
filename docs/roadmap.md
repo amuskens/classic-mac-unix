@@ -55,10 +55,10 @@ user's shell startup files, which then ran outside the sandbox.
 
 ### Shut Down and Restart
 
-- **Shut Down** in the main Mac shuts Linux down cleanly and powers the
+- **Shut Down** in the Bluebox shuts Linux down cleanly and powers the
   machine off, as on OS X. Machines without soft power stop at a "you can
   switch off now" message.
-- **Restart** in the main Mac restarts only that Mac, which takes seconds; a
+- **Restart** in the Bluebox restarts only that Mac, which takes seconds; a
   full system restart is a separate command.
 - In extra Macs (and in the desktop's Mac windows), Shut Down closes only
   that Mac.
@@ -124,7 +124,7 @@ The desktop now connects these pieces.
 |---|---|
 | Several Macs at once, each its own Linux process with its own disk, memory, sandbox and supervisor (`macbox-run NAME`) | on main |
 | Instant start from a snapshot, with unchanged memory shared between clones | on main ([snapshots.md](snapshots.md)) |
-| A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the console Mac, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
+| A Mac in a window of the native desktop | on main: every Mac of `macbox-run` in its own window next to the Bluebox, with focus, dragging, a window menu and a close box that shuts the Mac down ([desktop.md](desktop.md), section 5) |
 | Clipboard and files between Linux and each Mac | on main ([remote-toolbox.md](remote-toolbox.md), shared folder) |
 | One clipboard for the session, between Macs and Linux, kept by the desktop (`TEXT`, `styl`, `PICT`; a Mac gets it only when the user brings its window forward) | on main ([desktop.md](desktop.md) "Clipboard") |
 | App Macs: a Mac that boots straight into one application on a shared frozen System disk, starts from a snapshot of the running application (clones in 0.2-0.35 s in QEMU, about 0.8 MB private memory each) and ends when the application quits (`doas macbox-app APP`) | on main ([app-macs.md](app-macs.md)); documents saved into ~/Mac stay there (ExtFS refuses to delete an open file, as HFS does) |
@@ -256,7 +256,7 @@ How it fits:
   events. Phase 1 (dialogs, clipboard) is on main; phase 2 is a design only
   ([remote-toolbox.md](remote-toolbox.md)).
 - **It could be the Finder Mac's startup application** instead of the real
-  Finder (the boot blocks name the startup application), so the main Mac
+  Finder (the boot blocks name the startup application), so the Bluebox
   becomes a light shell for this Finder.
 - **It ties into one app per Mac:** opening a document from it starts the
   right app Mac using the routing described in section 3.

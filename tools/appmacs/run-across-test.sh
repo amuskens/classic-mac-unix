@@ -5,7 +5,7 @@
 #   tools/appmacs/run-across-test.sh [OUTDIR] [PARTS]   (default out/across-test, switch,open)
 #   tools/appmacs/run-across-test.sh --interactive   (manual session, temporary overlays)
 # out/across-console.dsk: images/system753.dsk with Linux Toolbox in Startup
-# Items (scripts/install-mac-apps.sh --copy), the console Mac's disk;
+# Items (scripts/install-mac-apps.sh --copy), the Bluebox's disk;
 # out/appbase.dsk: the app base disk (tools/appmacs/mkappdisk.sh). The test
 # reads both through qcow2 overlays.
 set -euo pipefail

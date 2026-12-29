@@ -30,7 +30,7 @@ ether slirp
 extfs ~/Mac
 bootdrive 0
 bootdriver 0
-# Sandbox (docs/sandbox.md). This is the console Mac, "main"; its XPRAM is
+# Sandbox (docs/sandbox.md). This is the Bluebox, "main"; its XPRAM is
 # in /var/lib/macbox/main/USER (%u = the user, %i = the instance), a folder
 # of the user's inside root's folders. "sandbox all" is the default: if this
 # kernel cannot apply a layer, the Mac does not start. "sandbox all

@@ -48,7 +48,7 @@ typedef struct {
 /* Open a dialog over OWNER (the Mac's window) for the client COOKIE.
  * ROOT is the Mac's shared folder (absolute). PLACES are the NPLACES other
  * places the user may choose in, and WHO names the Mac in the question
- * that grants one ("Photoshop", "Mac OS"; grants_who; fdlg_question says
+ * that grants one ("Photoshop", "Bluebox"; grants_who; fdlg_question says
  * when it is left out). 0, or an errno value:
  * EBUSY (this Mac has one open, or too many), EINVAL (malformed request),
  * ENOENT (the shared folder cannot be read as the session's user). */

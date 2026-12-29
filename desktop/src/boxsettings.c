@@ -385,13 +385,19 @@ int box_scanner(int argc, char **argv)
 int box_request(int argc, char **argv)
 {
 	int route = !strcmp(argv[0], "box-route");
-	if ((route ? argc != 2 : argc != 5 && argc != 6) || !valid_key(argv[1]))
+	/* box-route KEY [bluebox|private]: where KEY's next launch runs. The
+	 * word overrides its saved setting for this launch only (Open in
+	 * Bluebox, Open in Own MacBox); empty means as saved. */
+	int once = route && argc == 3 ? !strcmp(argv[2], "bluebox") ? BOX_ROUTE_BLUEBOX
+	                              : !strcmp(argv[2], "private") ? BOX_ROUTE_PRIVATE : *argv[2] ? -1 : 0 : 0;
+	if ((route ? argc != 2 && argc != 3 : argc != 5 && argc != 6) || !valid_key(argv[1]) || once < 0)
 		return 1;
 	DeskConn c;
 	if (desk_connect(&c, "MacBox Settings"))
 		return 1;
 	struct desk_box_settings req = {.h = {route ? DESK_BOX_ROUTE : DESK_BOX_SETTINGS, sizeof req, 0}};
 	strcpy(req.key, argv[1]);
+	if (route) req.shareable = once;
 	if (!route) {
 		snprintf(req.name, sizeof req.name, "%s", argv[2]);
 		Partition p = parse_size(argc == 6 ? argv[5] : NULL);
@@ -606,9 +612,10 @@ static int controls(UiControl *c)
 		return n;
 	}
 	if (personal) {
-		c[n++] = (UiControl){PRIVATE, UI_RADIO, rect_make(16,30,149,20), "Private MacBox",
+		/* Run in: where the application starts when it is opened */
+		c[n++] = (UiControl){PRIVATE, UI_RADIO, rect_make(102,30,128,20), "Its own MacBox",
 		                     !edit.shared, .group=1};
-		c[n++] = (UiControl){SHARED, UI_RADIO, rect_make(182,30,150,20), "Use main Mac",
+		c[n++] = (UiControl){SHARED, UI_RADIO, rect_make(238,30,100,20), "Bluebox",
 		                     edit.shared, can_share ? 0 : UI_DISABLED, .group=1};
 	}
 	int off = edit.shared ? UI_DISABLED : dim;
@@ -837,7 +844,8 @@ static void draw(void)
 	if (!personal) {
 		snprintf(line, sizeof line, "Linux sees %d MB of physical memory.", host_mb());
 		gfx_text(&s, 16, 43, line, C_GRAY5, 0);
-	}
+	} else
+		gfx_text(&s, 16, 44, "Run in", C_BLACK, 1);
 	gfx_hline(&s, 16, W - 16, 56, C_GRAY3);
 	int ink = edit.shared || !editable ? C_GRAY4 : C_BLACK;
 	gfx_text(&s, 16, 78, "Memory", ink, 1);
@@ -869,8 +877,8 @@ static void draw(void)
 	gfx_hline(&s, 16, W - 16, 154 + dy, C_GRAY3);
 	Options eff = resolve(edit, defaults, base, minimum, partition);
 	if (edit.shared) {
-		gfx_text(&s, 16, 172 + dy, "Shares the main Mac's RAM, screen and files.", C_BLACK, 1);
-		gfx_text(&s, 16, 189 + dy, "Apps in this Mac can affect each other.", C_BLACK, 0);
+		gfx_text(&s, 16, 172 + dy, "Starts at once, with the Bluebox's RAM and files.", C_BLACK, 1);
+		gfx_text(&s, 16, 189 + dy, "A crash in it can quit the other apps in the Bluebox.", C_BLACK, 0);
 	} else {
 		if (!eff.ram)
 			snprintf(line, sizeof line, "Minimum exceeds automatic memory budget.");
@@ -884,7 +892,7 @@ static void draw(void)
 			 partition.preferred, partition.minimum);
 		gfx_text(&s, 16, 189 + dy,
 			 partition.minimum ? line :
-			 personal && !can_share ? "Installed shortcuts need their private disk."
+			 personal && !can_share ? "Installed on its own disk: copy it to Mac for the Bluebox."
 			 : minimum == 2		? "Experimental minimum of 2 MB for this system."
 						: "Enter 4 to 128 MB. Quit the app before relaunching.",
 			 C_BLACK, 0);
@@ -892,7 +900,7 @@ static void draw(void)
 	int priority = edit.priority ? edit.priority : defaults.priority;
 	const char *note = error		     ? error
 			   : !editable		     ? "Administrator access required."
-			   : edit.shared	     ? "Opens inside the Mac OS window."
+			   : edit.shared	     ? "Opens inside the Bluebox window."
 			   : scanner_row && scanner_missing && scanner_value() == 1 + nscanners
 						     ? "Switch the SCSI device on before Linux starts."
 			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
@@ -914,7 +922,7 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	/* Installed applications and local copies (i- keys) run in a private
 	 * Mac that can start without the Finder; let the user keep it */
 	finder_row = req && req->key[0] == 'i';
-	/* A private MacBox can be given a scanner; the main Mac's is set in
+	/* A private MacBox can be given a scanner; the Bluebox's is set in
 	 * /etc/macbox/prefs (docs/scsi-passthrough.md) */
 	scanner_row = req != NULL;
 	ext_view = 0;

@@ -87,11 +87,11 @@ int main(void)
 	CHECK(p.opens == ROUTE_RATE_N + 1 && p.refused == 12 - ROUTE_RATE_N, "counted (%u opens, %u refused)", p.opens, p.refused);
 
 	/* which launch */
-	const char *t1[] = { "Mac OS", "SimpleText 2", "Clock", "SimpleText" };
+	const char *t1[] = { "Bluebox", "SimpleText 2", "Clock", "SimpleText" };
 	CHECK(route_target("SimpleText", t1, 4) == 2, "the front-most launch: SimpleText 2");
 	const char *t2[] = { "SimpleText", "SimpleText 3" };
 	CHECK(route_target("SimpleText", t2, 2) == 1, "\"SimpleText\" is launch 1");
-	const char *t3[] = { "SimpleTextX", "SimpleText 9", "SimpleText 22", "SimpleText 1", "Simple", "SimpleText ", "Mac OS" };
+	const char *t3[] = { "SimpleTextX", "SimpleText 9", "SimpleText 22", "SimpleText 1", "Simple", "SimpleText ", "Bluebox" };
 	CHECK(route_target("SimpleText", t3, 7) == 0, "no launch among look-alike titles");
 	CHECK(route_target("SimpleText", t3, 0) == 0, "no windows: none");
 

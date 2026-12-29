@@ -6,8 +6,8 @@
 # out/appbase.dsk: images/system753.dsk with SimpleText copied into the
 # System Folder (tools/appmacs/mkappdisk.sh); the test reads it through a
 # qcow2 overlay and checks afterwards that nothing was written to it.
-# out/appmacs/console.dsk: a 1 MB stand-in for the console Mac's disk (sda,
-# what /etc/macbox/prefs names; no console Mac runs in the test).
+# out/appmacs/console.dsk: a 1 MB stand-in for the Bluebox's disk (sda,
+# what /etc/macbox/prefs names; no Bluebox runs in the test).
 set -euo pipefail
 clean=${COPLAND_SYSTEM753:-out/system753}
 cd "$(dirname "$0")/../.."

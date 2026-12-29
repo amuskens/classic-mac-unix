@@ -57,7 +57,7 @@ use the network as you. That is why Linux asks before the first shell of
 each session, and why the extra Macs started with `macbox-run` have no
 Linux Terminal unless their instance file turns it on. If the question
 appears when you did not open Linux Terminal, press Esc. `nolinuxterminal
-true` in `/etc/macbox/prefs` turns the Terminal off for the console Mac.
+true` in `/etc/macbox/prefs` turns the Terminal off for the Bluebox.
 In the native desktop's window mode macbox cannot draw the question, so
 the Terminal is off there unless the prefs say `linuxterminalconfirm
 false`.

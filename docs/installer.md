@@ -343,10 +343,10 @@ Consequences of the layout:
   of the same disk; `S48volumes:7` has the same test [repo]. Both must change:
   identify the root by its label alone, and take the boot volume and the
   MacBox disks from configuration, not from partition numbers.
-- **MacBox disks become files.** There is no partition 6. The console Mac's
+- **MacBox disks become files.** There is no partition 6. The Bluebox's
   disk becomes `/var/lib/macbox/console.dsk` in the root, like the app Macs'
   `appbase.dsk` [repo]. Today `/etc/macbox/prefs` names a device and
-  `macbox-start:16` requires `/dev/sda` [repo]. A file-backed console Mac is
+  `macbox-start:16` requires `/dev/sda` [repo]. A file-backed Bluebox is
   [unverified].
 - **`/etc/macbox/bootvol` must name the user's real startup volume**, so
   MacBox keeps refusing it [repo: `macbox-start:40-45`]. Device names are not
@@ -1031,7 +1031,7 @@ that can be a long time; with no ROM it is forever.
 
 What exists: the desktop starts whenever `desktop` is on the command line,
 with no check for a ROM or a Mac disk [repo: `S49desktop:13-21`]. Without a
-ROM the Mac OS menu command shows a note worded from `S04macrom`'s result in
+ROM the Bluebox menu command shows a note worded from `S04macrom`'s result in
 `/run/copland/rom`: how to save the ROM with this app, or why the ROM found
 cannot run Mac OS (class D) [repo: `desktop/src/rom_note.h`], and idle
 snapshot preparation is never queued [repo: `server.c`]. There is no waiting state and no progress
@@ -1266,7 +1266,7 @@ OS.
 ### Stage 3: first boot with source 1
 
 `copland-setup` steps 1 to 5, 8 and 9 for the startup System Folder;
-file-backed console Mac; the Setup window and the alone state in the desktop.
+file-backed Bluebox; the Setup window and the alone state in the desktop.
 Result: on a class A machine running 7.5.3, MacBoxes appear after first boot
 and take their snapshots.
 
@@ -1372,7 +1372,7 @@ Technical unknowns that the stages resolve, collected from the text:
 - `GetNextProcess` at startup: which processes are normal there (stage 2).
 - Desktop behaviour without `widgets.bin` and `application.rsrc`; generating
   them on the target (stages 2 and 3).
-- File-backed console Mac (stage 3).
+- File-backed Bluebox (stage 3).
 - Reading a user's System Folder with libhfs within sane limits; behaviour of
   a "for this Macintosh" 7.5.3 and of 7.5.3 before Revision 2 under MacBox
   (stage 3).

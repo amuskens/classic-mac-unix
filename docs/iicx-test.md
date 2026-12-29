@@ -37,6 +37,16 @@ and leave the Bench window in front. Collect `free`, `deskstat` and
 CPU check is `personality_test --asm 200`. The cache tests skip when
 the kernel refuses the privileged cache flag.
 
+The first IIcx run (build 9057aef) lost both Macs soon after the Linux
+drivers were installed: "bus error at pc 0028502a, address 20080020",
+then a SIGSEGV at 0x50f14800 in the ROM's diagnostics. The Mac's
+interrupt arrived on the frame of a 68030 page fault, where a moved PC is
+ignored ([crash handling](crash-handling.md#interrupts-on-a-68030-page-fault-frame)).
+With the fix the Mac log says once "interrupt on a format $A (or $B)
+frame left pending". `tools/crashtest/irq-frame-test.c` checks the CPU
+itself without a Mac (build command in the file): on a real 68030 its
+"keep" line should report lost moves and its "fix" line none.
+
 ## Reproduce the build
 
 Build the standard 030/040 kernel and userland with `scripts/build.sh`.

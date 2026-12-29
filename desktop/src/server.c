@@ -2618,7 +2618,8 @@ static void client_message(int slot)
 		if (m.h.type == DESK_BOX_SETTINGS)
 			box_open(sess_uid, &m.box, 0);
 		else {
-			int shared = box_shared(sess_uid, m.box.key);
+			int shared = m.box.shareable == BOX_ROUTE_BLUEBOX ? 1
+			           : m.box.shareable == BOX_ROUTE_PRIVATE ? 0 : box_shared(sess_uid, m.box.key);
 			struct desk_hdr answer = {DESK_BOX_ROUTE, sizeof answer, shared};
 			if (shared) plat_command(CMD_MACOS);
 			else if (!strncmp(m.box.key, "p-", 2) && route_app_ok(m.box.key + 2) &&
@@ -3442,7 +3443,7 @@ void plat_command(int cmd)
 	}
 	case CMD_MACOS: {
 		hide_boot_mac = 0; /* explicit request during boot */
-		/* the console Mac (macbox-start): the Mac window without a close
+		/* the Bluebox (macbox-start): the Mac window without a close
 		 * box (macbox-run's Macs have one, and any title they like) */
 		Win *mac = NULL;
 		for (int i = 0; i < wm_nwins && !mac; i++)
@@ -3451,7 +3452,7 @@ void plat_command(int cmd)
 		if (mac) {
 			wm_select(mac);
 		} else if (access("/usr/bin/macbox", X_OK)) {
-			wm_note("Mac OS", "Mac OS cannot start: macbox is not installed.", 280, 60, -1, -1);
+			wm_note("Bluebox", "The Bluebox cannot start: macbox is not installed.", 280, 60, -1, -1);
 		} else if (access("/etc/macbox/ROM", R_OK)) {
 			char st[256] = "";
 			FILE *f = fopen(ROM_NOTE_STATUS, "re");
@@ -3460,7 +3461,7 @@ void plat_command(int cmd)
 				st[n] = 0;
 				fclose(f);
 			}
-			wm_note("Mac OS", rom_note_text(st), 360, 112, -1, -1);
+			wm_note("Bluebox", rom_note_text(st), 360, 112, -1, -1);
 		} else
 			spawn("desk-macos");
 		break;
@@ -3487,7 +3488,7 @@ void plat_panel_open(const char *name)
 		spawn_argv(argv);
 		return;
 	}
-	wm_note("Control Panels", "Start Mac OS to open this panel.", 260, 62, -1, -1);
+	wm_note("Control Panels", "Start the Bluebox to open this panel.", 260, 62, -1, -1);
 }
 
 static int preload_profiles(char names[][DESK_TITLE_LEN], int max)

@@ -451,6 +451,28 @@ the default route and the system-wide DNS settings. Interface names
 can change across boots. Other interface types display status even
 when they have no IPv4 address.
 
+## The clock
+
+A Mac keeps the date in its clock chip, powered by the PRAM battery. When
+that battery has run down the Mac starts in 1904 or 1956, Linux takes that
+date, and every HTTPS certificate looks "not yet valid": Expedition, Git
+and the installer's download then fail on every secure site.
+
+When a DHCP lease comes (wired, or Wi-Fi through the BlueSCSI board; both
+use `/etc/udhcpc.script`), `/usr/sbin/set-clock` checks the year. If it
+is before 2026 it asks NTP for the time once, from the servers the DHCP
+server names and then `pool.ntp.org`, with BusyBox's `ntpd -q`, for at
+most a minute, in the background. The result is one line in
+`/run/set-clock.log`. If no server answers, the next lease tries again.
+
+A clock that reads 2026 or later is left alone: it is the user's, and
+stepping the realtime clock under a running MacBox disturbs its Time
+Manager and any timed test (see [quadra-speed.md](quadra-speed.md)). So
+on a Mac whose battery is good nothing changes. `SET_CLOCK_ALWAYS=1 set-clock`
+sets it whatever it reads. The clock chip itself is not written: the
+next start reads the chip again, and the date is set again then. Set the
+date in Mac OS's Date & Time control panel to keep it.
+
 ## BlueSCSI v2 Wi-Fi
 
 The Linux driver runs in user space and uses the kernel's SCSI generic
