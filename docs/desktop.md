@@ -716,6 +716,20 @@ same fault and has the same fix.
   `DESK_WM_GAP` (2): the desktop keeps the old window's pixels instead of
   showing its desktop, the dock and a focus change for a moment. The
   next window's shape, or the empty one after the wait, ends it.
+* **Quitting.** An application that quits with windows open leaves them
+  to `ExitToShell`. The Process Manager takes them down and the Mac
+  paints its desktop where they were, and none of the calls above
+  announces that. The empty shape came only after the 12-tick wait, and
+  polls meanwhile showed pieces of the System 7 desktop inside the
+  windows' old shape. `ExitToShell` is patched as well. Its stub runs
+  one EMUL_OP and jumps to the original, which never returns. When the
+  target application is in front and running, macbox sends the shape
+  without its windows from the Mac thread before the original runs. The
+  windows are still on the screen then. After that the quitting
+  application's windows are not sent again, and there is no wait. If the
+  socket is full, `busy` is `DESK_WM_GAP` until that shape has gone. The
+  target's next idle point, at least 60 ticks later, ends this. The log
+  says `calls ExitToShell; its windows leave the desktop now`.
 * **The desktop** (`wm_app_hold` in `wm.c`) does not poll an app Mac's
   window while `busy` is set or its last `DESK_SHAPE` has another serial
   than `shape`; it looks again 10 ms later. The shape's own repaint then
@@ -741,7 +755,12 @@ traps, goes the old way. A patch below the stub that checks its caller's
 address sees the stub instead. Each patched call costs two EMUL_OPs (two
 illegal-instruction traps on a real 68k), not measured yet. Tested with
 the desktop's host tests (`make -C desktop test`) and, for the stubs,
-with Copland Classic's engine; not yet in QEMU or on a real Mac.
+with Copland Classic's engine; not yet in QEMU or on a real Mac. The
+`ExitToShell` stub is not tested at all yet. Its known limit: an
+application that patches `ExitToShell` after the stub was written runs
+its own patch first. If that patch draws or takes windows down before it
+calls on, it goes the old way. A quit that closes its windows itself
+goes through the calls above.
 
 **Closing.** The Bluebox's window ("Bluebox", from `macbox-start`) has no
 close box. The windows of `macbox-run`'s Macs have one, and it asks Mac OS
