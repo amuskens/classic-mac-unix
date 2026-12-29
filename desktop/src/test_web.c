@@ -4,13 +4,20 @@
  * desktop/tests/web, drives the view with events, plays the
  * application's part by handing it replies, and checks what it draws.
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "finder.h"
 #include "web.h"
+#include "web_css.h"
+#include "web_confine.h"
+#include "web_local.h"
 
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -197,7 +204,7 @@ static void test_urls(void)
 		WebFetch fetch;
 		web_url_file(path, out, sizeof out);
 		web_url_typed(out, typed, sizeof typed, &guessed);
-		int r = web_fetch_start(&fetch, typed, NULL, NULL, 1 << 16, WEB_NO_COOKIES);
+		int r = web_fetch_start(&fetch, typed, NULL, NULL, 1 << 16, WEB_NO_COOKIES, NULL);
 		CHECK(!r && fetch.done && fetch.n == 8 && !memcmp(fetch.buf, "<p>found", 8),
 		      "a file with # ? and %% in its name opens: %s", r ? fetch.error : "");
 		web_fetch_stop(&fetch);
@@ -2158,6 +2165,16 @@ static void test_browse(const char *pages)
 	CHECK(!(flags & WEB_BOOKMARKS) && strstr(web.status, "already"), "not twice");
 	data = web_saved(&web, &n, name, sizeof name);
 	CHECK(data && !strcmp(name, "example.test.html"), "a site is saved by its name: %s", name);
+	static const char *const folders[][2] = {
+		{ "http://example.test/news/", "news.html" }, { "ftp://example.test/pub/mac//", "mac.html" },
+		{ "http://example.test//", "example.test.html" }, { "http://example.test:8080/?q=a/b/", "example.test.html" },
+	};
+	for (int i = 0; i < 4; i++) {
+		web_open(&web, folders[i][0]);
+		web_page(&web, folders[i][0], "text/html", strdup("<p>x"), 4, 0);
+		data = web_saved(&web, &n, name, sizeof name);
+		CHECK(data && !strcmp(name, folders[i][1]), "%s is saved as %s: %s", folders[i][0], folders[i][1], name);
+	}
 	flags = key(48, DESK_MOD_META);
 	CHECK(!strcmp(web.url, "about:bookmarks") && strstr(all_text(&web.doc), "The Example"), "Command-B: the bookmarks");
 	int remove0 = -1;
@@ -2728,6 +2745,344 @@ static void test_together(const char *pics)
 	web_close(&web);
 }
 
+/* Downloads (web_url.c, web_fetch.c): what is a file to keep, the name it
+ * is kept under, and a body that is written to a file as it comes. */
+static void test_downloads(void)
+{
+	char name[80];
+	CHECK(web_download_wanted("application/zip", "", "PK\3\4", 4, "http://a.test/x.zip"), "a zip archive is downloaded");
+	CHECK(web_download_wanted("text/html", "attachment; filename=\"x.html\"", "<p>x", 4, "http://a.test/"), "an attachment is downloaded, even a page");
+	CHECK(web_download_wanted("text/plain", " Attachment", "x", 1, "http://a.test/"), "attachment in any case");
+	CHECK(!web_download_wanted("text/html", "inline; filename=\"x.html\"", "<p>x", 4, "http://a.test/"), "inline is shown");
+	CHECK(!web_download_wanted("text/html", "attachments-are-not-this", "<p>x", 4, "http://a.test/"), "only the word attachment");
+	CHECK(!web_download_wanted("text/plain", NULL, "hello", 5, "http://a.test/a.txt"), "text is shown");
+	CHECK(!web_download_wanted("image/png", "", "\x89PNG\r\n\x1a\n", 8, "http://a.test/a.png"), "a picture is shown");
+	CHECK(web_download_wanted("image/webp", "", "RIFF....WEBP", 12, "http://a.test/a.webp"), "a picture Expedition cannot show is kept");
+	CHECK(web_download_wanted("application/octet-stream", "", "\0\1\2\3", 4, "http://a.test/a.bin"), "bytes are kept");
+	CHECK(!web_download_wanted("application/octet-stream", "", "<html><p>x", 10, "http://a.test/"), "a page sent as bytes is shown");
+
+	static const struct { const char *url, *disp, *want; } names[] = {
+		{ "http://a.test/files/Stuffit%20Expander.sit?x=1", "", "Stuffit Expander.sit" },
+		{ "http://a.test/get.php?id=4", "attachment; filename=\"Disk Copy 6.3.img\"", "Disk Copy 6.3.img" },
+		{ "http://a.test/get", "attachment; filename=plain.hqx; size=3", "plain.hqx" },
+		{ "http://a.test/get", "attachment; filename=\"old.txt\"; filename*=UTF-8''caf%C3%A9%20menu.txt", "caf__ menu.txt" },
+		{ "http://a.test/get", "attachment; filename=\"../../.ssh/authorized_keys\"", "authorized_keys" },
+		{ "http://a.test/get", "attachment; filename=\"..\"", "get" },
+		{ "http://a.test/.profile", "", "profile" },
+		{ "http://a.test/a%2Fb%2F..%2Fc", "", "c" },
+		{ "http://a.test/", "", "a.test" },
+		{ "https://user@b.test:8080/", "", "b.test" },
+		{ "", "", "download" },
+		{ "http://a.test/q\x01x", "attachment; filename=\"a\\\"b\"", "a_b" },
+	};
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		web_download_name(names[i].url, names[i].disp, name, sizeof name);
+		CHECK(!strcmp(name, names[i].want), "download name for %s / %s: \"%s\", not \"%s\"", names[i].url, names[i].disp, name, names[i].want);
+	}
+	char longname[200];
+	snprintf(longname, sizeof longname, "attachment; filename=\"%0120d.tar.gz\"", 0);
+	web_download_name("http://a.test/", longname, name, sizeof name);
+	CHECK(strlen(name) == 63 && !strcmp(name + 60, ".gz"), "a long name keeps its ending: %s", name);
+	web_download_name("http://a.test/abcdef", "", name, 5);
+	CHECK(!strcmp(name, "abcd"), "a name fits what it is given: %s", name);
+
+	/* The fetch itself, with a helper that is a shell script, unconfined. */
+	char dir[] = "/tmp/test_web_dl.XXXXXX", helper[200], out[200], buf[8192];
+	if (!mkdtemp(dir)) {
+		CHECK(0, "no folder for the download test");
+		return;
+	}
+	snprintf(helper, sizeof helper, "%s/helper", dir);
+	FILE *f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'stage Looking...\\nstatus 200\\nurl http://a.test/x.zip\\ntype application/zip\\n"
+		   "length 300000\\ndisposition attachment; filename=\"x.zip\"\\n\\n'\n"
+		   "head -c 300000 /dev/zero | tr '\\0' 'z'\n");
+	fclose(f);
+	chmod(helper, 0755);
+	setenv("EXPEDITION_FETCH", helper, 1);
+	setenv("EXPEDITION_NOSANDBOX", "1", 1);
+	setenv("HOME", dir, 1);
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	WebFetch fetch;
+	CHECK(!web_fetch_start(&fetch, "http://a.test/x.zip", NULL, NULL, 4096, WEB_COOKIES, NULL), "the helper starts: %s", fetch.error);
+	fetch.sniff = 1;
+	int r = 0, sniffed = 0, fd = -1;
+	snprintf(out, sizeof out, "%s/x.zip.part", dir);
+	for (int spins = 0; spins < 200000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		if (r == 2) {
+			sniffed++;
+			CHECK(fetch.head && fetch.n - fetch.body >= WEB_SNIFF && fetch.length == 300000 &&
+			      !strcmp(fetch.disposition, "attachment; filename=\"x.zip\"") && !strcmp(fetch.type, "application/zip"),
+			      "the head and the first of the body: %zu, %lld, %s", fetch.n - fetch.body, fetch.length, fetch.disposition);
+			CHECK(web_download_wanted(fetch.type, fetch.disposition, fetch.buf + fetch.body, fetch.n - fetch.body, fetch.url), "it is a download");
+			fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			CHECK(!web_fetch_sink(&fetch, fd), "the sink takes what came");
+		}
+	}
+	CHECK(sniffed == 1 && r == 1 && !fetch.error[0] && !fetch.truncated && !fetch.sink_error,
+	      "all of it came, past the page limit: sniffed %d, %s", sniffed, fetch.error);
+	CHECK(fetch.got == 300000 && fetch.cap <= 32768, "written as it came, not kept: %lld bytes, a buffer of %zu", fetch.got, fetch.cap);
+	web_fetch_stop(&fetch);
+	if (fd >= 0) close(fd);
+	struct stat st;
+	CHECK(!stat(out, &st) && st.st_size == 300000, "the file holds all of it: %lld", (long long)st.st_size);
+	fd = open(out, O_RDONLY);
+	ssize_t got = fd >= 0 ? read(fd, buf, sizeof buf) : -1;
+	CHECK(got == (ssize_t)sizeof buf && buf[0] == 'z' && buf[sizeof buf - 1] == 'z', "the body, and not the head, is in the file");
+	if (fd >= 0) close(fd);
+
+	/* A reply shorter than WEB_SNIFF: no pause, and all of it in buf. */
+	f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\nPK'\n");
+	fclose(f);
+	web_fetch_start(&fetch, "http://a.test/y.zip", NULL, NULL, 4096, WEB_COOKIES, NULL);
+	fetch.sniff = 1;
+	r = 0;
+	for (int spins = 0; spins < 100000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		CHECK(r != 2, "no pause for a short reply");
+	}
+	CHECK(r == 1 && fetch.n - fetch.body == 2 && fetch.length == -1 && !fetch.disposition[0], "a short reply whole: %zu", fetch.n - fetch.body);
+	web_fetch_stop(&fetch);
+
+	/* A sink that cannot be written: the fetch ends, with the reason. */
+	f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\n'\nhead -c 100000 /dev/zero\n");
+	fclose(f);
+	web_fetch_start(&fetch, "http://a.test/z.zip", NULL, NULL, 4096, WEB_COOKIES, NULL);
+	fetch.sniff = 1;
+	r = 0;
+	for (int spins = 0; spins < 100000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		if (r == 2) {
+			fd = open(out, O_RDONLY);	/* read-only: every write fails */
+			web_fetch_sink(&fetch, fd);
+		}
+	}
+	CHECK(r == 1 && fetch.sink_error == EBADF && fetch.fd < 0 && fetch.pid < 0, "a write that fails ends it: %d", fetch.sink_error);
+	web_fetch_stop(&fetch);
+	if (fd >= 0) close(fd);
+	unlink(out);
+	unlink(helper);
+	char sub[300];
+	static const char *const made[] = { ".config/expedition-cookies", ".config" };	/* WEB_COOKIE_DIR */
+	for (int i = 0; i < 2; i++) {
+		snprintf(sub, sizeof sub, "%s/%s", dir, made[i]);
+		rmdir(sub);
+	}
+	rmdir(dir);
+	unsetenv("EXPEDITION_FETCH");
+	unsetenv("EXPEDITION_NOSANDBOX");
+}
+
+/* FTP (web_url.c, web_ftp.c, web.c): addresses, a server's listing as a
+ * page, and names typed without a scheme. */
+static void test_ftp(void)
+{
+	char out[WEB_URL_MAX];
+	int guessed = 1;
+	CHECK(web_url_scheme("FTP://a.test/") == WEB_FTP, "ftp: is a scheme of its own");
+	web_url_typed("ftp.example.org/pub", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "ftp://ftp.example.org/pub") && !guessed, "a name that begins with ftp. is FTP: %s", out);
+	web_url_typed("ftp://user:pw@a.test:2121/x y", out, sizeof out, &guessed);
+	CHECK(!strcmp(out, "ftp://user:pw@a.test:2121/x%20y"), "an ftp address typed whole: %s", out);
+	CHECK(!web_url_resolve("ftp://a.test/pub/mac/", "../../incoming/", out, sizeof out) && !strcmp(out, "ftp://a.test/incoming/"),
+	      "links resolve on an ftp page: %s", out);
+	CHECK(!web_url_resolve("ftp://a.test/pub/", "Disk%20Copy.sit", out, sizeof out) && !strcmp(out, "ftp://a.test/pub/Disk%20Copy.sit"),
+	      "a file in the folder: %s", out);
+
+	static const char unix_list[] =
+		"total 24\r\n"
+		"drwxr-xr-x    2 ftp      ftp          4096 Jan 01  2020 .\r\n"
+		"drwxr-xr-x    9 ftp      ftp          4096 Jan 01  2020 ..\r\n"
+		"drwxr-xr-x    2 ftp      ftp          4096 Mar 14 09:26 info-mac\r\n"
+		"-rw-r--r--    1 ftp      ftp        349184 Feb  3  1997 MacsBug 6.6.3.sit\r\n"
+		"-rw-r--r--    1 owner   2048 Dec 31 23:59 no-group.txt\r\n"
+		"lrwxrwxrwx    1 ftp      ftp            11 Jan 01  2020 latest -> info-mac/new\r\n"
+		"-rw-r--r--    1 ftp      ftp            12 Jan 01  2020 <b>\"bold\"</b>&x#y?z\r\n"
+		"-rw-r--r--    1 ftp      ftp      52428800 Jan 01  2020 big.img\r\n"
+		"a line the server meant for people <i>\r\n";
+	size_t n = 0;
+	char *page = web_ftp_page("ftp://a.test/pub/", unix_list, sizeof unix_list - 1, &n);
+	CHECK(page && n == strlen(page), "a listing makes a page");
+	if (page) {
+		CHECK(strstr(page, "<a href=\"info-mac/\">info-mac/</a>"), "a folder links to itself with a slash");
+		CHECK(strstr(page, "<a href=\"MacsBug%206.6.3.sit\">MacsBug 6.6.3.sit</a></td><td align=right>341 K</td><td>Feb 3 1997</td>"),
+		      "a file, its size and its date: %s", strstr(page, "MacsBug") ? strstr(page, "MacsBug") : page);
+		CHECK(strstr(page, "<a href=\"no-group.txt\">no-group.txt</a></td><td align=right>2 K"), "a line without a group");
+		CHECK(strstr(page, "<a href=\"latest\">latest</a>") && !strstr(page, "info-mac/new"), "a link by its own name only");
+		CHECK(strstr(page, "<a href=\"%3Cb%3E%22bold%22%3C%2Fb%3E%26x%23y%3Fz\">&lt;b>&quot;bold&quot;&lt;/b>&amp;x#y?z</a>"),
+		      "a name makes neither markup nor another address");
+		CHECK(strstr(page, ">50 MB<"), "large sizes in MB");
+		CHECK(strstr(page, "<td colspan=3>a line the server meant for people &lt;i></td>"), "a line in no form stays, as text");
+		CHECK(!strstr(page, "href=\".\"") && !strstr(page, "href=\"..\"") && !strstr(page, "total 24"), "no . or .. or total");
+		CHECK(strstr(page, "<a href=\"../\">Up to the folder above</a>") && strstr(page, "<title>Index of /pub/</title>"), "the way up, and a title");
+		free(page);
+	}
+	static const char dos_list[] =
+		"01-31-20  09:26AM       <DIR>          Mac Software\r\n"
+		"12-01-2019  11:05PM            1234 readme.txt\r\n";
+	page = web_ftp_page("ftp://b.test/", dos_list, sizeof dos_list - 1, &n);
+	CHECK(page && strstr(page, "<a href=\"Mac%20Software/\">Mac Software/</a>") &&
+	      strstr(page, "<a href=\"readme.txt\">readme.txt</a></td><td align=right>1 K</td><td>12-01-2019 11:05PM") &&
+	      !strstr(page, "Up to the folder above"), "a listing as DOS wrote it, at the top of the server");
+	free(page);
+	page = web_ftp_page("ftp://b.test/empty/", "total 0\n", 8, &n);
+	CHECK(page && strstr(page, "The folder is empty."), "an empty folder says so");
+	free(page);
+	page = web_ftp_page("ftp://b.test/u/", "-rw-r--r-- 1 a a 3 Jan 1 2020 caf\xc3\xa9\n", 37, &n);
+	CHECK(page && strstr(page, "charset=\"utf-8\"") && strstr(page, "caf%C3%A9"), "UTF-8 names are UTF-8");
+	free(page);
+	page = web_ftp_page("ftp://b.test/l/", "-rw-r--r-- 1 a a 3 Jan 1 2020 caf\xe9\n", 35, &n);
+	CHECK(page && strstr(page, "iso-8859-1") && strstr(page, "caf%E9"), "and the rest Latin-1");
+	free(page);
+	/* garbage of every length must not break it */
+	char junk[600];
+	for (int round = 0; round < 300; round++) {
+		size_t jn = (size_t)(rand() % (int)sizeof junk);
+		for (size_t i = 0; i < jn; i++) junk[i] = (char)(round & 1 ? "drwx- 0123456789 JanFeb:<>\n\r"[rand() % 27] : rand());
+		page = web_ftp_page("ftp://c.test/x/", junk, jn, &n);
+		CHECK(page && n == strlen(page), "a damaged listing, round %d", round);
+		free(page);
+	}
+
+	/* The view: the helper's listing is shown as a page of links. */
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_open(&web, "ftp://a.test/pub/");
+	CHECK(web.loading && !strcmp(web.req.url, "ftp://a.test/pub/"), "an ftp address is fetched");
+	web_page(&web, "ftp://a.test/pub/", WEB_FTP_LISTING, strdup(unix_list), sizeof unix_list - 1, 0);
+	/* (links as the page wrote them: web.c resolves them on its base) */
+	CHECK(!strcmp(web_title(&web), "Index of /pub/") && link_named("info-mac/") >= 0 &&
+	      link_named("MacsBug%206.6.3.sit") >= 0 && link_named("../") >= 0 && !strcmp(web.doc.base, "ftp://a.test/pub/"),
+	      "the folder's page: %s on %s", web_title(&web), web.doc.base);
+	CHECK(strstr(all_text(&web.doc), "MacsBug 6.6.3.sit") && strstr(all_text(&web.doc), "<b>\"bold\"</b>&x#y?z"),
+	      "its text, names as they are");
+	/* a page of the web that calls itself a listing is not made one */
+	web_open(&web, "http://a.test/fake");
+	web_page(&web, "http://a.test/fake", WEB_FTP_LISTING, strdup(unix_list), sizeof unix_list - 1, 0);
+	CHECK(link_named("info-mac/") < 0, "only an ftp address has its listing made a page");
+
+	/* Words that look like a name: searched for when there is no server. */
+	web_open(&web, "node.js");
+	CHECK(web.loading && !strcmp(web.req.url, "https://node.js/"), "a dotted word is tried as a name first: %s", web.req.url);
+	int flags = web_failed(&web, web.req.url, WEB_NO_SERVER "node.js could be found. Check the address and the network.");
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, WEB_SEARCH "?q=node.js"), "and searched for when there is no such server: %s", web.req.url);
+	web_open(&web, "example.org");
+	flags = web_failed(&web, web.req.url, "The server example.org did not answer.");
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://example.org/"), "a server that is there but silent: plain http next: %s", web.req.url);
+	flags = web_failed(&web, web.req.url, WEB_NO_SERVER "example.org could be found.");
+	CHECK(!(flags & WEB_GO) && !strcmp(web_title(&web), "Page not opened"), "a whole address is not searched for: %s", web_title(&web));
+	web_open(&web, "http://typo.test/");
+	flags = web_failed(&web, web.req.url, WEB_NO_SERVER "typo.test could be found.");
+	CHECK(!(flags & WEB_GO), "nor one typed with its scheme");
+}
+
+/* Signing in (web.c, web_fetch.c): a server that asks for a name and a
+ * password gets them from Expedition's own page, and from then on gets
+ * them, and no other server does. */
+static void test_signin(void)
+{
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	web_open(&web, "http://router.test/admin/");
+	int flags = web_login_asked(&web, "http://router.test/admin/", "Router \"admin\" <b>", 0);
+	CHECK(!strcmp(web.url, "about:signin") && !strcmp(web_title(&web), "Sign in to router.test") && !web.loading,
+	      "the sign-in page: %s, %s", web.url, web_title(&web));
+	CHECK(strstr(all_text(&web.doc), "Router \"admin\" <b>") && strstr(all_text(&web.doc), "not secure"),
+	      "it names what the server asked for, as text, and that the connection is not secure");
+	CHECK(web.focus > 0 && web.doc.controls[web.focus - 1].type == WC_TEXT, "the name field has the keys");
+	CHECK(!web_login_for(&web, "http://router.test/admin/"), "nothing is kept before it is given");
+	type("anders");
+	key(15, 0)	/* Tab */;
+	type("s\x8e""cret");	/* MacRoman e acute */
+	CHECK(web.focus > 0 && web.doc.controls[web.focus - 1].type == WC_PASSWORD, "Tab: the password field");
+	key(15, DESK_MOD_SHIFT);
+	CHECK(web.doc.controls[web.focus - 1].type == WC_TEXT && !strcmp(web.doc.controls[web.focus - 1].edit, "anders"), "Shift-Tab: back to the name");
+	key(15, 0);
+	flags = key(28, 0)	/* Return */;
+	CHECK(flags & WEB_GO && !strcmp(web.req.url, "http://router.test/admin/") && !web.req.post,
+	      "Return asks for the page again: %s", web.req.url);
+	const char *cred = web_login_for(&web, "http://router.test/other/page?x");
+	CHECK(cred && !strcmp(cred, "basic\nanders\ns\xc3\xa9" "cret\n"), "kept for the server, in UTF-8: %s", cred ? cred : "(none)");
+	CHECK(web_login_for(&web, "http://ROUTER.test/") && web_login_for(&web, "http://user@router.test/"), "whatever the case of its name");
+	CHECK(!web_login_for(&web, "https://router.test/") && !web_login_for(&web, "http://router.test:8080/") &&
+	      !web_login_for(&web, "http://other.test/") && !web_login_for(&web, "ftp://router.test/"),
+	      "and for no other scheme, port or server");
+	web_page(&web, "http://router.test/admin/", "text/html", strdup("<title>Admin</title><p>in"), 25, 0);
+	CHECK(!strcmp(web_title(&web), "Admin") && web.hist_n == 2 && !strcmp(web.hist[1].url, "http://router.test/admin/"),
+	      "the page takes the sign-in page's place in history: %d %s", web.hist_n, web.hist[web.hist_n - 1].url);
+	/* not taken: asked again, saying so */
+	web_open(&web, "http://router.test/admin/");
+	web_login_asked(&web, "http://router.test/admin/", "Router", 0);
+	CHECK(strstr(all_text(&web.doc), "did not take"), "a second refusal says the name and password were not taken");
+	/* a secure server's page does not warn */
+	web_open(&web, "https://files.test/");
+	web_login_asked(&web, "https://files.test/", "Files", 1);
+	CHECK(!strstr(all_text(&web.doc), "not secure"), "no warning over https");
+	key(28, 0)	/* Return */;
+	CHECK(web_login_for(&web, "https://files.test/") && !strncmp(web_login_for(&web, "https://files.test/"), "digest\n\n\n", 9),
+	      "kept to be sent as the server asked, by Digest");
+	/* the page is Expedition's own: a network page's form cannot reach it */
+	web_open(&web, "http://evil.test/");
+	web_page(&web, "http://evil.test/", "text/html",
+		 strdup("<form action=\"about:signin\"><input name=user value=x><input name=pass value=y><input type=submit></form>"), 96, 0);
+	web.focus = 1;
+	flags = key(28, 0)	/* Return */;
+	CHECK(!strstr(web.req.url, "about:") && !web_login_for(&web, "http://evil.test/"), "a page's form to about:signin keeps nothing");
+	for (int i = 0; i < WEB_LOGINS + 2; i++) {
+		char u[64];
+		snprintf(u, sizeof u, "http://h%d.test/", i);
+		web_login_asked(&web, u, "x", 0);
+		flags = key(28, 0)	/* Return */;
+	}
+	CHECK(web_login_for(&web, "http://h5.test/") && !web_login_for(&web, "http://h0.test/"), "the oldest is forgotten when there are too many");
+
+	/* The helper gets them on its standard input, before a form's body. */
+	char dir[] = "/tmp/test_web_auth.XXXXXX", helper[200];
+	if (!mkdtemp(dir)) return;
+	snprintf(helper, sizeof helper, "%s/helper", dir);
+	FILE *f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 401\\nauth digest Router\\n\\n'\necho \"args $*\"\ncat\n");
+	fclose(f);
+	chmod(helper, 0755);
+	setenv("EXPEDITION_FETCH", helper, 1);
+	setenv("EXPEDITION_NOSANDBOX", "1", 1);
+	setenv("HOME", dir, 1);
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	WebFetch fetch;
+	CHECK(!web_fetch_start(&fetch, "http://router.test/", "a=1", NULL, 4096, WEB_NO_COOKIES, "basic\nanders\npw\n"), "started: %s", fetch.error);
+	for (int spins = 0; spins < 100000 && !web_fetch_read(&fetch); spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		poll(&pf, 1, 1000);
+	}
+	CHECK(fetch.status == 401 && !strcmp(fetch.realm, "Router") && fetch.digest, "the reply asks, by Digest: %d %s", fetch.status, fetch.realm);
+	CHECK(fetch.n - fetch.body == strlen("args -p -u http://router.test/\nbasic\nanders\npw\na=1") &&
+	      !memcmp(fetch.buf + fetch.body, "args -p -u http://router.test/\nbasic\nanders\npw\na=1", fetch.n - fetch.body),
+	      "-u, and the name and password first on standard input: %.*s", (int)(fetch.n - fetch.body), fetch.buf + fetch.body);
+	web_fetch_stop(&fetch);
+	CHECK(web_fetch_start(&fetch, "ftp://router.test/", NULL, NULL, 4096, WEB_NO_COOKIES, "a\nb\n"), "none to an FTP server");
+	unlink(helper);
+	char sub[300];
+	static const char *const made[] = { ".config/expedition-cookies", ".config" };
+	for (int i = 0; i < 2; i++) {
+		snprintf(sub, sizeof sub, "%s/%s", dir, made[i]);
+		rmdir(sub);
+	}
+	rmdir(dir);
+	unsetenv("EXPEDITION_FETCH");
+	unsetenv("EXPEDITION_NOSANDBOX");
+}
+
 /* The order the application starts in (web_app.c): the window and its home
  * page first, then the confinement, and only then the bookmarks and the
  * reason Expedition is not confined, if there is one. */
@@ -2770,6 +3125,229 @@ static void test_start_order(void)
 	web_close(&web);
 }
 
+/* Expedition's File menu items (web_app.c sends them, the desktop puts
+ * them in its File menu and About in the Apple menu): each pick does what
+ * its key does, once; Save As is a field of its own with rules for the
+ * name; about:expedition is Expedition's own page. */
+static int menu(int item)
+{
+	struct desk_event e = { .kind = DESK_EV_MENU, .code = DESK_MENU_APP + item };
+	Rect damage;
+	return web_event(&web, &surf, &e, &damage);
+}
+static int save_name_ok(const char *typed, char *out, size_t size)
+{
+	snprintf(web.save_as, sizeof web.save_as, "%s", typed);
+	return web_save_as_name(&web, out, size);
+}
+static void test_menus(void)
+{
+	surface_init(&surf, pix, W, H, SW);
+	web_init(&web, 2 << 20);
+	web_resize(&web, W, H);
+	char name[WEB_SAVE_NAME];
+	/* a page to save */
+	char *page = strdup("<title>Quay</title><p>The quay.");
+	web_open(&web, "http://example.test/dir/quay.html");
+	web_page(&web, "http://example.test/dir/quay.html", "text/html", page, strlen(page), 0);
+	int flags = menu(WEB_MENU_LOCATION);
+	CHECK(flags & WEB_REDRAW && web.focus == -1 && web.select_all, "Open Location... is Command-L: the address, chosen");
+	key(1, 0);
+	CHECK((menu(WEB_MENU_SAVE) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "Save is Command-S");
+	CHECK((key(31, DESK_MOD_META) & (WEB_SAVE | WEB_SAVE_AS)) == WEB_SAVE, "and Command-S still saves from the keyboard");
+	/* Save As: the field, with the name Save would use */
+	flags = menu(WEB_MENU_SAVE_AS);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3 && !strcmp(web.save_as, "quay.html") &&
+	      strstr(web.status, "Downloads/Expedition"), "Save As... opens a name field with Save's name: %s", web.save_as);
+	web_draw(&web, &surf);
+	shot("30-save-as");
+	CHECK(!(type("x") & (WEB_SAVE | WEB_SAVE_AS)) && !strcmp(web.save_as, "quay.htmlx"), "typing edits the name, saves nothing");
+	flags = key(14, 0);	/* Backspace */
+	flags = key(28, 0);	/* Return */
+	CHECK(flags & WEB_SAVE_AS && web.focus == -3, "Return asks to save under the name; the field stays until it is saved");
+	CHECK(web_save_as_name(&web, name, sizeof name) && !strcmp(name, "quay.html"), "under the name typed: %s", name);
+	web_saved_as(&web);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "once saved the address is back");
+	/* the rules for a name */
+	CHECK(!save_name_ok("", name, sizeof name) && strstr(web.status, "Type a name"), "an empty name is refused");
+	CHECK(!save_name_ok("   ", name, sizeof name), "and one of spaces");
+	CHECK(!save_name_ok("../x", name, sizeof name) && strstr(web.status, "/"), "a name with a / is refused");
+	CHECK(!save_name_ok("a/b", name, sizeof name), "anywhere in it");
+	CHECK(!save_name_ok(".profile", name, sizeof name) && strstr(web.status, "hidden"), "a hidden name is refused");
+	CHECK(!save_name_ok("..", name, sizeof name), "and so are . and ..");
+	CHECK(!save_name_ok("a\tb", name, sizeof name), "and control characters");
+	CHECK(save_name_ok("My page.html", name, sizeof name) && !strcmp(name, "My page.html"), "a plain name is taken as it is");
+	CHECK(save_name_ok("Caf\x8e", name, sizeof name) && !strcmp(name, "Caf\xc3\xa9"), "MacRoman becomes UTF-8: %s", name);
+	char small[4];
+	CHECK(!save_name_ok("abcdef", small, sizeof small), "a name too long for the buffer is refused");
+	/* Escape cancels, Shift-Command-S opens it too */
+	flags = key(31, DESK_MOD_META | DESK_MOD_SHIFT);
+	CHECK(!(flags & (WEB_SAVE | WEB_SAVE_AS)) && web.focus == -3, "Shift-Command-S is Save As");
+	key(1, 0);
+	CHECK(web.focus == 0 && !strcmp(web.addr, web.url), "Esc cancels Save As");
+	/* a Save As field and a dot at the start: Return refuses, the field stays */
+	menu(WEB_MENU_SAVE_AS);
+	snprintf(web.save_as, sizeof web.save_as, ".x");
+	flags = key(28, 0);
+	CHECK(!(flags & WEB_SAVE_AS) && web.focus == -3 && strstr(web.status, "hidden"), "Return with a refused name says why and stays");
+	key(1, 0);
+	/* About */
+	flags = menu(WEB_MENU_ABOUT);
+	CHECK(!(flags & WEB_GO) && !strcmp(web.url, WEB_ABOUT_PAGE) && has(&web.doc, "no JavaScript") && has(&web.doc, "confined") &&
+	      has(&web.doc, "libcurl " WEB_LIBCURL) && has(&web.doc, "Mbed TLS " WEB_MBEDTLS) && has(&web.doc, "zlib " WEB_ZLIB) &&
+	      has(&web.doc, "version 2 or later"), "About Expedition shows about:expedition");
+	CHECK(!strcmp(web_title(&web), "About Expedition"), "titled About Expedition: %s", web_title(&web));
+	CHECK(link_named("file:///usr/share/doc/curl/COPYING") >= 0, "with the licences in /usr/share/doc");
+	web_draw(&web, &surf);
+	shot("31-about");
+	/* a page from the network may link to it: it only shows itself */
+	page = strdup("<a href=\"about:expedition\">about</a>");
+	web_open(&web, "http://evil.test/");
+	web_page(&web, "http://evil.test/", "text/html", page, strlen(page), 0);
+	flags = web_open(&web, "about:expedition");
+	CHECK(!(flags & (WEB_GO | WEB_SAVE | WEB_SAVE_AS | WEB_BOOKMARKS | WEB_PREFS)) && !strcmp(web.url, WEB_ABOUT_PAGE),
+	      "a link to it changes nothing");
+	/* the versions are those the helper is built with */
+	FILE *f = fopen("../tools/linux-apps/git.sh", "r");
+	if (f) {
+		static char sh[16384];
+		size_t n = fread(sh, 1, sizeof sh - 1, f);
+		sh[n] = 0;
+		fclose(f);
+		CHECK(strstr(sh, "curl-" WEB_LIBCURL ".tar") && strstr(sh, "mbedtls-" WEB_MBEDTLS ".tar") &&
+		      strstr(sh, "zlib-" WEB_ZLIB ".tar"), "about:expedition names the libraries git.sh builds");
+	}
+	web_close(&web);
+}
+
+/* The faces: families from style sheets, <font face> and elements, and
+ * each face measured as it is drawn. */
+static int family_of(const WebItem *it) { return it ? it->style & WS_FAMILY : -1; }
+
+static void test_fonts(const char *pages)
+{
+	static const struct { const char *list; int fam; } lists[] = {
+		{ "Georgia, serif", FAM_SERIF }, { "\"Times New Roman\", Times", FAM_SERIF }, { "'Palatino Linotype'", FAM_SERIF },
+		{ "Garamond", FAM_SERIF }, { "Cambria", FAM_SERIF }, { "Book Antiqua", FAM_SERIF }, { "serif", FAM_SERIF },
+		{ "Noto Serif, Georgia", FAM_SERIF }, { "Consolas, monospace", FAM_MONO }, { "Courier New", FAM_MONO },
+		{ "ui-monospace, SFMono-Regular", FAM_MONO }, { "Lucida Console", FAM_MONO }, { "Menlo", FAM_MONO },
+		{ "Monaco", FAM_MONO }, { "Fira Code", FAM_MONO }, { "DejaVu Sans Mono", FAM_MONO },
+		{ "Arial, Helvetica, sans-serif", FAM_SANS }, { "Verdana", FAM_SANS }, { "system-ui", FAM_SANS },
+		{ "-apple-system, BlinkMacSystemFont, 'Segoe UI'", FAM_SANS }, { "Source Sans Pro", FAM_SANS },
+		{ "Unheard Of, Tahoma", FAM_SANS }, { "  TIMES  ,  arial", FAM_SERIF }, { "Fancy Script, cursive", -1 },
+		{ "", -1 }, { ",,,", -1 }, { "\"\"", -1 },
+	};
+	for (unsigned i = 0; i < sizeof lists / sizeof lists[0]; i++)
+		CHECK(css_family(lists[i].list) == lists[i].fam, "font-family %s: %d", lists[i].list, css_family(lists[i].list));
+
+	size_t n;
+	char *body = slurp(pages, "fonts.html", &n);
+	WebStyles ws = { .width = 600, .max = 1 << 20 };
+	WebDoc d;
+	web_parse(&d, "http://example.test/fonts.html", "text/html", body, n, 1 << 20, &ws);
+	static const struct { const char *text; int fam; } want[] = {
+		{ "Serif heading", WS_SERIF }, { "Serif body", WS_SERIF }, { "Bold serif", WS_SERIF }, { "Italic serif", WS_SERIF },
+		{ "Sans heading", 0 }, { "Sans body", 0 }, { "code words", WS_MONO }, { "kbd", WS_MONO }, { "samp", WS_MONO },
+		{ "tt words", WS_MONO }, { "var words", 0 }, { "Mono heading", WS_MONO }, { "Mono body", WS_MONO },
+		{ "Bold mono", WS_MONO }, { "pre text", WS_MONO }, { "Sans by its list", 0 }, { "Shorthand words", WS_SERIF },
+		{ "Spaced shorthand", WS_MONO }, { "Unknown family", WS_SERIF }, { "Font face words", WS_SERIF },
+		{ "Courier face", WS_MONO }, { "span words", WS_SERIF }, { "serif code", WS_MONO }, { "Proportional pre", WS_SERIF },
+	};
+	for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++)
+		CHECK(family_of(item_with(&d, want[i].text)) == want[i].fam, "\"%s\" in family %x: %x", want[i].text, want[i].fam,
+		      family_of(item_with(&d, want[i].text)));
+	const WebItem *it = item_with(&d, "Serif heading");
+	CHECK(it && it->style & WS_BIG && it->style & WS_BOLD, "the serif heading is big and bold");
+	it = item_with(&d, "Shorthand words");
+	CHECK(it && it->style & WS_BOLD && it->style & WS_ITALIC && !(it->style & WS_BIG), "font: italic bold 12px/1.5 ...");
+	it = item_with(&d, "pre text");
+	CHECK(it && it->style & WS_PRE, "<pre> is kept as written");
+	it = item_with(&d, "var words");
+	CHECK(it && it->style & WS_ITALIC, "<var> is slanted");
+
+	/* Measured as drawn: each fragment is as wide as its characters' advances
+	 * in its face, and drawing them moves the pen exactly that far. */
+	WebLayout l = { 0 };
+	web_layout(&l, &d, 560);
+	check_layout(&l, &d, 560, "fonts.html");
+	int bad = 0, faces = 0;
+	for (int i = 0; i < l.n_frags; i++) {
+		const WebFrag *f = &l.frags[i];
+		const WebItem *fi = &d.items[f->item];
+		if (f->asc < 0 || fi->kind != WI_TEXT) continue;
+		int face = web_face(fi->style), w = 0;
+		for (uint32_t k = 0; k < f->len; k++) w += l.cw[face][(unsigned char)d.pool[f->text + k]];
+		if (w != f->w) bad++;
+		if (web_face_bundled(face)) {
+			faces |= 1 << face;
+			uint8_t tmp[64 * 40];
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 64, 40, 64);
+			if (web_face_draw(&t, face, 3, 30, (const unsigned char *)d.pool + f->text, (int)f->len, 1, l.cw[face]) - 3 != w) bad++;
+		}
+	}
+	CHECK(!bad, "%d fragments measured otherwise than drawn", bad);
+	CHECK(faces == (1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10),
+	      "the page uses the faces it asks for: %x", faces);
+	/* <pre> in Mono: its columns line up by whole characters */
+	const WebFrag *a = frag_with(&l, &d, "pre text"), *b = frag_with(&l, &d, "columns");
+	CHECK(a && b && a->x == b->x && a->w == b->w && a->w == 34 * l.cw[8]['0'], "<pre> lines up in columns");
+	web_layout_free(&l);
+	web_doc_free(&d);
+
+	/* Every bundled face: the tables agree with the strike, Mono is of one
+	 * width, every character has ink but the blanks, and the ink stays in
+	 * the line that the layout gives the face. */
+	for (int face = 0; face < WEB_FACES; face++) {
+		if (!web_face_bundled(face)) continue;
+		uint8_t cw[256], tmp[80 * 60];
+		web_face_widths(face, cw);
+		int big = face & 2, asc = big ? 20 : 10, h = big ? 30 : 15, wide = 0, blank = 0, out = 0;
+		for (int c = 32; c < 256; c++) {
+			if (face >= 8 && cw[c] != cw['0']) wide++;
+			unsigned char ch = (unsigned char)c;
+			Surface t;
+			memset(tmp, 0, sizeof tmp);
+			surface_init(&t, tmp, 80, 60, 80);
+			web_face_draw(&t, face, 20, 20 + asc, &ch, 1, 1, cw);
+			int ink = 0;
+			for (int y = 0; y < 60; y++)
+				for (int x = 0; x < 80; x++)
+					if (tmp[y * 80 + x]) {
+						ink++;
+						/* accents on capitals may reach above the line */
+						if (y >= 20 + h || y < 20 - (big ? 8 : 4)) out++;
+					}
+			if (!ink && c != ' ' && c != 0xca) blank++;
+		}
+		CHECK(!wide && !blank && !out, "face %d: %d of other widths, %d blank, %d pixels off the line", face, wide, blank, out);
+	}
+
+	/* Plain text is in Mono */
+	static const char plain[] = "plain text\nin two lines\n";
+	web_parse(&d, "http://example.test/a.txt", "text/plain", plain, sizeof plain - 1, 1 << 20, NULL);
+	it = item_with(&d, "plain text");
+	CHECK(d.kind == 2 && it && it->style & WS_MONO && it->style & WS_PRE, "plain text in Mono: kind %d", d.kind);
+	web_doc_free(&d);
+
+	if (shots) {
+		surface_init(&surf, pix, W, H, SW);
+		web_init(&web, 2 << 20);
+		web_resize(&web, W, H);
+		web_open(&web, "http://example.test/fonts.html");
+		web_page(&web, "http://example.test/fonts.html", "text/html", body, n, 0);
+		web_draw(&web, &surf);
+		shot("20-fonts");
+		web.sy = web.lay.height - (H - WEB_TOOLBAR_H - WEB_STATUS_H);
+		web_draw(&web, &surf);
+		shot("21-fonts-end");
+		body = NULL;
+		web_close(&web);
+	}
+	free(body);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 2;
@@ -2794,6 +3372,11 @@ int main(int argc, char **argv)
 	test_files_edges();
 	test_together(argv[2]);
 	test_start_order();
+	test_menus();
+	test_fonts(argv[1]);
+	test_downloads();
+	test_ftp();
+	test_signin();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;

@@ -225,13 +225,13 @@ static int put_utf8(char *out, uint32_t c)
 
 enum {
 	T_NONE, T_A, T_ADDRESS, T_AREA, T_ARTICLE, T_ASIDE, T_B, T_BASE, T_BIG, T_BLOCKQUOTE, T_BODY, T_BR, T_BUTTON,
-	T_CAPTION, T_CENTER, T_CITE, T_COL, T_DD, T_DEL, T_DETAILS, T_DFN, T_DIR, T_DIV, T_DL, T_DT, T_EM,
+	T_CAPTION, T_CENTER, T_CITE, T_CODE, T_COL, T_DD, T_DEL, T_DETAILS, T_DFN, T_DIR, T_DIV, T_DL, T_DT, T_EM,
 	T_EMBED, T_FIELDSET, T_FIGCAPTION, T_FIGURE, T_FONT, T_FOOTER, T_FORM, T_FRAME, T_H1, T_H2, T_H3, T_H4, T_H5,
-	T_H6, T_HEAD, T_HEADER, T_HR, T_HTML, T_I, T_IFRAME, T_IMG, T_INPUT, T_INS, T_LEGEND, T_LI, T_LINK,
-	T_MAIN, T_MENU, T_META, T_NAV, T_NOSCRIPT, T_OL, T_OPTGROUP, T_OPTION, T_P, T_PARAM, T_PRE, T_S,
-	T_SCRIPT, T_SECTION, T_SELECT, T_SMALL, T_SOURCE, T_STRIKE, T_STRONG, T_STYLE, T_SUMMARY, T_SVG, T_TABLE,
-	T_TBODY, T_TD, T_TEMPLATE, T_TEXTAREA, T_TFOOT, T_TH, T_THEAD, T_TITLE, T_TR, T_TRACK, T_U, T_UL,
-	T_VAR, T_WBR,
+	T_H6, T_HEAD, T_HEADER, T_HR, T_HTML, T_I, T_IFRAME, T_IMG, T_INPUT, T_INS, T_KBD, T_LEGEND, T_LI, T_LINK,
+	T_LISTING, T_MAIN, T_MENU, T_META, T_NAV, T_NOSCRIPT, T_OL, T_OPTGROUP, T_OPTION, T_P, T_PARAM, T_PLAINTEXT, T_PRE, T_S,
+	T_SAMP, T_SCRIPT, T_SECTION, T_SELECT, T_SMALL, T_SOURCE, T_STRIKE, T_STRONG, T_STYLE, T_SUMMARY, T_SVG, T_TABLE,
+	T_TBODY, T_TD, T_TEMPLATE, T_TEXTAREA, T_TFOOT, T_TH, T_THEAD, T_TITLE, T_TR, T_TRACK, T_TT, T_U, T_UL,
+	T_VAR, T_WBR, T_XMP,
 	T_OTHER		/* and above: elements Expedition has no name for */
 };
 
@@ -243,7 +243,8 @@ static const struct { const char *name; uint8_t id, flags, before, after; } tags
 	{ "base", T_BASE, TF_VOID | TF_HEAD }, { "big", T_BIG }, { "blockquote", T_BLOCKQUOTE, TF_BLOCK, 8, 8 },
 	{ "body", T_BODY, TF_TABLE }, { "br", T_BR, TF_VOID }, { "button", T_BUTTON },
 	{ "caption", T_CAPTION, TF_BLOCK | TF_TABLE, 2, 2 }, { "center", T_CENTER, TF_BLOCK }, { "cite", T_CITE },
-	{ "col", T_COL, TF_VOID }, { "dd", T_DD, TF_BLOCK }, { "del", T_DEL }, { "details", T_DETAILS, TF_BLOCK, 4, 4 },
+	{ "code", T_CODE }, { "col", T_COL, TF_VOID }, { "dd", T_DD, TF_BLOCK }, { "del", T_DEL },
+	{ "details", T_DETAILS, TF_BLOCK, 4, 4 },
 	{ "dfn", T_DFN }, { "dir", T_DIR, TF_BLOCK }, { "div", T_DIV, TF_BLOCK }, { "dl", T_DL, TF_BLOCK, 8, 8 },
 	{ "dt", T_DT, TF_BLOCK, 2, 0 }, { "em", T_EM }, { "embed", T_EMBED, TF_VOID },
 	{ "fieldset", T_FIELDSET, TF_BLOCK, 4, 4 }, { "figcaption", T_FIGCAPTION, TF_BLOCK },
@@ -253,18 +254,20 @@ static const struct { const char *name; uint8_t id, flags, before, after; } tags
 	{ "h5", T_H5, TF_BLOCK, 8, 4 }, { "h6", T_H6, TF_BLOCK, 8, 4 }, { "head", T_HEAD, TF_HEAD },
 	{ "header", T_HEADER, TF_BLOCK, 0, 4 }, { "hr", T_HR, TF_VOID | TF_BLOCK, 6, 6 }, { "html", T_HTML, TF_HEAD | TF_TABLE },
 	{ "i", T_I }, { "iframe", T_IFRAME }, { "img", T_IMG, TF_VOID }, { "input", T_INPUT, TF_VOID },
-	{ "ins", T_INS }, { "legend", T_LEGEND, TF_BLOCK }, { "li", T_LI, TF_BLOCK, 1, 0 },
-	{ "link", T_LINK, TF_VOID | TF_HEAD }, { "main", T_MAIN, TF_BLOCK }, { "menu", T_MENU, TF_BLOCK },
+	{ "ins", T_INS }, { "kbd", T_KBD }, { "legend", T_LEGEND, TF_BLOCK }, { "li", T_LI, TF_BLOCK, 1, 0 },
+	{ "link", T_LINK, TF_VOID | TF_HEAD }, { "listing", T_LISTING, TF_BLOCK, 8, 8 },
+	{ "main", T_MAIN, TF_BLOCK }, { "menu", T_MENU, TF_BLOCK },
 	{ "meta", T_META, TF_VOID | TF_HEAD }, { "nav", T_NAV, TF_BLOCK, 4, 4 }, { "noscript", T_NOSCRIPT, TF_HEAD },
 	{ "ol", T_OL, TF_BLOCK }, { "optgroup", T_OPTGROUP }, { "option", T_OPTION }, { "p", T_P, TF_BLOCK, 8, 8 },
-	{ "param", T_PARAM, TF_VOID }, { "pre", T_PRE, TF_BLOCK, 8, 8 }, { "s", T_S },
-	{ "script", T_SCRIPT, TF_HEAD }, { "section", T_SECTION, TF_BLOCK }, { "select", T_SELECT }, { "small", T_SMALL },
+	{ "param", T_PARAM, TF_VOID }, { "plaintext", T_PLAINTEXT, TF_BLOCK, 8, 8 }, { "pre", T_PRE, TF_BLOCK, 8, 8 },
+	{ "s", T_S }, { "samp", T_SAMP }, { "script", T_SCRIPT, TF_HEAD }, { "section", T_SECTION, TF_BLOCK },
+	{ "select", T_SELECT }, { "small", T_SMALL },
 	{ "source", T_SOURCE, TF_VOID }, { "strike", T_STRIKE }, { "strong", T_STRONG }, { "style", T_STYLE, TF_HEAD },
 	{ "summary", T_SUMMARY, TF_BLOCK }, { "svg", T_SVG }, { "table", T_TABLE, TF_BLOCK | TF_TABLE, 8, 8 },
 	{ "tbody", T_TBODY, TF_TABLE }, { "td", T_TD, TF_TABLE }, { "template", T_TEMPLATE, TF_HEAD },
 	{ "textarea", T_TEXTAREA }, { "tfoot", T_TFOOT, TF_TABLE }, { "th", T_TH, TF_TABLE }, { "thead", T_THEAD, TF_TABLE },
-	{ "title", T_TITLE, TF_HEAD }, { "tr", T_TR, TF_BLOCK | TF_TABLE }, { "track", T_TRACK, TF_VOID }, { "u", T_U },
-	{ "ul", T_UL, TF_BLOCK }, { "var", T_VAR }, { "wbr", T_WBR, TF_VOID }
+	{ "title", T_TITLE, TF_HEAD }, { "tr", T_TR, TF_BLOCK | TF_TABLE }, { "track", T_TRACK, TF_VOID }, { "tt", T_TT },
+	{ "u", T_U }, { "ul", T_UL, TF_BLOCK }, { "var", T_VAR }, { "wbr", T_WBR, TF_VOID }, { "xmp", T_XMP, TF_BLOCK, 8, 8 }
 };
 enum { N_TAGS = sizeof tags / sizeof tags[0] };
 
@@ -1188,6 +1191,12 @@ static int width_attr(const Parser *P)
 	return v;
 }
 
+/* A style in one of the families (FAM_SANS, FAM_SERIF, FAM_MONO). */
+static uint16_t family(uint16_t style, int fam)
+{
+	return (uint16_t)((style & ~WS_FAMILY) | (fam == FAM_SERIF ? WS_SERIF : fam == FAM_MONO ? WS_MONO : 0));
+}
+
 /* How each kind of element looks unless the page says otherwise. */
 static void defaults(Parser *P, int tag)
 {
@@ -1218,9 +1227,12 @@ static void defaults(Parser *P, int tag)
 		break;
 	case T_SMALL: st->size = (uint16_t)(st->size * 83 / 100); break;
 	case T_BIG: st->size = (uint16_t)(st->size * 117 / 100); break;
-	case T_PRE:
+	case T_PRE: case T_LISTING: case T_XMP: case T_PLAINTEXT:
 		st->pre = 1;
-		st->style |= WS_PRE;
+		st->style = family(st->style, FAM_MONO) | WS_PRE;
+		break;
+	case T_CODE: case T_KBD: case T_SAMP: case T_TT:
+		st->style = family(st->style, FAM_MONO);
 		break;
 	case T_BLOCKQUOTE: case T_DD:
 		if (st->indent + 5 <= MAX_INDENT) st->indent += 5;
@@ -1293,6 +1305,10 @@ static void presentation(Parser *P, int tag, unsigned flags)
 			st->has_ink = 1;
 			st->ink = (uint8_t)c;
 		}
+		char face[120];
+		int fam;
+		if (attr_text(P, attr(P, "face"), face, sizeof face, 0) && (fam = css_family(face)) >= 0)
+			st->style = family(st->style, fam);
 		char sz[8];
 		if (attr_text(P, attr(P, "size"), sz, sizeof sz, 0)) {
 			static const uint16_t sizes[8] = { 63, 63, 83, 100, 117, 150, 200, 300 };
@@ -1319,6 +1335,7 @@ static void css_apply(Parser *P, int tag, const CssStyle *cs, int block)
 	State *st = &P->st;
 	const State *outer = P->depth ? &P->stack[P->depth - 1].saved : st;
 	if (HAS(cs, CP_WEIGHT)) st->style = (uint16_t)(cs->v[CP_WEIGHT] ? st->style | WS_BOLD : st->style & ~WS_BOLD);
+	if (HAS(cs, CP_FAMILY)) st->style = family(st->style, cs->v[CP_FAMILY]);
 	if (HAS(cs, CP_SLANT)) st->style = (uint16_t)(cs->v[CP_SLANT] ? st->style | WS_ITALIC : st->style & ~WS_ITALIC);
 	if (HAS(cs, CP_DECO)) {
 		/* Lines drawn through or under text reach what is inside, and
@@ -1665,7 +1682,7 @@ static void start_tag(Parser *P, int tag)
 		}
 		P->st.cell = d->n_items;
 		break;
-	case T_PRE:
+	case T_PRE: case T_LISTING: case T_XMP: case T_PLAINTEXT:
 		if (P->p < P->end && *P->p == '\n') P->p++;
 		else if (P->end - P->p > 1 && P->p[0] == '\r' && P->p[1] == '\n') P->p += 2;
 		break;
@@ -2194,7 +2211,7 @@ static int parse(WebDoc *d, const char *url, const char *type, const char *body,
 	}
 	if (d->kind == 2) {
 		P->st.pre = 1;
-		P->st.style = WS_PRE;
+		P->st.style = WS_PRE | WS_MONO;
 		mode = 0;
 	} else scan_sheets(P, ws);
 	/* <article> marks the main part of a page that has one of it and no

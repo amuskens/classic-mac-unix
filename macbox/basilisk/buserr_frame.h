@@ -40,4 +40,33 @@ static inline uint32_t macbox_buserr_formatvec(uint32_t fv, int cpu_type)
 	return fv;
 }
 
+/*
+ * macbox_frame_redirectable() answers a different question, for a signal
+ * that arrives on its own (SIG_IRQ, the Mac's interrupt): may the handler
+ * send the interrupted code elsewhere by changing the PC and A7 in the
+ * ucontext? Linux delivers such a signal on the way back from whatever
+ * exception is returning to user mode. On a 68020 or 68030 that is often a
+ * page fault: every first touch of a page of Mac RAM, and every page the
+ * kernel reclaimed and has to read in again, is a bus error with a format
+ * $A or $B frame. A 68882 that lets the CPU take an interrupt while it is
+ * busy leaves a format $9 (coprocessor mid-instruction) frame. RTE from $A
+ * or $B continues the faulting instruction from the CPU's internal state
+ * and does not start at the new PC; RTE from $9 resumes the FPU
+ * instruction's dialog with the coprocessor, which a move would break. A
+ * handler that pushes the Mac's interrupt frame and moves the PC therefore
+ * leaves the frame on the Mac's stack and returns into the code it
+ * interrupted, 8 bytes lower and at virtual IPL 1. The next RTS pops the frame's SR word and the high
+ * word of its PC as an address (macbox on a IIcx: "bus error at pc ...,
+ * address 20080020"). The interrupt must then stay pending until the next
+ * point where it can be taken (the next tick, trap or lowered IPL).
+ * Format 0 and the 68040's format 7 (restarted at the PC) can be
+ * redirected; Snow and QEMU restart every frame at the PC and do not show
+ * the difference.
+ */
+static inline int macbox_frame_redirectable(uint32_t fv)
+{
+	unsigned format = (fv >> 12) & 15;
+	return format != 0x9 && format != 0xa && format != 0xb;
+}
+
 #endif

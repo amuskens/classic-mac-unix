@@ -21,8 +21,27 @@ or named after `deskweb` is the one file outside its own folders and
 `/usr/share/doc` that Expedition can read in that window, with the files
 beside it where [Local files](#local-files) says so. Type an address or
 some words in the address field and press Return. A name without `http://`
-is tried over HTTPS first and then over plain HTTP. Words that are not an
-address are searched for.
+is tried over HTTPS first and then over plain HTTP; a name that begins
+with `ftp.` (`ftp.example.org/pub`) is opened over FTP. Words that are not
+an address are searched for, and so is something that looks like a name
+but names no server (`node.js`): the search is the answer, not a page that
+says there is no such server. An address typed with its `http://` or
+`https://` is never searched for.
+
+The File menu has, while an Expedition window is in front:
+
+| File menu | key | what it does |
+|---|---|---|
+| New Window | Command-N | opens another Expedition window (the desktop starts it) |
+| Open Location... | Command-L | goes to the address field, its text chosen |
+| Save | Command-S | saves the page or file in Downloads/Expedition |
+| Save As... | Shift-Command-S | asks for a name in place of the address, then saves under it in Downloads/Expedition |
+| Close Window | Command-W | |
+| Quit | Command-Q | |
+
+**About Expedition...** is at the top of the Apple menu while its window
+is in front. It shows `about:expedition`: what Expedition is and does not
+do, that it is confined, and the libraries its helper uses.
 
 | action | keys | toolbar |
 |---|---|---|
@@ -32,7 +51,7 @@ address are searched for.
 | stop loading | Command-. or Escape | red stop sign (replaces Reload while loading) |
 | home page | | blue-roofed house |
 | scroll | arrow keys, Space, Page Up, Page Down, Home, End, the wheel | scroll bar |
-| next field of a form | Tab | click the field |
+| next field of a form | Tab (Shift-Tab: the one before) | click the field |
 | find in the page, find again (back) | Command-F, Command-G (Shift-Command-G), Return in the find field | |
 | select text, copy it | drag across it (Shift-click extends), Command-A, Command-C | Edit menu |
 | copy the address or a field, paste | Command-C, Command-V | Edit menu |
@@ -41,7 +60,8 @@ address are searched for.
 | reader view, on and off | Command-E | |
 | the page in view through FrogFind | Shift-Command-E | |
 | pictures off and on | Command-I | |
-| save the page or file in Downloads/Expedition | Command-S | |
+| save the page or file in Downloads/Expedition, under another name | Command-S, Shift-Command-S | File menu |
+| stop a download (when no page is loading) | Command-. or Escape | |
 | close | Command-W | close box |
 
 The Dock's Expedition tile comes right after Terminal's. It starts
@@ -84,13 +104,116 @@ Command-S saves what is in view, exactly as it came, in
 `~/Downloads/Expedition`, the one folder of yours that Expedition can read
 and write (see [Confinement](#confinement)). The file is
 named after the last part of its address, with `.html` added to a page
-without an ending and a number added if the name is taken. A file
-Expedition cannot show (an archive, a PDF) is saved the same way, but
-only if all of it came: one fetch may take at most half the page budget
-(see Memory), so a large download is refused rather than kept in part.
+without an ending and a number added if the name is taken.
+
+### FTP
+
+`ftp://` addresses open FTP servers, the way the Info-Mac and other
+archives of Mac software were reached. A folder is shown as a page: its
+folders and files in the order the server lists them, each with its size
+and date, and a link to the folder above. A file is downloaded (see
+Downloads below), or shown if it is a page, plain text or a picture
+Expedition can show. `ftp://ftp.example.org/pub` without the last `/`
+opens the folder `pub` when there is no file of that name.
+
+Expedition signs in as `anonymous`, as archives expect, unless the address
+gives a name and a password (`ftp://name:password@host/`). FTP sends both,
+and every file, as they are: anyone on the way can read them. There is no
+FTP over TLS. Connections are passive only (the server waits for
+Expedition, never the other way), which works through home routers; a
+server that answers only active connections cannot be used. A listing is
+read in the form Unix's `ls -l` writes and in the form Microsoft's servers
+write; a line in another form is shown as it is, without a link. Names in
+UTF-8 are shown as such, and other names as Latin-1. No cookies go to an
+FTP server, and a page on one cannot send a form.
+
+### Signing in
+
+A server that answers 401 and asks for a name and a password (HTTP Basic
+or Digest, as a router's settings page or a members' folder does) gets
+Expedition's own page, **Sign in to HOST**. It names what the server said
+it wanted (its realm, shown as text) and, over plain HTTP, warns that
+anyone on the way can read what is sent. Type the name, Tab, the
+password, and Return: the page is asked for again with them, and takes
+the sign-in page's place in history. A server that refuses them again
+gets the page again, saying so.
+
+- The name and password are kept in memory until Expedition quits, for
+  that scheme, host and port only, and sent to nothing else: not to
+  another port of the host, not over https when given over http. Four
+  servers are kept; a fifth makes Expedition forget the oldest.
+- They go to the helper on its standard input (`-u`: the way, the
+  name and the password, a line each, before any form's body), never in its arguments, where `ps` would show them, and never
+  to an FTP server (FTP takes them in the address).
+- The page is `about:signin`, made by Expedition, and its form is read
+  by Expedition, never sent. A page from the network cannot make it or
+  send a form to it.
+- Basic sends the password as it is, Digest a hash of it. Expedition
+  keeps the way the server asked for with the name and password, so
+  that Basic goes with the first request and costs no extra round trip;
+  Digest needs the server's challenge first and so takes two. Neither is
+  a login form on a web page (that is an ordinary form with cookies),
+  and neither is kept on disk.
+
+### Downloads
+
+A link to a file that Expedition cannot show (an archive, a disk image, a
+PDF, a program for a Mac) downloads it into `~/Downloads/Expedition`, and so
+does any reply the server marks as an attachment (`Content-Disposition:
+attachment`), even a page. Expedition decides when the head of the reply
+and its first kilobyte have come, from the type the server gives and from
+those bytes: pages, plain text and the pictures it can show (PNG, JPEG,
+GIF, BMP) are shown, everything else is kept. The page in view stays, and
+you can go on reading and following links while the file comes. The
+status line counts it, against its size when the server gives one:
+
+    Downloading "MacsBug 6.6.3.sit": 120 K of 341 K. Command-. stops it.
+
+The file is written as it arrives, as `NAME.part`, and takes its own name
+when all of it is there: the name the server gives it, else the last part
+of its address, with a number added if that name is taken. Letters a file
+name should not have (`/`, control characters, letters outside ASCII)
+become `_`, and a leading dot is dropped, so a download is never a hidden
+file. A download that is stopped, that breaks off, or that the disk cannot
+take leaves nothing behind: its `.part` file is removed, and the status
+line says why. So does closing the window.
+
+One download runs at a time; a second is refused while the first goes on,
+and the status line says so. Command-. or Escape stops the download when
+no page is loading (when one is, they stop the page first). A download
+stops when the disk would have less than 8 MB left, because
+`~/Downloads` is on the system's own disk (a disk that gives no size,
+such as the ramfs of a Mac running from its initramfs, is not checked),
+and at 1 GB, the largest file
+Expedition may write (see [Limits](#limits)). The download's own memory is
+a small buffer, whatever its size: the page budget (see Memory) holds only
+for what is shown.
+
+A file that is opened from Finder is opened by Finder's rules for its
+ending, not Expedition's: see [What a page that took over can still
+do](#what-a-page-that-took-over-can-still-do).
+
 `view-source:` before an address (Command-U) shows the page's HTML as
 text; Command-S saves that source the same way, and not if it was cut
 short.
+
+**Save As...** (Shift-Command-S) puts a name field where the address is,
+like the find field, holding the name Save would use. Return saves under
+the name typed, Esc puts the address back. It saves in
+`~/Downloads/Expedition` too, and only there: the confined process can
+write nowhere else, and its restricted connection gets no file dialog
+from the desktop (see [Confinement](#confinement)), so there is no
+folder to choose. A name may not be empty, have a `/` in it or begin
+with a dot. A name that is already in the folder is not written over:
+the status line says so and the field stays open for another name (move
+or remove the old file in Finder to use its name).
+
+The menus come from Expedition as an ordinary application menu titled
+File, which the desktop merges into its own File menu, with About marked
+for the Apple menu ([sdk.md](sdk.md#menus)). New Window is the desktop's
+own: Expedition cannot start a program, and is not asked to. The keys
+work the same from the address field. Under a desktop that does not take
+Expedition's menus the same keys still work in the window.
 
 ## Reading
 
@@ -259,8 +382,8 @@ address, escaped (checked against the links in FrogFind's own results on
   QEMU on the same day, alone and from the confined browser (see Tests);
   it has not been tried on a Mac, where that handshake is the slow part.
   Searches still go over plain HTTP (see below).
-- A name and password in the address (`https://user:secret@host/`) are
-  not sent.
+- A name and password in the address (`https://user:secret@host/`), or
+  given on the sign-in page, are not sent.
 - Nothing is offered or sent for an address FrogFind could not fetch: a
   file, a host that is a number (`192.168.1.1`), a name without a dot
   (`intranet`), or one that ends in local, localhost, localdomain, lan,
@@ -301,7 +424,7 @@ not a blocker of advertising.
 | | |
 |---|---|
 | Pages | HTML in UTF-8, Latin-1 or Windows-1252, and plain text. Characters outside MacRoman become their nearest ASCII form or `?`. |
-| Text | Headings, paragraphs, bold, italic (slanted from the plain font), underline, strike-through, lists, block quotes, rules and preformatted text. One font in two sizes. |
+| Text | Headings, paragraphs, bold, italic (slanted from the upright face), underline, strike-through, lists, block quotes, rules and preformatted text. Three families in two sizes, regular and bold: see [Fonts](#fonts). |
 | Style sheets | See below. |
 | Tables | Laid out in columns: each column as wide as its contents want, shared out when the window is narrower, with `colspan`, `width`, `cellpadding`, `border`, `align`, `valign`, `bgcolor` and captions, and tables in cells six deep. Not `rowspan`, nor CSS widths, borders or `display: table`. A table that cannot fit the window, or has more than 64 columns, has its cells set one after another. |
 | Pictures | PNG, JPEG, GIF (first frame) and BMP, through [Preview](preview.md)'s decoders, dithered to the screen's colours. At most 64 a page. SVG, WebP and AVIF are not fetched; the picture's description is shown in a box. Command-I turns pictures off; counting pixels are never fetched (see Reading). |
@@ -311,7 +434,7 @@ not a blocker of advertising.
 | Local files | `file:///path` or a path in the address field, or a bookmark, for files in `~/Downloads/Expedition` and `/usr/share/doc`; a double-click in Finder or `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
 | Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
-| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
+| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), fonts that pages download (`@font-face`: pages get the bundled faces instead, see [Fonts](#fonts)), frames, video and sound, more than one download at a time, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
@@ -320,6 +443,44 @@ answered Expedition's requests with a test for robots that needs scripts.
 `WEB_SEARCH` in `desktop/src/web.h` names the service. FrogFind's results
 lead to its own reader, not to the sites: what Reading says of that reader
 holds for them too.
+
+## Fonts
+
+Pages are drawn in three families, each regular and bold, at a body size
+and at a big size (headings, and text at 150% or more):
+
+| family | body | big | for |
+|---|---|---|---|
+| Sans | the desktop's font: Geneva 9 from the Quadra ROM, or Desk Sans | Expedition Sans, 24 pixels | Arial, Helvetica, Verdana, Tahoma, `system-ui`, `sans-serif`, and pages that name no family |
+| Serif | Expedition Serif, 13 pixels | Expedition Serif, 24 pixels | Times, Times New Roman, Georgia, Garamond, Palatino, Book Antiqua, Cambria, `serif` |
+| Mono | Expedition Mono, 12 pixels (7 wide) | Expedition Mono, 24 pixels | Courier, Courier New, Consolas, Menlo, Monaco, Lucida Console, `monospace`, `ui-monospace` |
+
+The Expedition faces are one-bit glyphs made from the Liberation fonts
+2.1.5, which have the widths of Arial, Times New Roman and Courier New, by
+[mkwebfont.py](../desktop/tools/mkwebfont.py) and kept in `desk`
+(`desktop/src/web_font_data.h`; [licence](../rootfs/usr/share/licenses/web-fonts.txt)).
+They cover MacRoman 32 to 255 and take 63 KB of the program: `desk` grows by 64 KB, about 4%, and the pages are shared by every desktop client like the rest of its text.
+Nothing is rendered from outlines on the Mac. Italic is the upright face
+slanted, as before.
+
+A family comes from `font-family`, the `font` shorthand and `<font
+face>`: the first name in the list that Expedition knows wins, and a name
+not in its list goes by what it says of itself (Fira Code is Mono, Noto
+Serif is Serif, Source Sans Pro is Sans). A list with no name it knows
+changes nothing. `<pre>`, `<code>`, `<kbd>`, `<samp>`, `<tt>`,
+`<listing>`, `<xmp>`, `<plaintext>`, plain-text pages and page sources are
+in Mono; `<var>` stays slanted.
+
+Body text in Sans stays in the desktop's font: Geneva 9 from the ROM is
+drawn for that size and is crisper than any reduction of an outline font.
+Big Sans text was the desktop's font drawn twice as large, in blocks of
+four pixels; Expedition Sans at 24 pixels reads better and matches the
+big Serif and Mono, so headings use it. Every face has whole-pixel
+advances, read into a table for each face once per layout, so a line is
+measured and drawn with the same widths. Text kept as written
+(`white-space: pre`) is set in its own family and cut at the window's edge
+character by character; `<pre>` lines up in columns because Mono is of
+one width.
 
 ## Cookies
 
@@ -385,7 +546,7 @@ What it takes from them:
 | | |
 |---|---|
 | Hiding | `display: none`, `visibility: hidden`, and the ways pages hide text for screen readers: absolute positions far off the page, 1-pixel boxes with `clip`, `overflow: hidden` at height 0, `text-indent` of -999px or more, and `font-size: 0`. |
-| Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
+| Look | `color`, `background-color` (painted behind the text), `font-weight`, `font-style`, `text-decoration`, `font-size` in two steps, `font-family` (see [Fonts](#fonts)), the `font` shorthand's style, weight, size and family, `text-align`, `text-transform`, `white-space: pre`, `list-style: none`, and `display` block, inline or list-item. Margins and padding of lists and block quotes become their indent. |
 | Selectors | Types, classes, ids, `*`, attributes with every operator, descendant, child and both sibling combinators, `:not()`, `:is()` and `:where()` with simple selectors in them, `:first-child`, `:nth-child()`, `:link`, `:root`. A selector that needs what comes later in the page (`:last-child`, `:empty`) or a state Expedition does not have (`:hover`, `:focus`, `::before`) does not match. |
 | Rules | Specificity, order and `!important`. `@media` by width and type; when the window's width crosses a width the page's sheets or `media` attributes name, the page is read again, keeping what was typed and the pictures that came; `@supports`, `@layer` and `@container` are read as if they held. `var()` from custom properties on `:root`, `html`, `body` or `*`. |
 
@@ -431,7 +592,8 @@ are left out. History keeps 24 pages and drops the stored copies of the
 oldest first when the budget is short.
 
 The network helper is a separate program of about 840 KB on disk. It runs
-only while a page or picture is being fetched. The starter that runs it
+only while a page, a picture or a download is being fetched; during a
+download there can be two. The starter that runs it
 (see [Confinement](#confinement)) is a copy of `deskweb` made before
 anything is loaded; it stays for as long as the window does and shares
 almost all of its memory with it.
@@ -440,13 +602,15 @@ almost all of its memory with it.
 
 | file | part |
 |---|---|
-| `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed. |
+| `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed; whether a reply is a download, and its name. |
+| `desktop/src/web_ftp.c` | An FTP server's listing of a folder, as a page of escaped links. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
 | `desktop/src/web_reader.c` | The tables the reader view and lean fetching go by: the names that mark furniture, the words of a page that asks for scripts, the addresses of counting pictures, which hosts are one site, FrogFind's reader. |
 | `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
+| `desktop/src/web_font.c`, `web_font_data.h` | The bundled faces ([Fonts](#fonts)): their advances and drawing their glyphs. `desktop/tools/mkwebfont.py` makes the header from the Liberation fonts. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
-| `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking; the window and its event loop. |
+| `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking, into memory or, for a download, into a file; the window, its event loop and the download under way. |
 | `desktop/src/web_confine.c`, `web_policy.h`, `web_local.h` | What `deskweb` and its starter give up, the starter itself, and the self-test. The list of system calls the helper needs and the addresses it does not connect to, shared with the helper. |
 | `desktop/src/restrict.h` | What the desktop still takes from Expedition's connection ([desktop.md](desktop.md), "Restricted clients"). |
 | `desktop/src/confine.c` | Landlock rules and the seccomp filter, with no kernel headers, so that the helper (another C library) and the host test build it too. |
@@ -472,12 +636,17 @@ stage Looking for example.com...     any number, shown in the status line
 status 200
 url https://example.com/             after redirects (at most ten)
 type text/html; charset=utf-8
+length 3480                          if the server gave a Content-Length
+disposition attachment; filename=x   if it gave a Content-Disposition
                                      an empty line, then the body
 ```
 
 or `error TEXT` in place of all that, or with `-s` the line `moved URL`
 and an empty line for a redirect to another host, which it does not
-fetch. It follows only `http:` and `https:` redirects. Set
+fetch. It follows only `http:` and `https:` redirects. For an `ftp:`
+address the status is 200 and the type is `text/x-ftp-listing` for a
+folder (which `web_ftp.c` makes a page) and none for a file; a folder
+asked for without its `/` is fetched again with it. Set
 `EXPEDITION_FETCH` to use another program in its place; it must be a
 static program that lives with the helper's confinement and knows `-s`,
 or `EXPEDITION_NOSANDBOX=1` must be set too.
@@ -505,7 +674,7 @@ deskweb ---- address, pipes ----> starter --- fork, exec ---> helper
 | process | what it does | when it confines itself |
 |---|---|---|
 | `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, restricted that connection, made its window and found the file named on its command line; before it reads a page, a local file, the bookmarks or the preferences. |
-| the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it. | Before it takes its first request. |
+| the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it: at most two at a time, one for the page and its parts and one for a download. | Before it takes its first request. |
 | the helper (`expedition-fetch`) | One request with libcurl. | First thing in `main`, before it looks at its arguments. |
 
 The starter is there because both mechanisms are inherited by every
@@ -514,11 +683,15 @@ make no socket either. The starter is forked while there is nothing to
 inherit and takes requests from `deskweb` over a socket pair: an address,
 an Accept header, whether a form's body follows, which use of the cookie
 jar the fetch has ([Cookies](#cookies)), and the pipes for the body and
-the reply. It does not trust them. The address must begin with `http://`
-or `https://` and hold no control characters, the use of the jar must be
+the reply. It does not trust them. The address must begin with `http://`,
+`https://` or `ftp://` and hold no control characters, the use of the jar must be
 one of the three numbers the starter knows, and `deskweb` chooses neither
 the program that is run nor where the cookie jar is nor the helper's
-options nor the environment. Where a helper answers `moved URL`, it is
+options nor the environment. A request names one of two slots, the page's
+or the download's, and ends the helper that was in that slot. When a page
+turns out to be a file to keep, `deskweb` asks the starter to move the
+page's helper to the download slot, ending the download that was there
+(`deskweb` itself never asks for that while one is under way). Where a helper answers `moved URL`, it is
 `deskweb` that asks the starter again for that address, which is checked
 like any other. `deskweb` itself then needs no fork, no exec, no signal and
 no new socket at all. The starter waits two seconds for a helper that has
@@ -550,6 +723,10 @@ the desktop takes from this connection:
   or raw-input window (what an app Mac has), no desktop or Finder window,
   no second window that comes to the front by itself;
 - drawing in that window, its title, its Edit menu state, closing it;
+- the window's own menus (its File items and About Expedition), shown
+  only while the window is in front, with picks going back to it alone.
+  File > New Window is the desktop's: Expedition cannot ask for a
+  program to be started;
 - the clipboard, only while the window is in front and the user has
   pressed a key or a mouse button in it since it came there: reading it
   (which is what Command-V does) and setting it, as plain text only.
@@ -668,6 +845,7 @@ part. The lists are for m68k:
 | `brk`, `mmap2`, `munmap`, `mremap`, `madvise`, `mprotect` | memory, and the window's shared pixels | all |
 | `open`, `openat`, only with a mode that has no execute, set-id or sticky bit | files where Landlock allows; a new file can never be a program | all |
 | `lseek`, `_llseek`, `fstat64`, `stat64`, `lstat64`, `fstatat64`, `statx` | files | all |
+| `fstatfs`, `fstatfs64` | the room left on the disk a download is written to | `deskweb` |
 | `fcntl`, `fcntl64`, for `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` and `F_DUPFD_CLOEXEC` only | a descriptor's flags. Not `F_SETOWN` and `F_SETSIG`, with which the kernel would send a chosen signal to a chosen process, and not locks. | all |
 | `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat` | the bookmarks and the cookie jar are written as a new file that takes the old one's place | all |
 | `ioctl`, answered with `ENOTTY` | the C library asks whether a file is a terminal; no device is touched | all |
@@ -710,7 +888,7 @@ the starter:
 | | `deskweb` | starter and helper |
 |---|---|---|
 | Address space (`RLIMIT_AS`) | what it has mapped when it confines itself, plus four times the page budget (see [Memory](#memory)) and 4 MB | what the starter has mapped, plus 16 MB |
-| One file's size (`RLIMIT_FSIZE`) | 8 MB | 4 MB (the cookie jar) |
+| One file's size (`RLIMIT_FSIZE`) | 1 GB (a download) | 4 MB (the cookie jar) |
 | Core file | none | none |
 
 A write past the file limit fails; the process is not killed for it.
@@ -813,17 +991,20 @@ is not Linux (the host tests on macOS) leaves all of this out.
 If a page takes over `deskweb` it can:
 
 - read and change the files in `~/Downloads/Expedition` (what the user
-  saved with Command-S), the bookmarks (a bookmark could then lead to
+  saved with Command-S or downloaded), the bookmarks (a bookmark could then lead to
   a look-alike of the site it names) and the preferences (pictures on or
   off), read `/usr/share/doc`, and read
   the file the window was opened with (from Finder or the command line)
   and, where that was allowed, its folder;
+- read the names and passwords given on the sign-in page since
+  Expedition started (they are in its memory), and send them to any
+  server;
 - leave files in `~/Downloads/Expedition`. None can be a program for
   Linux (no execute bit, no folder, no link). But Finder acts on a file's
   ending when it is double-clicked (an archive is expanded, a disk image
   mounted, a `.macapp` shortcut followed), and Preview, Finder and the
   Macs that would open such a file are not confined like this;
-- ask the starter for any `http:` or `https:` address with any form body,
+- ask the starter for any `http:`, `https:` or `ftp:` address, with any form body for the first two,
   on the Internet and on the local network, and read the reply. That
   sends out anything it could read, and it carries the user's cookies:
   the page can act as the user on every site the user is signed in to.
@@ -839,6 +1020,12 @@ If a page takes over `deskweb` it can:
   presses Return;
 - use memory up to its limit and all the processor time it is given, and
   fill the disk through `~/Downloads/Expedition`.
+
+A page that has not taken over can still start a download, as in other
+browsers: by a link, a form, or by sending the reader on (a "your download
+will start shortly" page). The file goes to `~/Downloads/Expedition` only,
+one at a time, under a name that cannot be hidden or lead elsewhere, and
+nothing in it is run until the user opens it.
 
 It cannot read the cookie jar, `~/.ssh`, the rest of `~/.config`, dot
 files in the home folder, `/etc` or another user's files, nor
@@ -936,7 +1123,13 @@ field and the address drawn as keys move the caret, style sheets that
 come after a find, bookmark files edited by hand, lists and titles that
 grow when written as HTML, untitled pages, `file:` bookmarks, network
 pages that try to reach a file, its source or the remove links, a
-source asked for and then given up, and sources cut short. For
+source asked for and then given up, and sources cut short. Downloads:
+which replies are kept (attachments, archives, pictures it cannot show)
+and which shown, the names they are kept under (a server's name, escaped
+and UTF-8 names, paths and hidden names that must not come through, long
+names that keep their ending), and with a shell script for a helper a
+reply of 300 KB written to a file as it came past a page limit of 4 KB,
+a short reply that is not paused, and a file that cannot be written. For
 reading, on `reader-article.html` (a page with `<main>`, an article and
 furniture), `reader-plain.html` (no such marks, a table for its layout),
 `reader-links.html` (all links) and `reader-script.html` (built by
@@ -965,8 +1158,14 @@ pictures off through another width. Then the order the application
 starts in: the home page is made with the window, before the bookmarks
 are read and before a failed confinement is known, and must be made
 again with both (in its place in history, and not while a page named on
-the command line is on its way). It writes pictures of the window to
-`desktop/obj/shots`.
+the command line is on its way). Last, the faces on `fonts.html`: font
+lists as `font-family`, the `font` shorthand and `<font face>` give them,
+the elements in Mono, plain text in Mono, every fragment as wide as its
+characters' advances and drawing it moving the pen as far, `<pre>` in
+columns, and each bundled face of one width where it is Mono, with ink
+for every character but the blanks and inside its line. It writes
+pictures of the window to `desktop/obj/shots` (`web-20-fonts`,
+`web-21-fonts-end` for the faces).
 
 The redirect rule of the helper is not in these tests: the helper needs
 libcurl. It was tried on the build host (libcurl 8.7.1) against a local

@@ -684,12 +684,55 @@ static void remote_damage(Rect r)
 	if (viewer >= 0) rf.dirty = rect_union(rf.dirty,r);
 }
 
+/* The input hint (input_hint.h, docs/desktop.md "Input hint"): a file
+ * "input" beside desk's socket, /run/desk/input, from the first keyboard
+ * or mouse event until DESK_INPUT_HOLD_MS (0 to 10000, default 2000)
+ * after the last. deskindex reads no folders and bluescsi-wifi polls
+ * at its quiet rate while it is there. Off with /etc/desk/no-input-hint
+ * or DESK_NO_INPUT_HINT (looked at when desk starts). */
+#include "input_hint.h"
+static char input_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static struct input_hint input_hint;
+static int input_hint_on = -1, input_hold_ms = INPUT_HINT_HOLD;
+static uint32_t input_hint_bursts;
+static int input_hint_enabled(void)
+{
+	if (input_hint_on >= 0) return input_hint_on;
+	input_hint_on = !getenv("DESK_NO_INPUT_HINT") && access("/etc/desk/no-input-hint", F_OK) != 0;
+	const char *slash = strrchr(sock_path, '/');
+	int len = slash ? (int)(slash - sock_path) : 0;
+	if (!slash || len + 7 > (int)sizeof input_hint_path) input_hint_on = 0;
+	else snprintf(input_hint_path, sizeof input_hint_path, "%.*s/input", len, sock_path);
+	if (input_hint_path[0]) unlink(input_hint_path);
+	const char *s = getenv("DESK_INPUT_HOLD_MS");
+	long hold = s ? strtol(s, NULL, 10) : INPUT_HINT_HOLD;
+	input_hold_ms = hold >= 0 && hold <= 10000 ? (int)hold : INPUT_HINT_HOLD;
+	LOG("input hint %s, hold %d ms", input_hint_on ? input_hint_path : "off", input_hold_ms);
+	return input_hint_on;
+}
+static void input_hint_note(uint32_t now)
+{
+	if (!input_hint_enabled() || !input_hint_event(&input_hint, now)) return;
+	input_hint_bursts++;
+	int fd = open(input_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	if (fd >= 0) close(fd);
+	else LOG("input hint %s: %s", input_hint_path, strerror(errno));
+}
+static void update_input_hint(int quitting)
+{
+	if (!input_hint_enabled() || !input_hint.shown) return;
+	if (quitting) input_hint.shown = 0;
+	else if (!input_hint_expired(&input_hint, now_ms(), input_hold_ms)) return;
+	unlink(input_hint_path);
+}
+
 static void handle_input(Input *in)
 {
 	struct input_event ev[64];
 	ssize_t n = read(in->fd, ev, sizeof ev);
 	if (n <= 0)
 		return;
+	input_hint_note(now_ms());
 	WmMotion motion = {0};
 	uint32_t read_ms = now_ms(), now = read_ms;
 	for (int i = 0; i < (int)(n / sizeof ev[0]); i++) {
@@ -3076,6 +3119,7 @@ static int session_admin(void)
 	return !sess_uid;
 }
 
+#include "power_screen.h"
 #include "users.h"
 static int users_active(void) { return users.page != 0; }
 
@@ -3519,6 +3563,7 @@ static void dump_stats(void)
 {
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
 	log_mouse_queue();
+	if (input_hint_on > 0) LOG("  input hint: %u bursts%s", input_hint_bursts, input_hint.shown ? ", shown" : "");
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];
 		LOG("  window %d \"%s\" at %d,%d %dx%d%s%s polls %u avg %u us rows %u keys %u buttons %u moves %u"
@@ -3560,17 +3605,17 @@ static void on_fatal(int sig)
 	raise(sig);
 }
 
-/* Only the kernel can say when the disks and hardware have stopped. */
+/* Only the kernel can say when the disks and hardware have stopped.
+ * A Shut Down or Restart chosen here put the screen up already
+ * (power_start): leave it as it is, so it does not flicker. A shutdown
+ * from elsewhere (a shell) draws it now, without the pole. */
 static void shutdown_screen(void)
 {
+	if (power_shown.on) return;
 	Rect full = rect_make(0, 0, screen.w, screen.h);
-	const char *message = "Please wait while Copland shuts down...";
 	set_palette(NULL);
 	gfx_set_clip(&screen, full);
-	gfx_fill(&screen, full, C_WHITE);
-	about_emblem(&screen, (screen.w - 64) / 2, screen.h / 2 - 112);
-	gfx_text(&screen, (screen.w - gfx_text_width(message, 1)) / 2,
-		 screen.h / 2 + 4, message, C_BLACK, 1);
+	power_draw(&screen, 0, -1);
 	plat_present(full);
 }
 
@@ -3721,6 +3766,7 @@ int desk_server_main(int argc, char **argv)
 	while (!quit_flag) {
 		update_mac_priority();
 		update_quiet_hint(0);
+		update_input_hint(0);
 		pin_trace_tick(0);
 		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
@@ -3743,6 +3789,7 @@ int desk_server_main(int argc, char **argv)
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
+		timeout = input_hint_timeout(&input_hint, now, input_hold_ms, timeout);
 		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
@@ -3828,6 +3875,7 @@ int desk_server_main(int argc, char **argv)
 	}
 	remote_apply(0);
 	update_quiet_hint(1);
+	update_input_hint(1);
 	LOG("quitting");
 	for (int i = 0; i < ninputs; i++)
 		ioctl(inputs[i].fd, EVIOCGRAB, 0);

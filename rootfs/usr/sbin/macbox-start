@@ -91,18 +91,32 @@ if [ "$ccap" = 0 ]; then
     echo "macbox-start: ${mem} MB is too little RAM for the Mac desktop on this machine" >&2
     exit 1
 fi
-# COPLAND_MACS_MAX=1: one Mac at a time on this machine (macbox-app too)
-if [ "$(awk -F= '$1 == "COPLAND_MACS_MAX" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)" = 1 ]; then
+# Small machines (COPLAND_MACS_MAX set, up to 24 MB of MemTotal;
+# docs/low-ram.md): the Bluebox, a full System with the Finder, runs
+# alone. macbox-app and macbox-local refuse their Macs beside it.
+. /usr/share/copland/macbox-mem.sh
+if [ -n "$(mem_env COPLAND_MACS_MAX)" ] && [ "$(macs_running)" -gt 0 ]; then
+    names=
     for f in /run/macbox/app*-*-[0-9].pid; do
         # That launch's process only if it still carries MACBOX_RUN=ID
         # (macbox-run's rule): a Mac the OOM killer ended leaves its pid
         # file, and a night of forks can reuse the pid
+        [ -e "$f" ] || continue
         i=${f##*/}; i=${i%.pid}; a=${i#app*-}; a=${a%-[0-9]}
         p=$(cat "$f" 2>/dev/null) && case $p in ''|*[!0-9]*) false;; esac &&
             tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "MACBOX_RUN=$i" || continue
-        echo "macbox-start: this Mac has RAM for one Mac at a time; quit $a first" >&2
-        exit 1
+        names="${names:+$names, }$a"
     done
+    if [ "$(mem_env COPLAND_MACS_MAX)" = 1 ]; then
+        echo "macbox-start: this Mac has RAM for one Mac at a time; quit ${names:-the other Mac} first" >&2
+    else
+        echo "macbox-start: this Mac has RAM for the Bluebox or app Macs, not both; quit ${names:-the other Macs} first" >&2
+    fi
+    exit 1
+fi
+if [ -n "$ccap" ] && ! why=$(mac_admit "$ccap" cold); then
+    echo "macbox-start: not enough free memory for the ${ccap} MB Bluebox (${why#memory: })" >&2
+    exit 1
 fi
 if [ -n "$ccap" ] && { [ -z "$ram" ] || [ "$ram" -gt "$ccap" ]; }; then
     ramarg="--ramsize $ccap"
@@ -136,5 +150,8 @@ if [ -n "$MACBOX_DESKTOP" ]; then
     fi
     export MACBOX_ON_SHUTDOWN=${MACBOX_ON_SHUTDOWN:-exit} MACBOX_SUPERVISE_CONSOLE=0
 fi
+# The Mac, not desk or SSH, is the out-of-memory killer's choice
+# (macbox-mem.sh); below the app Macs, which go first
+mac_oom_first 800
 exec /usr/sbin/macbox-supervise --prepare "/usr/sbin/macbox-prepare-disk $DISK" -- \
     nice -n 5 /usr/bin/macbox --config /etc/macbox/prefs --user "$user" $ramarg

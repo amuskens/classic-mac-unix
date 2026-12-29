@@ -1,0 +1,32 @@
+#!/bin/sh
+# Sets the date from the network once, when the Mac's own clock is plainly
+# wrong: a Mac whose clock battery has run down starts in 1904 or 1956, and
+# then every HTTPS certificate is "not yet valid" (Expedition, Git, the
+# installer's download). Called by /etc/udhcpc.script when a lease comes.
+#
+# A clock that reads this year or later is left alone: it is the user's,
+# and stepping the realtime clock under a running MacBox disturbs its Time
+# Manager (docs/quadra-speed.md). SET_CLOCK_ALWAYS=1 sets it whatever it
+# reads. NTP servers: those the DHCP server named, then pool.ntp.org.
+# One attempt per boot; the outcome is in /run/set-clock.log.
+set -u
+MIN_YEAR=2026
+[ -e /run/set-clock.done ] && exit 0
+year=$(date -u +%Y)
+if [ "${SET_CLOCK_ALWAYS:-0}" != 1 ] && [ "$year" -ge "$MIN_YEAR" ] 2>/dev/null; then
+    exit 0
+fi
+: > /run/set-clock.done
+servers=
+for s in ${1:-} pool.ntp.org; do servers="$servers -p $s"; done
+(
+    before=$(date -u '+%Y-%m-%d %H:%M:%S')
+    # -q: set the clock and quit; -n: stay in front of this subshell. At
+    # most a minute: no answer leaves the clock as it was.
+    if timeout 60 ntpd -n -q $servers >/dev/null 2>&1; then
+        echo "set-clock: $before UTC -> $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+    else
+        echo "set-clock: no NTP server answered; the clock stays at $before UTC"
+        rm -f /run/set-clock.done	# the next lease tries again
+    fi
+) >> /run/set-clock.log 2>&1 &

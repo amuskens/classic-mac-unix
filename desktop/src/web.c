@@ -13,6 +13,7 @@
 #include "doc.h"
 #include "finder.h"
 #include "web.h"
+#include "web_local.h"
 #include "web_toolbar.h"
 
 /* Linux input key codes (linux/input.h), so that this file also builds
@@ -52,8 +53,29 @@ static const char home_page[] =
 	"while they are off, a click on a picture's box fetches that one.</p>"
 	"<p><b>Keys:</b> Command-L address, Command-R reload, Command-[ back, Command-] forward, "
 	"Command-F find, Command-G find again, Command-D bookmark the page, Command-B bookmarks, "
-	"Command-U the page's source, Command-S save in Downloads/Expedition. "
+	"Command-U the page's source, Command-S save in Downloads/Expedition (Shift-Command-S under another name). "
 	"Space and the arrows scroll, Esc stops. Drag across text to select it.</p>";
+
+/* about:expedition, File > About Expedition (Apple menu). The libraries
+ * are those tools/linux-apps/git.sh builds (test_web checks the versions). */
+static const char about_page[] =
+	"<title>About Expedition</title>"
+	"<h1>Expedition</h1>"
+	"<p>A small web browser for the Copland OS desktop. It shows a page's text, links, pictures, tables and "
+	"simple forms, in the colours and sizes its style sheets give.</p>"
+	"<p>It runs no JavaScript and no other scripts, plug-ins or video: a page that a script builds stays "
+	"empty (Shift-Command-E reads it through FrogFind).</p>"
+	"<p>It is confined: before it reads a page it shuts itself in, so that it can write only in "
+	"~/Downloads/Expedition and its own folders in ~/.config, start no program, and reach the network only through "
+	"its helper.</p>";
+static const char about_end[] =
+	"<p>Its helper fetches with libcurl " WEB_LIBCURL ", Mbed TLS " WEB_MBEDTLS " and zlib " WEB_ZLIB
+	" (licences: <a href=\"file:///usr/share/doc/curl/COPYING\">libcurl</a>, "
+	"<a href=\"file:///usr/share/doc/mbedtls/LICENSE\">Mbed TLS</a>, "
+	"<a href=\"file:///usr/share/doc/zlib/LICENSE\">zlib</a>).</p>"
+	"<p>Expedition is free software under the GNU General Public License, version 2 or later. "
+	"Its manual is docs/expedition.md in the Copland OS source.</p>"
+	"<p><a href=\"about:home\">Home</a></p>";
 
 /* ------------------------------------------------------------ geometry */
 
@@ -89,12 +111,13 @@ static Rect addr_rect(const Web *w)
 	return rect_make(x, 4, r - x > 40 ? r - x : 40, 18);
 }
 
-/* While finding, the address field gives way to the find field. */
-enum { FIND_LABEL = 34 };
+/* While finding, the address field gives way to the find field; while
+ * saving under another name, to the Save As field. */
+enum { FIND_LABEL = 34, SAVE_LABEL = 58 };
 static Rect find_rect(const Web *w)
 {
 	Rect r = addr_rect(w);
-	r.x0 += FIND_LABEL;
+	r.x0 += w->focus == -3 ? SAVE_LABEL : FIND_LABEL;
 	if (r.x1 - r.x0 < 40) r.x1 = r.x0 + 40;
 	return r;
 }
@@ -117,10 +140,11 @@ static void draw_toolbar(const Web *w, Surface *s)
 	for (int id = 1; id < B_COUNT; id++)
 		web_toolbar_button(s, button(id), id == B_RELOAD && w->loading ? WEB_ICON_STOP : id-1,
 		                   w->pressed == id && w->press_in, !enabled(w, id));
-	if (w->focus == -2) {
+	if (w->focus == -2 || w->focus == -3) {
 		Rect r = addr_rect(w);
-		gfx_text(s, r.x0, r.y0 + 13, "Find:", C_BLACK, 1);
-		web_field_draw(&w->lay, s, find_rect(w), w->find, 0, 1, w->caret, w->first, w->select_all);
+		gfx_text(s, r.x0, r.y0 + 13, w->focus == -3 ? "Save as:" : "Find:", C_BLACK, 1);
+		web_field_draw(&w->lay, s, find_rect(w), w->focus == -3 ? w->save_as : w->find, 0, 1, w->caret, w->first,
+			       w->select_all);
 		return;
 	}
 	web_field_draw(&w->lay, s, addr_rect(w), w->addr, 0, w->focus == -1, w->caret, w->focus == -1 ? w->first : 0,
@@ -583,7 +607,7 @@ const char *web_bookmarks(const Web *w)
 static int bookmark(Web *w)
 {
 	int s = web_url_scheme(w->url);
-	if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+	if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FTP && s != WEB_FILE) {
 		web_set_status(w, "Only a page from the network or a file can be bookmarked.");
 		return WEB_REDRAW;
 	}
@@ -627,10 +651,12 @@ const char *web_home_notice;
 /* Expedition's own pages: about:home (the home page with the bookmarks),
  * about:bookmarks, about:blank. */
 static int show(Web *w, const char *url, const char *type, char *body, size_t n, int keep);
+static int signin_page(Web *w);
 static int about(Web *w, const char *url)
 {
 	int flags = 0;
 	if (!strcmp(url, "about:blank")) return show(w, url, "text/html", strdup(""), 0, 1);
+	if (!strcmp(url, "about:signin") && w->ask.url[0]) return signin_page(w);
 	PageText b;
 	if (!strncmp(url, "about:bookmarks", 15)) {
 		int i;
@@ -647,6 +673,23 @@ static int about(Web *w, const char *url)
 		if (!b.p) return flags;
 		/* shown as about:bookmarks: reloading must not remove again */
 		return flags | show(w, "about:bookmarks", "text/html", b.p, b.n, 1);
+	}
+	if (!strcmp(url, WEB_ABOUT_PAGE)) {
+		/* read-only: a link to it from anywhere does nothing but show it */
+		page_start(&b);
+		page_add(&b, "%s", about_page);
+		if (web_home_notice) {
+			size_t size = strlen(web_home_notice) * 5 + 16;
+			char *notice = malloc(size);
+			if (notice) {
+				html_text(notice, size, web_home_notice);
+				page_add(&b, "<p><b>%s</b></p>", notice);
+				free(notice);
+			}
+		}
+		page_add(&b, "%s", about_end);
+		if (!b.p) return 0;
+		return show(w, WEB_ABOUT_PAGE, "text/html", b.p, b.n, 1);
 	}
 	page_start(&b);
 	page_add(&b, "%s", home_top);
@@ -716,9 +759,9 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 	if (!strncmp(url, "view-source:", 12)) {
 		const char *inner = url + 12;
 		int s = web_url_scheme(inner);
-		if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FILE) {
+		if (s != WEB_HTTP && s != WEB_HTTPS && s != WEB_FTP && s != WEB_FILE) {
 			w->req.at = -1;
-			return was | show_failure(w, url, "Expedition shows the source of pages that come by http, https or file.");
+			return was | show_failure(w, url, "Expedition shows the source of pages that come by http, https, ftp or file.");
 		}
 		/* the page in view: its source is at hand */
 		const WebEntry *e = w->hist_at >= 0 && w->hist_at < w->hist_n ? &w->hist[w->hist_at] : NULL;
@@ -738,9 +781,9 @@ static int go(Web *w, const char *url, char *post, int at, int guessed)
 		snprintf(w->req.url, sizeof w->req.url, "%s", inner);
 		scheme = s;
 	}
-	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FILE) {
+	if (scheme != WEB_HTTP && scheme != WEB_HTTPS && scheme != WEB_FTP && scheme != WEB_FILE) {
 		w->req.at = -1;
-		return was | show_failure(w, url, "Expedition opens addresses that start with http://, https:// or file://.");
+		return was | show_failure(w, url, "Expedition opens addresses that start with http://, https://, ftp:// or file://.");
 	}
 	w->loading = 1;
 	char text[sizeof w->status];
@@ -763,6 +806,7 @@ int web_open(Web *w, const char *typed)
 	web_url_typed(typed, url, sizeof url, &guessed);
 	if (!url[0]) return 0;
 	w->refreshes = 0;
+	snprintf(w->req.typed, sizeof w->req.typed, "%s", guessed && strlen(typed) < sizeof w->req.typed ? typed : "");
 	return go(w, url, NULL, -1, guessed);
 }
 
@@ -776,6 +820,17 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 		if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;	/* not saved in part */
 		web_set_status(w, partial ? "The page was cut short." : "");
 		return flags;
+	}
+	/* An FTP server's folder: its listing becomes a page of links. */
+	if (web_url_scheme(url) == WEB_FTP && type && !strncasecmp(type, WEB_FTP_LISTING, strlen(WEB_FTP_LISTING))) {
+		size_t pn = 0;
+		char *page = web_ftp_page(url, body, n, &pn);
+		if (page) {
+			free(body);
+			body = page;
+			n = pn;
+			type = "text/html";
+		}
 	}
 	int flags = show(w, url, type, body, n, 1);
 	if (w->hist_at >= 0) w->hist[w->hist_at].partial = partial;
@@ -793,6 +848,15 @@ int web_page(Web *w, const char *url, const char *type, char *body, size_t n, in
 int web_failed(Web *w, const char *url, const char *why)
 {
 	w->req.source = 0;
+	/* "node.js" looks like the name of a server: if there is none of that
+	 * name, it was words to look up */
+	if (w->req.guessed && w->req.typed[0] && !strncmp(why, WEB_NO_SERVER, strlen(WEB_NO_SERVER))) {
+		char search[WEB_URL_MAX];
+		int at = snprintf(search, sizeof search, WEB_SEARCH "?q=");
+		web_url_escape(w->req.typed, search + at, sizeof search - at);
+		w->req.typed[0] = 0;
+		return go(w, search, NULL, w->req.at, 0);
+	}
 	if (w->req.guessed && !strncmp(url, "https://", 8)) {
 		/* The name was typed without a scheme: an old server may only
 		 * speak plain http. */
@@ -1081,6 +1145,127 @@ int web_wants_cookies(const Web *w, const char *url)
 	return web_same_site(url, w->url);
 }
 
+/* ------------------------------------------------------------ signing in */
+
+/* scheme://host:port of an http or https address, in small letters,
+ * without a name and password in it; 0, or -1 for another address. */
+static int origin_of(const char *url, char *out, size_t size)
+{
+	int scheme = web_url_scheme(url);
+	if ((scheme != WEB_HTTP && scheme != WEB_HTTPS) || size < 16) return -1;
+	const char *h = strstr(url, "://") + 3;
+	size_t hn = strcspn(h, "/?#");
+	const char *at = memchr(h, '@', hn);
+	if (at) {
+		hn -= (size_t)(at + 1 - h);
+		h = at + 1;
+	}
+	int n = snprintf(out, size, "%s://", scheme == WEB_HTTPS ? "https" : "http");
+	for (size_t i = 0; i < hn && (size_t)n + 1 < size; i++) out[n++] = (char)tolower((unsigned char)h[i]);
+	out[n] = 0;
+	return hn && (size_t)n + 1 < size ? 0 : -1;
+}
+
+const char *web_login_for(const Web *w, const char *url)
+{
+	char origin[256];
+	if (origin_of(url, origin, sizeof origin)) return NULL;
+	for (int i = 0; i < WEB_LOGINS; i++)
+		if (w->logins[i].cred[0] && !strcmp(w->logins[i].origin, origin)) return w->logins[i].cred;
+	return NULL;
+}
+
+/* MacRoman as UTF-8, without a line end: what a field holds, as sent. */
+static size_t utf8_of(const char *text, char *out, size_t size)
+{
+	size_t k = 0;
+	for (const unsigned char *p = (const unsigned char *)text; *p && k + 4 < size; p++) {
+		unsigned c = doc_unicode(*p);
+		if (c == '\n' || c == '\r') continue;
+		if (c < 0x80) out[k++] = (char)c;
+		else if (c < 0x800) {
+			out[k++] = (char)(0xc0 | c >> 6);
+			out[k++] = (char)(0x80 | (c & 63));
+		} else {
+			out[k++] = (char)(0xe0 | c >> 12);
+			out[k++] = (char)(0x80 | (c >> 6 & 63));
+			out[k++] = (char)(0x80 | (c & 63));
+		}
+	}
+	out[k] = 0;
+	return k;
+}
+
+static void login_keep(Web *w, const char *url, int digest, const char *user, const char *pass)
+{
+	char origin[256], u[256], p[256];
+	if (origin_of(url, origin, sizeof origin)) return;
+	int slot = -1;
+	for (int i = 0; i < WEB_LOGINS && slot < 0; i++)
+		if (!strcmp(w->logins[i].origin, origin)) slot = i;
+	if (slot < 0) {
+		slot = w->login_next;
+		w->login_next = (w->login_next + 1) % WEB_LOGINS;
+	}
+	utf8_of(user, u, sizeof u);
+	utf8_of(pass, p, sizeof p);
+	snprintf(w->logins[slot].origin, sizeof w->logins[slot].origin, "%s", origin);
+	snprintf(w->logins[slot].cred, sizeof w->logins[slot].cred, "%s\n%s\n%s\n", digest ? "digest" : "basic", u, p);
+}
+
+/* about:signin, of Expedition's own: a page from the network cannot make
+ * it, and its form is read here (submit), never sent anywhere. */
+static int signin_page(Web *w)
+{
+	char host[300], realm[sizeof w->ask.realm * 5], h[sizeof host * 5];
+	const char *u = strstr(w->ask.url, "://");
+	u = u ? u + 3 : w->ask.url;
+	size_t hn = strcspn(u, "/?#");
+	const char *at = memchr(u, '@', hn);
+	if (at) {
+		hn -= (size_t)(at + 1 - u);
+		u = at + 1;
+	}
+	snprintf(host, sizeof host, "%.*s", (int)(hn < sizeof host ? hn : sizeof host - 1), u);
+	html_text(h, sizeof h, host);
+	html_text(realm, sizeof realm, w->ask.realm);
+	PageText b;
+	page_start(&b);
+	page_add(&b, "<title>Sign in to %s</title><h2>Sign in to %s</h2>", h, h);
+	page_add(&b, "<p>The server asks for a name and a password for \"%s\".</p>", realm);
+	if (w->ask.failed) page_add(&b, "<p><b>It did not take the name and password that were sent.</b></p>");
+	if (web_url_scheme(w->ask.url) != WEB_HTTPS)
+		page_add(&b, "<p><b>The connection is not secure: anyone on the way can read the name and password.</b></p>");
+	page_add(&b, "<form action=\"about:signin\"><p>Name: <input name=\"user\" size=\"24\"></p>"
+		     "<p>Password: <input type=\"password\" name=\"pass\" size=\"24\"></p>"
+		     "<p><input type=\"submit\" value=\"Sign In\"></p></form>"
+		     "<p>Expedition keeps them until it quits, for this server only.</p>");
+	if (!b.p) return 0;
+	return show(w, "about:signin", "text/html", b.p, b.n, 1);
+}
+
+int web_login_asked(Web *w, const char *url, const char *realm, int digest)
+{
+	w->req.source = 0;
+	w->loading = 0;
+	free(w->req.post);
+	w->req.post = NULL;
+	w->ask.failed = web_login_for(w, url) != NULL;
+	snprintf(w->ask.url, sizeof w->ask.url, "%s", url);
+	snprintf(w->ask.realm, sizeof w->ask.realm, "%s", realm);
+	w->ask.digest = digest;
+	int flags = signin_page(w);
+	/* the name field has the keys */
+	for (int i = 0; i < w->doc.n_controls; i++)
+		if (w->doc.controls[i].type == WC_TEXT) {
+			w->focus = 1 + i;
+			w->caret = 0;
+			break;
+		}
+	web_set_status(w, "");
+	return flags | WEB_REDRAW | WEB_TITLE;
+}
+
 int web_next_image(Web *w, char *url, size_t size)
 {
 	if (!w->show_images || w->loading || w->sheet_next < w->doc.n_need) return -1;
@@ -1175,6 +1360,10 @@ static char *edit_buf(Web *w, int *cap, int *password)
 		*cap = sizeof w->find;
 		return w->find;
 	}
+	if (w->focus == -3) {
+		*cap = sizeof w->save_as;
+		return w->save_as;
+	}
 	if (w->focus > 0 && w->focus <= w->doc.n_controls && w->doc.controls[w->focus - 1].edit) {
 		*cap = WEB_FIELD_MAX;
 		*password = w->doc.controls[w->focus - 1].type == WC_PASSWORD;
@@ -1187,7 +1376,7 @@ static char *edit_buf(Web *w, int *cap, int *password)
 static Rect edit_rect(const Web *w)
 {
 	if (w->focus == -1) return addr_rect(w);
-	if (w->focus == -2) return find_rect(w);
+	if (w->focus == -2 || w->focus == -3) return find_rect(w);
 	Rect a = content(w);
 	for (int i = 0; i < w->lay.n_frags; i++) {
 		const WebFrag *f = &w->lay.frags[i];
@@ -1293,11 +1482,34 @@ void web_paste(Web *w, const char *text, size_t n)
 	edit_show_caret(w);
 }
 
+static void focus_field(Web *w, int focus, int select_all);
+
+/* Save As: a field in place of the address, with the name Save would
+ * use. Nothing is saved until Return. */
+static int save_as(Web *w)
+{
+	size_t n;
+	char name[sizeof w->save_as];
+	if (!web_saved(w, &n, name, sizeof name)) return WEB_REDRAW;	/* the status says why */
+	snprintf(w->save_as, sizeof w->save_as, "%s", name);
+	focus_field(w, -3, 0);
+	web_set_status(w, "Saves in Downloads/Expedition. Return saves, Esc cancels.");
+	return WEB_REDRAW;
+}
+
 int web_menu(Web *w, int code)
 {
 	int cap, password;
 	char *buf = edit_buf(w, &cap, &password);
 	switch (code) {
+	case DESK_MENU_APP + WEB_MENU_LOCATION:
+		focus_field(w, -1, 1);
+		return WEB_REDRAW;
+	case DESK_MENU_APP + WEB_MENU_SAVE: return WEB_SAVE;
+	case DESK_MENU_APP + WEB_MENU_SAVE_AS: return save_as(w);
+	case DESK_MENU_APP + WEB_MENU_ABOUT:
+		w->refreshes = 0;
+		return go(w, WEB_ABOUT_PAGE, NULL, -1, 0) | WEB_REDRAW;
 	case F_COPY: return WEB_COPY;
 	case F_PASTE: return buf ? WEB_PASTE : 0;
 	case F_ALL:
@@ -1405,11 +1617,17 @@ const char *web_saved(Web *w, size_t *n, char *name, size_t size)
 		web_set_status(w, "Only part of this came, so it was not saved. Expedition keeps at most half its memory budget of one file.");
 		return NULL;
 	}
-	/* the last part of the address, in letters a file name can have */
+	/* the last part of the address, in letters a file name can have: a
+	 * folder's (an address that ends in '/', as an FTP listing's does)
+	 * its own name, and a site's top page the site's name */
 	const char *u = e->url;
 	if (!strncmp(u, "view-source:", 12)) u += 12;
-	size_t end = strcspn(u, "?#"), start = end;
-	while (start && u[start - 1] != '/' && u[start - 1] != ':') start--;
+	size_t end = strcspn(u, "?#"), start;
+	const char *slashes = strstr(u, "//");
+	size_t path = slashes && (size_t)(slashes - u) < end ? (size_t)(slashes + 2 - u) + strcspn(slashes + 2, "/?#") : 0;
+	while (end > path && u[end - 1] == '/') end--;
+	start = end;
+	while (start > path && u[start - 1] != '/' && u[start - 1] != ':') start--;
 	size_t k = 0;
 	for (size_t i = start; i < end && k + 6 < size && k < 60; i++) {
 		unsigned char c = (unsigned char)u[i];
@@ -1433,11 +1651,60 @@ const char *web_saved(Web *w, size_t *n, char *name, size_t size)
 	return e->body;
 }
 
+/* The name in the Save As field as UTF-8, if Expedition saves under it:
+ * a name in Downloads/Expedition and nowhere else, which the folder's
+ * listing shows. Else 0, with the reason in the status line. */
+int web_save_as_name(Web *w, char *out, size_t size)
+{
+	const char *why = NULL;
+	const unsigned char *n = (const unsigned char *)w->save_as;
+	size_t k = 0, blank = 1;
+	if (strchr(w->save_as, '/')) why = "A name may not have a \"/\" in it.";
+	else if (n[0] == '.') why = "A name may not begin with \".\": the file would be hidden.";
+	for (size_t i = 0; !why && n[i]; i++) {
+		unsigned c = doc_unicode(n[i]);
+		if (c < 32 || c == 127) why = "A name may not have control characters in it.";
+		else if (k + 4 >= size) why = "The name is too long.";
+		else if (c < 0x80) out[k++] = (char)c;
+		else if (c < 0x800) out[k++] = (char)(0xc0 | c >> 6), out[k++] = (char)(0x80 | (c & 63));
+		else out[k++] = (char)(0xe0 | c >> 12), out[k++] = (char)(0x80 | ((c >> 6) & 63)), out[k++] = (char)(0x80 | (c & 63));
+		if (c != ' ') blank = 0;
+	}
+	if (!why && blank) why = "Type a name to save the page under.";
+	if (why) {
+		web_set_status(w, why);
+		return 0;
+	}
+	out[k] = 0;
+	return 1;
+}
+
+void web_saved_as(Web *w)
+{
+	if (w->focus != -3) return;
+	w->focus = 0;
+	snprintf(w->addr, sizeof w->addr, "%s", w->url);
+}
+
 /* ------------------------------------------------------------- events */
 
 static int submit(Web *w, int form, int by)
 {
 	char url[WEB_URL_MAX], *post = NULL;
+	/* the sign-in page: kept here, and the address asked for again */
+	if (!strcmp(w->url, "about:signin") && w->ask.url[0]) {
+		const char *user = "", *pass = "";
+		for (int i = 0; i < w->doc.n_controls; i++) {
+			const WebControl *c = &w->doc.controls[i];
+			if (c->form != form || !c->edit) continue;
+			if (!strcmp(web_str(&w->doc, c->name), "user")) user = c->edit;
+			else if (!strcmp(web_str(&w->doc, c->name), "pass")) pass = c->edit;
+		}
+		login_keep(w, w->ask.url, w->ask.digest, user, pass);
+		snprintf(url, sizeof url, "%s", w->ask.url);
+		w->refreshes = 0;
+		return go(w, url, NULL, w->hist_at, 0);
+	}
 	if (web_form_submit(&w->doc, form, by, url, sizeof url, &post)) {
 		web_set_status(w, "This form cannot be sent.");
 		return WEB_REDRAW;
@@ -1550,12 +1817,29 @@ static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *da
 	int len = (int)strlen(buf), address = w->focus == -1;
 	if (w->caret > len) w->caret = len;
 	switch (e->code) {
-	case KEY_ENTER: case KEY_KPENTER:
+	case KEY_ENTER: case KEY_KPENTER: {
+		char name[WEB_SAVE_NAME];
 		if (w->focus == -2) return find(w, 1, (e->mods & DESK_MOD_SHIFT) != 0);
+		if (w->focus == -3) return (web_save_as_name(w, name, sizeof name) ? WEB_SAVE_AS : 0) | WEB_REDRAW;
 		if (address) return web_open(w, buf) | WEB_REDRAW;
 		if (w->doc.controls[w->focus - 1].form >= 0) return submit(w, w->doc.controls[w->focus - 1].form, -1);
 		return 0;
+	}
 	case KEY_TAB:
+		/* the page's next field, or the one before with Shift; past the
+		 * last (or the first), the address field, as before */
+		if (w->focus > 0) {
+			int back = (e->mods & DESK_MOD_SHIFT) != 0, next = 0;
+			for (int i = w->focus - 1 + (back ? -1 : 1); i >= 0 && i < w->doc.n_controls; i += back ? -1 : 1)
+				if (w->doc.controls[i].edit) {
+					next = i + 1;
+					break;
+				}
+			if (next) {
+				focus_field(w, next, 1);
+				return WEB_REDRAW;
+			}
+		}
 		w->focus = 0;
 		return WEB_REDRAW;
 	case KEY_BACKSPACE:
@@ -1590,7 +1874,7 @@ static int key_in_field(Web *w, Surface *s, const struct desk_event *e, Rect *da
 		else w->sel_b = w->sel_a;
 		return WEB_REDRAW;
 	}
-	if (address) toolbar_damage(w, s, damage);
+	if (address || w->focus == -3) toolbar_damage(w, s, damage);
 	return WEB_REDRAW;
 }
 
@@ -1611,10 +1895,10 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 					return WEB_REDRAW;
 				}
 			Rect r = addr_rect(w);
-			if (w->focus == -2) {
+			if (w->focus == -2 || w->focus == -3) {
 				Rect f = find_rect(w);
 				if (rect_contains(f, e->x, e->y)) {
-					w->caret = web_field_hit(&w->lay, f, w->find, 0, w->first, e->x);
+					w->caret = web_field_hit(&w->lay, f, w->focus == -3 ? w->save_as : w->find, 0, w->first, e->x);
 					w->select_all = 0;
 					return WEB_REDRAW;
 				}
@@ -1765,7 +2049,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			case KEY_R: return act(w, B_RELOAD) | WEB_REDRAW;
 			case KEY_LEFTBRACE: case KEY_LEFT: return act(w, B_BACK) | WEB_REDRAW;
 			case KEY_RIGHTBRACE: case KEY_RIGHT: return act(w, B_FWD) | WEB_REDRAW;
-			case KEY_DOT: return w->loading ? WEB_STOP | WEB_REDRAW : 0;
+			case KEY_DOT: return w->loading || w->downloading ? WEB_STOP | WEB_REDRAW : 0;
 			case KEY_F:
 				focus_field(w, -2, 1);
 				return WEB_REDRAW;
@@ -1779,7 +2063,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 			case KEY_B:
 				w->refreshes = 0;
 				return go(w, "about:bookmarks", NULL, -1, 0);
-			case KEY_S: return WEB_SAVE;
+			case KEY_S: return e->mods & DESK_MOD_SHIFT ? web_menu(w, DESK_MENU_APP + WEB_MENU_SAVE_AS) : WEB_SAVE;
 			case KEY_E: return e->mods & DESK_MOD_SHIFT ? through_frogfind(w) : toggle_reader(w);
 			case KEY_I: return toggle_pictures(w);
 			case KEY_U: {
@@ -1796,7 +2080,7 @@ int web_event(Web *w, Surface *s, const struct desk_event *e, Rect *damage)
 		if (e->code == KEY_ESC) {
 			if (w->loading) return WEB_STOP | WEB_REDRAW;
 			if (!w->focus) return WEB_STOP;	/* the pictures still on their way */
-			if (w->focus == -2) web_set_status(w, "");
+			if (w->focus == -2 || w->focus == -3) web_set_status(w, "");
 			w->focus = 0;
 			snprintf(w->addr, sizeof w->addr, "%s", w->url);
 			return WEB_REDRAW;

@@ -3,5 +3,7 @@ case "$1" in
   bound|renew)
     ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
     [ -n "$router" ] && { route del default 2>/dev/null; for r in $router; do route add default gw "$r" dev "$interface"; done; }
-    : > /etc/resolv.conf; for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done ;;
+    : > /etc/resolv.conf; for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    # a clock that reads a year long past makes every certificate invalid
+    [ -x /usr/sbin/set-clock ] && /usr/sbin/set-clock "${ntpsrv:-}" ;;
 esac

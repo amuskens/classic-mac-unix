@@ -157,6 +157,7 @@ use nano and tree, install Git, Python 3 or Lua, and check the status of APT.
 | `scripts/make-universal.sh` | one image for the Quadra 610, IIcx and Duo 230, written once per SD card ([universal-image.md](docs/universal-image.md)) |
 | `scripts/qemu-rom-boot.py` | boots a disk image on `q800` with the real Quadra ROM |
 | `tools/overnight/` | unattended overnight tests on real Macs ([overnight-tests.md](docs/overnight-tests.md)) |
+| `tools/update/` | the update repository: build, sign and check it on the build machine ([update-repo.md](docs/update-repo.md)) |
 | `tools/installer/` | Copland Installer, a System 7 application ([installer.md](docs/installer.md)) |
 
 ## Installing classic Mac OS

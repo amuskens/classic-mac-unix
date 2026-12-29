@@ -24,6 +24,10 @@ void MacboxSandboxMacOnlyFd(int fd);
 // (all threads). mac_end = first address above Mac RAM + ROM.
 void MacboxSandboxLock(uint32 mac_end);
 
+// scsi_macbox.cpp: the SCSI devices given to the Mac (docs/scsi-passthrough.md),
+// opened in InitAll; the filter allows SG_IO on these descriptors only
+int MacboxScsiFds(int *fds, int max);
+
 // Linux Terminal shells (pty_macbox.cpp)
 bool SandboxTerminalAllowed(void);	// false: "nolinuxterminal" or helper failed
 bool SandboxPtyHelper(void);		// true: shells live in the helper process

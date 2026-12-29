@@ -1257,6 +1257,9 @@ static void *tick_func(void *arg)
 
 // Trap statistics (reported on SIGUSR2)
 static volatile uint32 stat_atrap, stat_emulop, stat_priv, stat_irq;
+// SIG_IRQs that came back from a 68030 page fault or 68882 mid-instruction
+// frame and left the IRQ pending (sigirq_handler, buserr_frame.h)
+static volatile uint32 stat_irq_deferred;
 // SIGILLs (traps, EMUL_OPs, privileged instructions) taken with the virtual
 // interrupt mask at 0, i.e. by code that a virtual interrupt can interrupt,
 // and interrupts taken. ether_unix.cpp's receive gate uses them to see that
@@ -1408,6 +1411,20 @@ static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 	// kernel personality, for the next IPL drop or A-line trap.
 	if ((uint32)g[R_A7] >= RAMSize)
 		return;
+	// Nor on the way back from a 68030 page fault (format $A/$B) or a
+	// 68882 mid-instruction frame ($9): RTE continues the interrupted
+	// instruction there and ignores a new PC, which would leave the frame
+	// below on the Mac stack (buserr_frame.h). The kernel's virq declines
+	// those frames too; the next tick, trap or IPL drop takes the IRQ.
+	uint32 fv = ((ucontext_t *)uc)->__glibc_reserved1[mac_format_slot];
+	if (!macbox_frame_redirectable(fv)) {
+		if (++stat_irq_deferred == 1) {	// once, as evidence in the log
+			char msg[] = "macbox: interrupt on a format $? frame left pending (68030 page fault or 68882 busy)\n";
+			msg[31] = "0123456789ABCDEF"[(fv >> 12) & 15];
+			write(2, msg, sizeof msg - 1);
+		}
+		return;
+	}
 	uint32 a7 = g[R_A7];
 	a7 -= 2; WriteMacInt16(a7, 0x64);			// format 0, vector offset 0x64
 	a7 -= 4; WriteMacInt32(a7, g[R_PC]);
@@ -1880,8 +1897,8 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
-	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u\n",
-		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a));
+	n = snprintf(buf, sizeof buf, "  traps total: atrap %u emulop %u priv %u irq %u ticks %u irq-deferred %u\n",
+		stat_atrap, stat_emulop, stat_priv, stat_irq, (unsigned)ReadMacInt32(0x16a), stat_irq_deferred);
 	write(2, buf, n);
 	write(2, "  recent traps (oldest first):", 30);
 	uint32 end = ring_pos;
@@ -2441,6 +2458,13 @@ int main(int argc, char **argv)
 
 	CPUIs68060 = false;
 	CPUType = detect_cpu();
+	// Test aid: MACBOX_MAC_CPU=3 tells the Mac it runs on a 68030 while
+	// the host is a 68040 (QEMU q800), so the ROM's and System's 030 paths
+	// can be run without a 68030. Host cache flushes stay the host's.
+	if (const char *mc = getenv("MACBOX_MAC_CPU"); mc && mc[0] >= '2' && mc[0] <= '4' && !mc[1]) {
+		CPUType = mc[0] - '0';
+		printf("macbox: MACBOX_MAC_CPU: the Mac is told it has a 680%d0\n", CPUType);
+	}
 	// FPUType: host_fpu_prepare (an FPU unless the host has none)
 	TwentyFourBitAddressing = false;
 	printf("macbox: RAM %u MB at 0x%08x, ROM %u KB at 0x%08x, CPU 680%d0, FPU %s%s\n",

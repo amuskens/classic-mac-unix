@@ -6,5 +6,7 @@
 # Remote Access switch in /etc/remote/mode.
 [ -x /usr/sbin/dropbear ] && [ -s /etc/remote/authorized_keys ] || exit 0
 [ -x /usr/sbin/remote-ssh-watch ] || exit 0
-( cd / && setsid /usr/sbin/remote-ssh-watch run < /dev/null > /dev/null 2>&1 & )
+# (the watch and its SSH server are not the OOM killer's choice; the Macs
+# are: docs/low-ram.md, "Out of memory")
+( cd / && { echo -800 > /proc/self/oom_score_adj; } 2>/dev/null; setsid /usr/sbin/remote-ssh-watch run < /dev/null > /dev/null 2>&1 & )
 echo "  remote: SSH watch started (log: /run/remote-ssh.log)"

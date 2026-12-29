@@ -60,6 +60,12 @@ if no_password "$user"; then
 fi
 (
     cd /
+    # When memory runs out, the kernel's OOM killer ends a Mac (macbox
+    # raises its own score: macbox-mem.sh), not the desktop. desk's
+    # programs (the Finder, the indexer, SSH, Terminal) inherit this;
+    # -800 still lets the killer pick one of them if it alone holds most
+    # of the RAM (docs/low-ram.md, "Out of memory")
+    echo -800 > /proc/self/oom_score_adj 2>/dev/null
     # Keep the autostart Bluebox available for Toolbox requests.
     if grep -qw macbox /proc/cmdline && ! grep -qw showmac /proc/cmdline; then
         export DESK_HIDE_BOOT_MAC=1

@@ -451,6 +451,28 @@ the default route and the system-wide DNS settings. Interface names
 can change across boots. Other interface types display status even
 when they have no IPv4 address.
 
+## The clock
+
+A Mac keeps the date in its clock chip, powered by the PRAM battery. When
+that battery has run down the Mac starts in 1904 or 1956, Linux takes that
+date, and every HTTPS certificate looks "not yet valid": Expedition, Git
+and the installer's download then fail on every secure site.
+
+When a DHCP lease comes (wired, or Wi-Fi through the BlueSCSI board; both
+use `/etc/udhcpc.script`), `/usr/sbin/set-clock` checks the year. If it
+is before 2026 it asks NTP for the time once, from the servers the DHCP
+server names and then `pool.ntp.org`, with BusyBox's `ntpd -q`, for at
+most a minute, in the background. The result is one line in
+`/run/set-clock.log`. If no server answers, the next lease tries again.
+
+A clock that reads 2026 or later is left alone: it is the user's, and
+stepping the realtime clock under a running MacBox disturbs its Time
+Manager and any timed test (see [quadra-speed.md](quadra-speed.md)). So
+on a Mac whose battery is good nothing changes. `SET_CLOCK_ALWAYS=1 set-clock`
+sets it whatever it reads. The clock chip itself is not written: the
+next start reads the chip again, and the date is set again then. Set the
+date in Mac OS's Date & Time control panel to keep it.
+
 ## BlueSCSI v2 Wi-Fi
 
 The Linux driver runs in user space and uses the kernel's SCSI generic
@@ -602,6 +624,16 @@ Broadcast traffic of about 60 frames a second or more that starts in a
 quiet second can lose up to 500 broadcast frames, once, before the rate
 rule catches up (100 without the hint). When the Mac is no longer in
 front the normal ceiling applies at the next check.
+
+desk's input hint, `/run/desk/input`, has the same effect on idle reads
+while someone types or moves the mouse, and for 2 s after
+([desktop](desktop.md#input-hint)). The driver looks for it before each
+read, since a burst of input is shorter than the 3 s between status
+reads. A spare on standby is read every 10 s meanwhile; its status is
+still read every 3 s. On an NCR 5380 Mac (IIcx, Duo) each
+read is a SCSI command driven by the CPU, and fewer reads leave the
+processor and the bus to the desktop while it follows the pointer.
+`BLUESCSI_WIFI_QUIET_MS=0` ignores both hints.
 
 `tools/speed/wifi-poll-test.c` checks the policy on the build host, and
 `tools/nettest/bluescsi-test.py` passes with it in QEMU against the mock

@@ -852,11 +852,21 @@ static void virq_tests(void)
 	virq_handler_stop = 0;
 	n0 = virq_blk.n_virq;
 	{
-		struct timespec ts = { 0, 100000000 };
+		struct timespec until;
 
+		/* To an absolute time, as in test 4 of the tick timer below: a
+		 * relative sleep restarted with the remainder after each tick's
+		 * signal gains a jiffy each time on a 60 Hz kernel, and with a
+		 * signal every tick it never ends (seen on a IIcx). */
+		clock_gettime(CLOCK_MONOTONIC, &until);
+		until.tv_nsec += 100000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_nsec -= 1000000000;
+			until.tv_sec++;
+		}
 		virq_wake = 3;
 		v->sr = 0x2000;		/* IPL 0: only the system call rule applies */
-		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+		while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR)
 			;
 		v->sr = 0x2700;
 	}
