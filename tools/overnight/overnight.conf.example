@@ -6,4 +6,4 @@ hours=9
 stop_at=07:00
 soak_period=300
 reboot_cycles=0
-tests=identity,boot,desk,ssh,apps,idle,sound,wifi,soak
+tests=identity,boot,desk,ssh,apps,pair,idle,sound,wifi,soak

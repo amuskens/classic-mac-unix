@@ -1,0 +1,66 @@
+#!/bin/sh
+# A swap file on machines with little RAM (docs/low-ram.md, "Swap").
+#
+# S05machine sets COPLAND_SWAP_MB in /run/copland/macbox.env for its
+# "tiny" and "small" tiers (up to 24 MB of MemTotal: the IIcx, the SE/30,
+# the Duo). Without swap, every anonymous page stays in RAM for good: the
+# idle parts of desk, the Finder, the indexer and the Macs. With it, the
+# kernel can move those out and keep the page cache that the desktop and
+# the Macs run from, and an overcommitted moment slows down instead of
+# calling the out-of-memory killer.
+#
+# The file is /var/lib/copland/swapfile, root's, mode 0600. It holds pages
+# of whatever ran (Mac documents too), like any swap; it stays on this
+# card. It is written once, in the background at nice 19, only while the
+# root has the file's size plus 48 MB free, then mkswap'd and renamed into
+# place; every later boot only runs swapon. /etc/init.d/shutdown runs
+# swapoff before it remounts the root read-only.
+#   /etc/copland/no-swap      no swap file (an existing one is removed)
+#   /etc/copland/swap-mb      another size in MB, 4 to 64
+# No zram: CONFIG_ZRAM would need zsmalloc and the crypto API in every
+# kernel, Quadra included, and a 16 MHz 68030 compresses slowly
+# (docs/low-ram.md, "Why not zram").
+f=/var/lib/copland/swapfile
+mb=$(awk -F= '$1 == "COPLAND_SWAP_MB" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+if [ -s /etc/copland/swap-mb ]; then
+    own=$(head -c 8 /etc/copland/swap-mb | tr -cd 0-9)
+    [ -n "$own" ] && [ "$own" -ge 4 ] && [ "$own" -le 64 ] && [ "${mb:-0}" != 0 ] && mb=$own
+fi
+case $mb in ''|*[!0-9]*) mb=0;; esac
+if [ -e /etc/copland/no-swap ] || [ "$mb" = 0 ]; then
+    if [ -e "$f" ] || [ -e "$f.new" ]; then
+        swapoff "$f" 2>/dev/null
+        rm -f "$f" "$f.new" 2>/dev/null && echo "  swap: off, swap file removed"
+    fi
+    exit 0
+fi
+command -v swapon > /dev/null 2>&1 && command -v mkswap > /dev/null 2>&1 || exit 0
+grep -q "^$f " /proc/swaps 2>/dev/null && exit 0
+# The right size and root's: swap on, else make it again
+if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u:%s "$f" 2>/dev/null)" = "0:$((mb * 1048576))" ]; then
+    chmod 0600 "$f"
+    if swapon "$f" 2>/dev/null; then
+        echo "  swap: $mb MB ($f)"
+        exit 0
+    fi
+fi
+touch /var/lib/copland/.rw 2>/dev/null || exit 0
+rm -f /var/lib/copland/.rw
+rm -f "$f" "$f.new"
+free=$(df -Pk /var/lib/copland 2>/dev/null | awk 'END { print $4 }')
+case $free in ''|*[!0-9]*) free=0;; esac
+if [ "$free" -lt $(( (mb + 48) * 1024 )) ]; then
+    echo "  swap: none (${free} KB free on the root; a $mb MB swap file needs $(( (mb + 48) * 1024 )) KB)"
+    exit 0
+fi
+(
+    umask 077
+    # dd writes every block: swapon refuses a file with holes
+    nice -n 19 dd if=/dev/zero of="$f.new" bs=65536 count=$((mb * 16)) 2>/dev/null &&
+        nice -n 19 mkswap "$f.new" > /dev/null 2>&1 && sync && mv -f "$f.new" "$f" &&
+        swapon "$f" 2>/dev/null &&
+        echo "<5>copland: swap file of $mb MB made and on" > /dev/kmsg 2>/dev/null ||
+        rm -f "$f.new"
+) < /dev/null > /dev/null 2>&1 &
+echo "  swap: making a $mb MB swap file in the background"
+exit 0

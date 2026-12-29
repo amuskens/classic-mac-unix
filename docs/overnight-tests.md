@@ -26,7 +26,7 @@ nothing about a real 68k Mac.
    push=192.168.1.20:8765  # the listener; leave it out to keep results on the disk only
    soak_period=300         # seconds per soak cycle
    reboot_cycles=0         # restart after the first tests, this many times (Quadra, IIcx)
-   tests=identity,boot,desk,ssh,apps,idle,sound,wifi,soak
+   tests=identity,boot,desk,ssh,apps,pair,idle,sound,wifi,soak
    ```
    Other keys:
    - `soak_cycles=N` ends the soak after N cycles.
@@ -123,7 +123,8 @@ recorded and the next test runs.
 | T1 | `boot` | always | Linux time only. Mac OS and Penguin are not visible from Linux. |
 | T2 | `desk` | the desk socket exists within 180 s and desk's pid is the same 30 s later | saves `deskstat`, or desk.log on a failure |
 | T3 | `ssh` | something listens on port 22 within 15 min and answers with an `SSH-2.0` banner | SKIP without dropbear. It sets `oom_score_adj=-1000` for dropbear and for itself. |
-| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min). A Mac that ends first is a FAIL. | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, enough memory (profile RAM + 1.5 MB; never on a 12 MB Duo), or an FPU (see `fpu_less_apps`). Open dialog: SKIP for now. |
+| T4 | `app_cold`, `app_warm` | SimpleText in a desktop window reaches a snapshot or idle point (cold, 20 min), then, after a stop, `restore: first idle` (10 min). A Mac that ends first is a FAIL. | On a 68030 the first run makes that CPU's own snapshot. SKIP without the desktop, the ROM, the profile, enough memory (the launchers' own rule, [low-ram.md](low-ram.md): MemAvailable plus half the free swap must cover the Mac and the tier's reserve), or an FPU (see `fpu_less_apps`). Open dialog: SKIP for now. |
+| T4b | `app_pair` | with the warm SimpleText still running, a second one reaches `restore: first idle` (15 min), both still run 60 s later, no OOM kill, and desk and dropbear keep their pids | SKIP where only one Mac may run (`COPLAND_MACS_MAX=1`), without memory for a clone, or when macbox-app refuses it. The detail has MemAvailable and the swap in use. Test name `pair`. |
 | | `speedometer` | never; SKIP | only if root owns `/etc/macbox/apps/Speedometer` and the owner's own copy is on the card. It launches it for 5 min and saves the log. A person reads the score. |
 | T5 | `idle` | always | `/proc/stat` shares over 20 s with nothing running, then with SimpleText in the background. The IIcx's timer cost shows as system and irq time. It runs `steal-probe.sh -n` if installed (measure only). |
 | T6 | `sound` | the starved and late tick counters do not rise | Quadra only (`/dev/quadra-pcm`). It plays a 10 s tone from `tonegen`, then another during a SimpleText launch. Without #67's counters: SKIP, "no counters". This is no substitute for listening. |

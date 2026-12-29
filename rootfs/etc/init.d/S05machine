@@ -52,19 +52,31 @@ card=$(sed -n 's/^card=//p' $T/etc/copland/card 2>/dev/null | head -1)
 case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 
 # RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
-# installed (docs/universal-image.md, "MacBox sizing"): a 12 MB Duo has
-# about 8 MB, a 20 MB IIcx about 16 MB. Console 0 = no console Mac; an
-# empty value = the profile's own size. Stable per machine because the RAM
-# size is part of a snapshot's binding. macs_max 1: one Mac at a time
-# (macbox-app and macbox-start refuse a second). desk_index 0: no Finder
-# indexer (Finder search walks the folders instead). mac_services 0: no
-# print service or AppleTalk printers, which only Macs use: at about 8 MB
-# a Mac does not fit anyway (QEMU: 2.1 MB available with the desktop up,
-# a 2 MB Mac needs about 3.5 MB), and every page helps the desktop.
+# installed (docs/universal-image.md, "MacBox sizing"; docs/low-ram.md):
+# a 12 MB Duo has about 8 MB, a 16 MB SE/30 about 12 MB, a 20 MB IIcx
+# about 16 MB. Console 0 = no console Mac; an empty value = the profile's
+# own size. Stable per machine because the RAM size is part of a
+# snapshot's binding.
+#  - tier "tiny" (up to 12 MB): one 2 MB app Mac at a time, no console
+#    Mac, no Finder indexer (desk_index 0: Finder search walks the
+#    folders instead), no print service or AppleTalk printers, which only
+#    Macs use (mac_services 0). On the Duo a Mac does not fit anyway
+#    (QEMU: 2.1 MB available with the desktop up, a 2 MB Mac needs about
+#    3.5 MB); the 16 MB SE/30 has room for one.
+#  - tier "small" (13 to 24 MB, the IIcx): two 2 MB app Macs at once, or
+#    the 4 MB console Mac; the indexer stops while a Mac starts
+#    (index_pause 1).
+# Within the count, every launcher admits a Mac only while MemAvailable
+# (plus half the free swap) covers what it needs and mem_reserve KB more
+# for the desktop (/usr/share/copland/macbox-mem.sh). swap_mb: the size of
+# the swap file S07swap makes on these tiers (0: none).
 console_ram= app_ram= idle_prepare=0 macs_max= desk_index=1 mac_services=1
+tier=normal index_pause=0 mem_reserve= swap_mb=0
 if [ -z "$mem" ]; then :
-elif [ "$mem" -le 12 ]; then console_ram=0 app_ram=2 macs_max=1 desk_index=0 mac_services=0
-elif [ "$mem" -le 24 ]; then console_ram=4 app_ram=2 macs_max=1
+elif [ "$mem" -le 12 ]; then
+    tier=tiny console_ram=0 app_ram=2 macs_max=1 desk_index=0 mac_services=0 mem_reserve=768 swap_mb=16
+elif [ "$mem" -le 24 ]; then
+    tier=small console_ram=4 app_ram=2 macs_max=2 index_pause=1 mem_reserve=1024 swap_mb=16
 elif [ "$mem" -le 56 ]; then console_ram=6
 else idle_prepare=1
 fi
@@ -93,6 +105,10 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_IDLE_PREPARE=$idle_prepare"
     echo "COPLAND_MACS_MAX=$macs_max"
     echo "COPLAND_MAC_SERVICES=$mac_services"
+    echo "COPLAND_MEM_TIER=$tier"
+    echo "COPLAND_MEM_RESERVE=$mem_reserve"
+    echo "COPLAND_INDEX_PAUSE=$index_pause"
+    echo "COPLAND_SWAP_MB=$swap_mb"
 } | write_run macbox.env || note "cannot write $run/macbox.env"
 # Grey panels: macfb never sets the grayscale flag, so without
 # DESK_GRAYSCALE=1 the desktop uses the colour palette there and shows
@@ -130,7 +146,7 @@ fi
     [ -z "$grays" ] || echo "DESK_GRAYSCALE=1"
     [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
 } | write_run desk.env || note "cannot write $run/desk.env"
-echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB, screen ${fbsize:-none}x${fbbpp:-?} ${fbname:-}"
+echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB ($tier), screen ${fbsize:-none}x${fbbpp:-?} ${fbname:-}"
 
 # Everything below writes the disk; with a read-only root there is nothing to do.
 if ! touch "$var/.rw" 2>/dev/null; then
