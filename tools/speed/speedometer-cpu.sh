@@ -44,6 +44,7 @@ snap() {
 		grep -E "timer|ESP|ADB" /proc/interrupts
 		[ -z "$U" ] || { doas -n kill -USR2 $(pgrep -x macbox); sleep 2; }
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
+		rm -f /tmp/ts.out
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
 }
 mkdir -p "$out"
@@ -53,6 +54,7 @@ for mode in "$@"; do
 	f=$out/$tag-$i-$mode
 	rfb click 320 176 wait 2 click 300 133 wait 1.5 key cmd-r wait 3 move 600 400
 	snap "${TS:-}" "${USR:-}" >"$f.0"
+	[ -z "${PRE:-}" ] || sleep "$PRE"
 	if [ "$mode" = minimised ]; then
 		rfb key return wait 0.3 key cmd-m wait 45
 		snap "" "${USR:-}" >"$f.1"
@@ -62,7 +64,8 @@ for mode in "$@"; do
 		snap "" "${USR:-}" >"$f.1"
 	fi
 	rfb shot "$f.png"
-	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra 'cat /tmp/ts.out' >"$f.ts"
+	# tsamp writes its file when its TS seconds are up
+	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra "i=0; while [ ! -s /tmp/ts.out ] && [ \$i -lt $((TS / 2 + 5)) ]; do sleep 2; i=\$((i + 1)); done; cat /tmp/ts.out" >"$f.ts"
 	[ -z "${USR:-}" ] || ssh -S "$ctl" quadra 'doas -n sh -c "tail -n 80 \$(ls -t /var/log/macbox-box*.log | head -1)"' >"$f.usr"
 	cpu=$(python3 "$here/score-read.py" "$f.png" | awk '{print $2}')
 	# The test takes about 5 s of the Mac thread: fewer than 300 user

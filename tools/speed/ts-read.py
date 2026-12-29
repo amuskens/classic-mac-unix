@@ -23,7 +23,7 @@ def parse(path):
         procs = []
         for st in parts[1:]:
             if not st:
-                procs.append(('?', 0))
+                procs.append(('?', None))  # exited, or unreadable
                 continue
             name = st[st.index('(') + 1:st.rindex(')')]
             f = st[st.rindex(')') + 2:].split()
@@ -44,7 +44,10 @@ def main():
         if dt <= 0:
             continue
         idle = (b[1] - a[1]) / dt
-        shares = [(pb - pa) / HZ / dt for (_, pa), (_, pb) in zip(a[2], b[2])]
+        # A process that exited has no reading: its share is 0, not the
+        # whole count it had before going negative.
+        shares = [(pb - pa) / HZ / dt if pa is not None and pb is not None else 0.0
+                  for (_, pa), (_, pb) in zip(a[2], b[2])]
         t = a[0] - t0
         print('%5.1f %5.1f%% ' % (t, 100 * idle) + ' '.join('%7.1f%%' % (100 * s) for s in shares))
         mac = shares[names.index('macbox')] if 'macbox' in names else 0

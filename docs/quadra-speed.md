@@ -976,9 +976,11 @@ samples, about 1% of the processor):
   it is near 0. The busy notice from macbox came 0.5 to 1.5 s after the
   last idle point (the tick thread looked once a second), so the first
   quiet interval started late.
-* Not the cause: bluescsi-wifi's slow back-off after SSH traffic
-  (waiting 25 s after the last SSH exec before Return changed nothing).
-  FSAVE and FRESTORE (`f327`/`f35f` at Mac 00023870 and 00023898, the
+* Not settled: bluescsi-wifi's slow back-off after SSH traffic. A run
+  with `PRE=25` (25 s between the last SSH exec and Return) was recorded
+  as no different, but the runner did not apply `PRE` until later, so
+  that run proves nothing. The sampler shows bluescsi-wifi under 1%.
+* FSAVE and FRESTORE (`f327`/`f35f` at Mac 00023870 and 00023898, the
   only entries in the SIGILL ring) are not on the kernel fast path, as
   this page said before: they reach macbox as SIGILL, about 16 a second
   over a run.

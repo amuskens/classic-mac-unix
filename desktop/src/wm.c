@@ -5127,7 +5127,15 @@ static int poll_interval(Win *w, uint32_t now)
 	                 !w->button_down && w->big_changes < 2;
 	if (w->quiet_front) {
 		int t = 25 * w->poll_cost;
-		return t < 1000 ? 1000 : t > 2000 ? 2000 : t;
+		t = t < 1000 ? 1000 : t > 2000 ? 2000 : t;
+		/* Held only by the last idle point: the next poll comes when the
+		 * hold ends, not up to 2 s after, so a Mac that has finished is
+		 * back on its usual polls QUIET_FRONT_HOLD after its result. */
+		if (!w->mac_busy) {
+			int left = (int)(w->busy_ended + QUIET_FRONT_HOLD - now);
+			if (t > left) t = left < 25 ? 25 : left;
+		}
+		return t;
 	}
 	/* Wake immediately on input. A typing burst stays responsive while
 	 * a blinking caret or a quiet document gradually backs off. */

@@ -3088,6 +3088,11 @@ int main(int argc, char **argv)
 	wm_tick(t);
 	CHECK(mac->quiet_front && mac->next_poll - t >= 1000,
 	      "an idle point inside a computation keeps the polls quiet (%u)", mac->next_poll - t);
+	mac->busy_ended = t - 1200;
+	mac->next_poll = 0;
+	wm_tick(t);
+	CHECK(mac->quiet_front && mac->next_poll - t <= 300,
+	      "a quiet poll near the end of the hold waits only for its end (%u)", mac->next_poll - t);
 	mac->busy_ended = t - 1500;
 	mac->next_poll = 0;
 	wm_tick(t);
