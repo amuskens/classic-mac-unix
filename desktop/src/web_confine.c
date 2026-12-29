@@ -264,9 +264,11 @@ static void offer_to_die(void)
 #define HELPER_FILE (4 * MB)
 /* deskweb: four times the page budget (a page and its pictures, the copy
  * being fetched, the style sheets, the pages kept for Back) and room for
- * the C library. It saves pages of at most half the budget, 3 MB. */
+ * the C library. A file it writes is a download, written as it comes:
+ * at most 1 GB, which a 68k Mac takes the better part of a day to fetch.
+ * (Downloads stop well before the disk is full: web_app.c.) */
 #define DESKWEB_SPARE (4 * MB)
-#define DESKWEB_FILE (8 * MB)
+#define DESKWEB_FILE (1024 * MB)
 
 /* ------------------------------------------------------- the starter */
 
@@ -275,9 +277,10 @@ static void offer_to_die(void)
  * recvmsg. Not socket (1), bind, connect, listen, accept or socketpair. */
 static const uint32_t socket_use[] = { 9, 10, 11, 12, 13, 16, 17 };
 
-enum { ASK_START = 1, ASK_STOP, ASK_WAIT };
+enum { ASK_START = 1, ASK_STOP, ASK_WAIT, ASK_KEEP };
 struct ask {
 	uint32_t what;
+	uint32_t slot;		/* WEB_SLOT_PAGE or WEB_SLOT_DOWNLOAD */
 	uint32_t post;		/* the helper reads a form's body from its standard input */
 	uint32_t cookies;	/* WEB_NO_COOKIES, WEB_COOKIES or WEB_COOKIES_HOST (web.h) */
 	char accept[160];
@@ -394,7 +397,7 @@ static int end_helper(pid_t child, int patient)
 static void starter_main(int sock, int null, const char *helper, const char *jar)
 {
 	struct answer a;
-	pid_t child = -1;
+	pid_t child[WEB_SLOTS] = { -1, -1 };
 	static struct ask q;
 	signal(SIGPIPE, SIG_IGN);
 	prctl(PR_SET_NAME, "expedition-run", 0, 0, 0);
@@ -416,12 +419,22 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 		ssize_t n = take(sock, &q, sizeof q, fds);
 		if (n <= 0) break;	/* deskweb has gone */
 		memset(&a, 0, sizeof a);
-		/* One helper at a time: the one before is done with. */
-		if (child > 0) {
-			a.status = end_helper(child, n == sizeof q && q.what == ASK_WAIT);
-			child = -1;
+		/* One helper in each slot: the one before in it is done with. A
+		 * message that is not whole, or names no slot, ends them all. */
+		int s = n == sizeof q && q.slot < WEB_SLOTS ? (int)q.slot : -1;
+		for (int i = 0; i < WEB_SLOTS; i++) {
+			int mine = s < 0 || i == (q.what == ASK_KEEP ? WEB_SLOT_DOWNLOAD : s);
+			if (child[i] > 0 && mine) {
+				a.status = end_helper(child[i], s >= 0 && q.what == ASK_WAIT);
+				child[i] = -1;
+			}
 		}
-		if (n == sizeof q && q.what == ASK_START) {
+		if (s >= 0 && q.what == ASK_KEEP) {
+			child[WEB_SLOT_DOWNLOAD] = child[WEB_SLOT_PAGE];
+			child[WEB_SLOT_PAGE] = -1;
+			a.result = child[WEB_SLOT_DOWNLOAD] > 0 ? 0 : -1;
+		}
+		if (s >= 0 && q.what == ASK_START) {
 			/* What deskweb sends is not trusted: it may have been taken
 			 * over. It chooses the address, the Accept header, whether
 			 * there is a body, and which of three uses of the cookie jar
@@ -430,8 +443,8 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 			int ok = fds[0] >= 0 && text_ok(q.url, sizeof q.url) && text_ok(q.accept, sizeof q.accept) &&
 				 (!strncmp(q.url, "http://", 7) || !strncmp(q.url, "https://", 8)) && (!q.post || fds[1] >= 0) &&
 				 (q.cookies == WEB_NO_COOKIES || q.cookies == WEB_COOKIES || q.cookies == WEB_COOKIES_HOST);
-			child = ok ? fork() : -1;
-			if (!child) {
+			pid_t pid = ok ? fork() : -1;
+			if (!pid) {
 				const char *argv[9];
 				int k = 0;
 				dup2(q.post ? fds[1] : null, 0);
@@ -453,13 +466,15 @@ static void starter_main(int sock, int null, const char *helper, const char *jar
 				if (write(2, said, sizeof said - 1) < 0) { /* nowhere to say it */ }
 				_exit(127);
 			}
-			if (child < 0) a.result = -1;
+			if (pid < 0) a.result = -1;
+			else child[s] = pid;
 		}
 		for (int i = 0; i < 2; i++)
 			if (fds[i] >= 0) close(fds[i]);
 		if (send(sock, &a, sizeof a, MSG_NOSIGNAL) != sizeof a) break;
 	}
-	if (child > 0) kill(child, SIGKILL);
+	for (int i = 0; i < WEB_SLOTS; i++)
+		if (child[i] > 0) kill(child[i], SIGKILL);
 	_exit(0);
 }
 
@@ -489,12 +504,13 @@ static int ask_starter(const struct ask *q, int in, int out, struct answer *a)
 	return n == sizeof *a ? 0 : -1;
 }
 
-int web_launch(const char *url, const char *accept, int cookies, int in, int out)
+int web_launch(int slot, const char *url, const char *accept, int cookies, int in, int out)
 {
 	static struct ask q;
 	struct answer a;
 	memset(&q, 0, sizeof q);
 	q.what = ASK_START;
+	q.slot = (uint32_t)slot;
 	q.post = in >= 0;
 	q.cookies = (uint32_t)cookies;
 	if (strlen(url) >= sizeof q.url || (accept && strlen(accept) >= sizeof q.accept)) return -1;
@@ -503,13 +519,23 @@ int web_launch(const char *url, const char *accept, int cookies, int in, int out
 	return ask_starter(&q, in, out, &a) ? -1 : a.result;
 }
 
-int web_launch_reap(int kill_it)
+int web_launch_reap(int slot, int kill_it)
 {
 	static struct ask q;
 	struct answer a;
 	memset(&q, 0, sizeof q);
 	q.what = kill_it ? ASK_STOP : ASK_WAIT;
+	q.slot = (uint32_t)slot;
 	return ask_starter(&q, -1, -1, &a) ? -1 : a.status;
+}
+
+int web_launch_keep(void)
+{
+	static struct ask q;
+	struct answer a;
+	memset(&q, 0, sizeof q);
+	q.what = ASK_KEEP;
+	return ask_starter(&q, -1, -1, &a) ? -1 : a.result;
 }
 
 int web_confine_start(const char *helper, const char *jar)
@@ -565,6 +591,8 @@ static const ConfineCall deskweb_calls[] = {
 	{ __NR_open, policy_zero, 1, 2, POLICY_MODE, EACCES }, { __NR_openat, policy_zero, 1, 3, POLICY_MODE, EACCES },
 	{ __NR_lseek }, { __NR__llseek }, { __NR_fstat64 }, { __NR_stat64 }, { __NR_lstat64 }, { __NR_fstatat64 }, { __NR_statx },
 	POLICY_FCNTL, { __NR_rename }, { __NR_renameat }, { __NR_renameat2 }, { __NR_unlink }, { __NR_unlinkat },
+	/* how much room the disk has left, for a download */
+	{ __NR_fstatfs }, { __NR_fstatfs64 },
 	{ __NR_ioctl, NULL, 0, 0, 0, ENOTTY },
 	/* the pipes handed to the starter for a fetch */
 	{ __NR_pipe }, { __NR_pipe2 },
@@ -1173,15 +1201,20 @@ int web_confine(const char *file, long memory)
 	return state;
 }
 
-int web_launch(const char *url, const char *accept, int cookies, int in, int out)
+int web_launch(int slot, const char *url, const char *accept, int cookies, int in, int out)
 {
-	(void)url; (void)accept; (void)cookies; (void)in; (void)out;
+	(void)slot; (void)url; (void)accept; (void)cookies; (void)in; (void)out;
 	return -1;
 }
 
-int web_launch_reap(int kill_it)
+int web_launch_reap(int slot, int kill_it)
 {
-	(void)kill_it;
+	(void)slot; (void)kill_it;
+	return -1;
+}
+
+int web_launch_keep(void)
+{
 	return -1;
 }
 

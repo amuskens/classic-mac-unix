@@ -52,6 +52,15 @@ int web_url_file(const char *path, char *out, size_t size);
 const char *web_url_fragment(const char *url);
 /* 1 if a and b name the same page (they differ at most after #). */
 int web_url_same_page(const char *a, const char *b);
+/* Is a reply a file to keep rather than a page to show? 1 if its
+ * Content-Disposition says "attachment", or it is of a kind Expedition
+ * cannot show (web_content_kind 0); body is its first n bytes. */
+int web_download_wanted(const char *type, const char *disposition, const char *body, size_t n, const char *url);
+/* The name to keep a download under: the file name the server gives
+ * (filename*= before filename=), else the last part of the address, else
+ * its host; in letters a file name may have, at most 63 bytes, no leading
+ * dot. Always a name, "download" at worst. */
+void web_download_name(const char *url, const char *disposition, char *name, size_t size);
 
 /* ------------------------------------------------ the page (web_html.c) */
 
@@ -315,6 +324,7 @@ typedef struct {
 	char *bookmarks;
 	/* loading */
 	int loading;
+	int downloading;	/* the application has a download under way: Command-. stops it */
 	int refreshes;		/* <meta refresh> followed in a row */
 	char status[200];
 	/* What web_event asks the application to fetch (WEB_GO). */
@@ -421,7 +431,21 @@ typedef struct {
 	char type[64];
 	char stage[96];		/* what the helper is doing, for the status line */
 	char error[400];
+	char disposition[300];	/* the Content-Disposition, or "" */
+	long long length;	/* the Content-Length, or -1 */
+	/* A download: the body goes to sink as it comes, not into buf, and
+	 * max does not hold. got counts what was written; sink_error is the
+	 * errno of a write that failed (the fetch is then ended). */
+	int sink, sink_error;
+	long long got;
+	/* With sniff set, web_fetch_read returns 2 once, when the head and the
+	 * first WEB_SNIFF bytes of the body (or all of a shorter one) are in
+	 * buf: enough to tell a page from a file to keep. */
+	int sniff, sniffed;
+	int slot;		/* the starter's slot of the helper (web_confine.h) */
 } WebFetch;
+
+enum { WEB_SNIFF = 1024 };
 
 /* Which cookies a fetch has. */
 enum {
@@ -433,8 +457,15 @@ enum {
 /* Start fetching. post and accept may be NULL. 0, or -1 with f->error. */
 int web_fetch_start(WebFetch *f, const char *url, const char *post, const char *accept, size_t max, int cookies);
 /* Read what has arrived. 1 when the reply is complete (or failed: then
- * f->error is set), 0 while there is more to come. */
+ * f->error is set), 0 while there is more to come, 2 (with f->sniff) when
+ * there is enough of it to decide what it is. */
 int web_fetch_read(WebFetch *f);
+/* From here on write the body to fd, starting with what buf holds: the
+ * fetch becomes a download. 0, or -1 with f->sink_error. */
+int web_fetch_sink(WebFetch *f, int fd);
+/* Move the helper of a page's fetch to the download slot, so that pages
+ * can be fetched while it goes on. 0, or -1 (it is then ended). */
+int web_fetch_keep(WebFetch *f);
 void web_fetch_stop(WebFetch *f);
 /* The body, handed over (malloc; the fetch forgets it). */
 char *web_fetch_take(WebFetch *f, size_t *n);

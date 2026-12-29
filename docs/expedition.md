@@ -42,6 +42,7 @@ address are searched for.
 | the page in view through FrogFind | Shift-Command-E | |
 | pictures off and on | Command-I | |
 | save the page or file in Downloads/Expedition | Command-S | |
+| stop a download (when no page is loading) | Command-. or Escape | |
 | close | Command-W | close box |
 
 The Dock's Expedition tile comes right after Terminal's. It starts
@@ -84,10 +85,46 @@ Command-S saves what is in view, exactly as it came, in
 `~/Downloads/Expedition`, the one folder of yours that Expedition can read
 and write (see [Confinement](#confinement)). The file is
 named after the last part of its address, with `.html` added to a page
-without an ending and a number added if the name is taken. A file
-Expedition cannot show (an archive, a PDF) is saved the same way, but
-only if all of it came: one fetch may take at most half the page budget
-(see Memory), so a large download is refused rather than kept in part.
+without an ending and a number added if the name is taken.
+
+### Downloads
+
+A link to a file that Expedition cannot show (an archive, a disk image, a
+PDF, a program for a Mac) downloads it into `~/Downloads/Expedition`, and so
+does any reply the server marks as an attachment (`Content-Disposition:
+attachment`), even a page. Expedition decides when the head of the reply
+and its first kilobyte have come, from the type the server gives and from
+those bytes: pages, plain text and the pictures it can show (PNG, JPEG,
+GIF, BMP) are shown, everything else is kept. The page in view stays, and
+you can go on reading and following links while the file comes. The
+status line counts it, against its size when the server gives one:
+
+    Downloading "MacsBug 6.6.3.sit": 120 K of 341 K. Command-. stops it.
+
+The file is written as it arrives, as `NAME.part`, and takes its own name
+when all of it is there: the name the server gives it, else the last part
+of its address, with a number added if that name is taken. Letters a file
+name should not have (`/`, control characters, letters outside ASCII)
+become `_`, and a leading dot is dropped, so a download is never a hidden
+file. A download that is stopped, that breaks off, or that the disk cannot
+take leaves nothing behind: its `.part` file is removed, and the status
+line says why. So does closing the window.
+
+One download runs at a time; a second is refused while the first goes on,
+and the status line says so. Command-. or Escape stops the download when
+no page is loading (when one is, they stop the page first). A download
+stops when the disk would have less than 8 MB left, because
+`~/Downloads` is on the system's own disk (a disk that gives no size,
+such as the ramfs of a Mac running from its initramfs, is not checked),
+and at 1 GB, the largest file
+Expedition may write (see [Limits](#limits)). The download's own memory is
+a small buffer, whatever its size: the page budget (see Memory) holds only
+for what is shown.
+
+A file that is opened from Finder is opened by Finder's rules for its
+ending, not Expedition's: see [What a page that took over can still
+do](#what-a-page-that-took-over-can-still-do).
+
 `view-source:` before an address (Command-U) shows the page's HTML as
 text; Command-S saves that source the same way, and not if it was cut
 short.
@@ -311,7 +348,7 @@ not a blocker of advertising.
 | Local files | `file:///path` or a path in the address field, or a bookmark, for files in `~/Downloads/Expedition` and `/usr/share/doc`; a double-click in Finder or `deskweb FILE` for a file elsewhere, but no hidden file ([Local files](#local-files)). A page from the network cannot open a `file:` address, nor its `view-source:`, by a link or by a refresh. |
 | This computer | Addresses of this computer itself (`127.0.0.1`, `localhost`, `::1`) and link-local ones are refused, so that a page cannot reach programs that listen only here. Start Expedition with `EXPEDITION_LOCAL=1` to open pages you serve on this computer ([Where the helper connects](#where-the-helper-connects)). |
 | Pasting | Command-V pastes while Expedition's window is in front. Expedition copies and pastes plain text only. |
-| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, large downloads, tabs, printing, proxies. |
+| Not there | JavaScript (scripts are neither fetched nor run), CSS layout (columns, floats, flex, grid, positions), web fonts, frames, video and sound, more than one download at a time, tabs, printing, proxies. |
 
 Searches go to [FrogFind](http://frogfind.com/), a service run by someone
 else that returns results as plain HTML. It is reached over plain HTTP, so
@@ -431,7 +468,8 @@ are left out. History keeps 24 pages and drops the stored copies of the
 oldest first when the budget is short.
 
 The network helper is a separate program of about 840 KB on disk. It runs
-only while a page or picture is being fetched. The starter that runs it
+only while a page, a picture or a download is being fetched; during a
+download there can be two. The starter that runs it
 (see [Confinement](#confinement)) is a copy of `deskweb` made before
 anything is loaded; it stays for as long as the window does and shares
 almost all of its memory with it.
@@ -440,13 +478,13 @@ almost all of its memory with it.
 
 | file | part |
 |---|---|
-| `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed. |
+| `desktop/src/web_url.c` | Addresses: resolving a link against its page, escaping, what was typed; whether a reply is a download, and its name. |
 | `desktop/src/web_html.c` | A tolerant one-pass HTML reader. It produces a flat list of items (words, breaks, pictures, controls) with a style and a link each, not a tree. |
 | `desktop/src/web_css.c` | Style sheets: parsing to a compact rule list indexed by id, class and tag, matching against the reader's stack of open elements and their earlier siblings, and the cache of sheets. |
 | `desktop/src/web_reader.c` | The tables the reader view and lean fetching go by: the names that mark furniture, the words of a page that asks for scripts, the addresses of counting pictures, which hosts are one site, FrogFind's reader. |
 | `desktop/src/web_layout.c` | Breaks the items into lines for a width, sets tables in columns, draws them and finds what is under the pointer. A table's row is one line as tall as the row. |
 | `desktop/src/web.c` | The view: toolbar, address field, scrolling, history, forms. It has no file descriptors and no clock, so the host test drives it whole. |
-| `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking; the window and its event loop. |
+| `desktop/src/web_fetch.c`, `web_app.c` | Asking for a fetch and reading the reply without blocking, into memory or, for a download, into a file; the window, its event loop and the download under way. |
 | `desktop/src/web_confine.c`, `web_policy.h`, `web_local.h` | What `deskweb` and its starter give up, the starter itself, and the self-test. The list of system calls the helper needs and the addresses it does not connect to, shared with the helper. |
 | `desktop/src/restrict.h` | What the desktop still takes from Expedition's connection ([desktop.md](desktop.md), "Restricted clients"). |
 | `desktop/src/confine.c` | Landlock rules and the seccomp filter, with no kernel headers, so that the helper (another C library) and the host test build it too. |
@@ -472,6 +510,8 @@ stage Looking for example.com...     any number, shown in the status line
 status 200
 url https://example.com/             after redirects (at most ten)
 type text/html; charset=utf-8
+length 3480                          if the server gave a Content-Length
+disposition attachment; filename=x   if it gave a Content-Disposition
                                      an empty line, then the body
 ```
 
@@ -505,7 +545,7 @@ deskweb ---- address, pipes ----> starter --- fork, exec ---> helper
 | process | what it does | when it confines itself |
 |---|---|---|
 | `deskweb` | The window. Reads pages, style sheets and pictures. | After it has connected to the desktop, restricted that connection, made its window and found the file named on its command line; before it reads a page, a local file, the bookmarks or the preferences. |
-| the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it. | Before it takes its first request. |
+| the starter (`expedition-run` in `ps`) | A copy of `deskweb`, forked first of all. Starts one helper for each fetch and ends it: at most two at a time, one for the page and its parts and one for a download. | Before it takes its first request. |
 | the helper (`expedition-fetch`) | One request with libcurl. | First thing in `main`, before it looks at its arguments. |
 
 The starter is there because both mechanisms are inherited by every
@@ -518,7 +558,11 @@ the reply. It does not trust them. The address must begin with `http://`
 or `https://` and hold no control characters, the use of the jar must be
 one of the three numbers the starter knows, and `deskweb` chooses neither
 the program that is run nor where the cookie jar is nor the helper's
-options nor the environment. Where a helper answers `moved URL`, it is
+options nor the environment. A request names one of two slots, the page's
+or the download's, and ends the helper that was in that slot. When a page
+turns out to be a file to keep, `deskweb` asks the starter to move the
+page's helper to the download slot, ending the download that was there
+(`deskweb` itself never asks for that while one is under way). Where a helper answers `moved URL`, it is
 `deskweb` that asks the starter again for that address, which is checked
 like any other. `deskweb` itself then needs no fork, no exec, no signal and
 no new socket at all. The starter waits two seconds for a helper that has
@@ -668,6 +712,7 @@ part. The lists are for m68k:
 | `brk`, `mmap2`, `munmap`, `mremap`, `madvise`, `mprotect` | memory, and the window's shared pixels | all |
 | `open`, `openat`, only with a mode that has no execute, set-id or sticky bit | files where Landlock allows; a new file can never be a program | all |
 | `lseek`, `_llseek`, `fstat64`, `stat64`, `lstat64`, `fstatat64`, `statx` | files | all |
+| `fstatfs`, `fstatfs64` | the room left on the disk a download is written to | `deskweb` |
 | `fcntl`, `fcntl64`, for `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` and `F_DUPFD_CLOEXEC` only | a descriptor's flags. Not `F_SETOWN` and `F_SETSIG`, with which the kernel would send a chosen signal to a chosen process, and not locks. | all |
 | `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat` | the bookmarks and the cookie jar are written as a new file that takes the old one's place | all |
 | `ioctl`, answered with `ENOTTY` | the C library asks whether a file is a terminal; no device is touched | all |
@@ -710,7 +755,7 @@ the starter:
 | | `deskweb` | starter and helper |
 |---|---|---|
 | Address space (`RLIMIT_AS`) | what it has mapped when it confines itself, plus four times the page budget (see [Memory](#memory)) and 4 MB | what the starter has mapped, plus 16 MB |
-| One file's size (`RLIMIT_FSIZE`) | 8 MB | 4 MB (the cookie jar) |
+| One file's size (`RLIMIT_FSIZE`) | 1 GB (a download) | 4 MB (the cookie jar) |
 | Core file | none | none |
 
 A write past the file limit fails; the process is not killed for it.
@@ -813,7 +858,7 @@ is not Linux (the host tests on macOS) leaves all of this out.
 If a page takes over `deskweb` it can:
 
 - read and change the files in `~/Downloads/Expedition` (what the user
-  saved with Command-S), the bookmarks (a bookmark could then lead to
+  saved with Command-S or downloaded), the bookmarks (a bookmark could then lead to
   a look-alike of the site it names) and the preferences (pictures on or
   off), read `/usr/share/doc`, and read
   the file the window was opened with (from Finder or the command line)
@@ -839,6 +884,12 @@ If a page takes over `deskweb` it can:
   presses Return;
 - use memory up to its limit and all the processor time it is given, and
   fill the disk through `~/Downloads/Expedition`.
+
+A page that has not taken over can still start a download, as in other
+browsers: by a link, a form, or by sending the reader on (a "your download
+will start shortly" page). The file goes to `~/Downloads/Expedition` only,
+one at a time, under a name that cannot be hidden or lead elsewhere, and
+nothing in it is run until the user opens it.
 
 It cannot read the cookie jar, `~/.ssh`, the rest of `~/.config`, dot
 files in the home folder, `/etc` or another user's files, nor
@@ -936,7 +987,13 @@ field and the address drawn as keys move the caret, style sheets that
 come after a find, bookmark files edited by hand, lists and titles that
 grow when written as HTML, untitled pages, `file:` bookmarks, network
 pages that try to reach a file, its source or the remove links, a
-source asked for and then given up, and sources cut short. For
+source asked for and then given up, and sources cut short. Downloads:
+which replies are kept (attachments, archives, pictures it cannot show)
+and which shown, the names they are kept under (a server's name, escaped
+and UTF-8 names, paths and hidden names that must not come through, long
+names that keep their ending), and with a shell script for a helper a
+reply of 300 KB written to a file as it came past a page limit of 4 KB,
+a short reply that is not paused, and a file that cannot be written. For
 reading, on `reader-article.html` (a page with `<main>`, an article and
 furniture), `reader-plain.html` (no such marks, a table for its layout),
 `reader-links.html` (all links) and `reader-script.html` (built by

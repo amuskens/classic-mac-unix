@@ -4,13 +4,18 @@
  * desktop/tests/web, drives the view with events, plays the
  * application's part by handing it replies, and checks what it draws.
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "finder.h"
 #include "web.h"
+#include "web_confine.h"
 
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -2728,6 +2733,144 @@ static void test_together(const char *pics)
 	web_close(&web);
 }
 
+/* Downloads (web_url.c, web_fetch.c): what is a file to keep, the name it
+ * is kept under, and a body that is written to a file as it comes. */
+static void test_downloads(void)
+{
+	char name[80];
+	CHECK(web_download_wanted("application/zip", "", "PK\3\4", 4, "http://a.test/x.zip"), "a zip archive is downloaded");
+	CHECK(web_download_wanted("text/html", "attachment; filename=\"x.html\"", "<p>x", 4, "http://a.test/"), "an attachment is downloaded, even a page");
+	CHECK(web_download_wanted("text/plain", " Attachment", "x", 1, "http://a.test/"), "attachment in any case");
+	CHECK(!web_download_wanted("text/html", "inline; filename=\"x.html\"", "<p>x", 4, "http://a.test/"), "inline is shown");
+	CHECK(!web_download_wanted("text/html", "attachments-are-not-this", "<p>x", 4, "http://a.test/"), "only the word attachment");
+	CHECK(!web_download_wanted("text/plain", NULL, "hello", 5, "http://a.test/a.txt"), "text is shown");
+	CHECK(!web_download_wanted("image/png", "", "\x89PNG\r\n\x1a\n", 8, "http://a.test/a.png"), "a picture is shown");
+	CHECK(web_download_wanted("image/webp", "", "RIFF....WEBP", 12, "http://a.test/a.webp"), "a picture Expedition cannot show is kept");
+	CHECK(web_download_wanted("application/octet-stream", "", "\0\1\2\3", 4, "http://a.test/a.bin"), "bytes are kept");
+	CHECK(!web_download_wanted("application/octet-stream", "", "<html><p>x", 10, "http://a.test/"), "a page sent as bytes is shown");
+
+	static const struct { const char *url, *disp, *want; } names[] = {
+		{ "http://a.test/files/Stuffit%20Expander.sit?x=1", "", "Stuffit Expander.sit" },
+		{ "http://a.test/get.php?id=4", "attachment; filename=\"Disk Copy 6.3.img\"", "Disk Copy 6.3.img" },
+		{ "http://a.test/get", "attachment; filename=plain.hqx; size=3", "plain.hqx" },
+		{ "http://a.test/get", "attachment; filename=\"old.txt\"; filename*=UTF-8''caf%C3%A9%20menu.txt", "caf__ menu.txt" },
+		{ "http://a.test/get", "attachment; filename=\"../../.ssh/authorized_keys\"", "authorized_keys" },
+		{ "http://a.test/get", "attachment; filename=\"..\"", "get" },
+		{ "http://a.test/.profile", "", "profile" },
+		{ "http://a.test/a%2Fb%2F..%2Fc", "", "c" },
+		{ "http://a.test/", "", "a.test" },
+		{ "https://user@b.test:8080/", "", "b.test" },
+		{ "", "", "download" },
+		{ "http://a.test/q\x01x", "attachment; filename=\"a\\\"b\"", "a_b" },
+	};
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		web_download_name(names[i].url, names[i].disp, name, sizeof name);
+		CHECK(!strcmp(name, names[i].want), "download name for %s / %s: \"%s\", not \"%s\"", names[i].url, names[i].disp, name, names[i].want);
+	}
+	char longname[200];
+	snprintf(longname, sizeof longname, "attachment; filename=\"%0120d.tar.gz\"", 0);
+	web_download_name("http://a.test/", longname, name, sizeof name);
+	CHECK(strlen(name) == 63 && !strcmp(name + 60, ".gz"), "a long name keeps its ending: %s", name);
+	web_download_name("http://a.test/abcdef", "", name, 5);
+	CHECK(!strcmp(name, "abcd"), "a name fits what it is given: %s", name);
+
+	/* The fetch itself, with a helper that is a shell script, unconfined. */
+	char dir[] = "/tmp/test_web_dl.XXXXXX", helper[200], out[200], buf[8192];
+	if (!mkdtemp(dir)) {
+		CHECK(0, "no folder for the download test");
+		return;
+	}
+	snprintf(helper, sizeof helper, "%s/helper", dir);
+	FILE *f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'stage Looking...\\nstatus 200\\nurl http://a.test/x.zip\\ntype application/zip\\n"
+		   "length 300000\\ndisposition attachment; filename=\"x.zip\"\\n\\n'\n"
+		   "head -c 300000 /dev/zero | tr '\\0' 'z'\n");
+	fclose(f);
+	chmod(helper, 0755);
+	setenv("EXPEDITION_FETCH", helper, 1);
+	setenv("EXPEDITION_NOSANDBOX", "1", 1);
+	setenv("HOME", dir, 1);
+	web_fetch_init();
+	web_confine_start(web_fetch_helper(), web_fetch_jar());
+	WebFetch fetch;
+	CHECK(!web_fetch_start(&fetch, "http://a.test/x.zip", NULL, NULL, 4096, WEB_COOKIES), "the helper starts: %s", fetch.error);
+	fetch.sniff = 1;
+	int r = 0, sniffed = 0, fd = -1;
+	snprintf(out, sizeof out, "%s/x.zip.part", dir);
+	for (int spins = 0; spins < 200000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		if (r == 2) {
+			sniffed++;
+			CHECK(fetch.head && fetch.n - fetch.body >= WEB_SNIFF && fetch.length == 300000 &&
+			      !strcmp(fetch.disposition, "attachment; filename=\"x.zip\"") && !strcmp(fetch.type, "application/zip"),
+			      "the head and the first of the body: %zu, %lld, %s", fetch.n - fetch.body, fetch.length, fetch.disposition);
+			CHECK(web_download_wanted(fetch.type, fetch.disposition, fetch.buf + fetch.body, fetch.n - fetch.body, fetch.url), "it is a download");
+			fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			CHECK(!web_fetch_sink(&fetch, fd), "the sink takes what came");
+		}
+	}
+	CHECK(sniffed == 1 && r == 1 && !fetch.error[0] && !fetch.truncated && !fetch.sink_error,
+	      "all of it came, past the page limit: sniffed %d, %s", sniffed, fetch.error);
+	CHECK(fetch.got == 300000 && fetch.cap <= 32768, "written as it came, not kept: %lld bytes, a buffer of %zu", fetch.got, fetch.cap);
+	web_fetch_stop(&fetch);
+	if (fd >= 0) close(fd);
+	struct stat st;
+	CHECK(!stat(out, &st) && st.st_size == 300000, "the file holds all of it: %lld", (long long)st.st_size);
+	fd = open(out, O_RDONLY);
+	ssize_t got = fd >= 0 ? read(fd, buf, sizeof buf) : -1;
+	CHECK(got == (ssize_t)sizeof buf && buf[0] == 'z' && buf[sizeof buf - 1] == 'z', "the body, and not the head, is in the file");
+	if (fd >= 0) close(fd);
+
+	/* A reply shorter than WEB_SNIFF: no pause, and all of it in buf. */
+	f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\nPK'\n");
+	fclose(f);
+	web_fetch_start(&fetch, "http://a.test/y.zip", NULL, NULL, 4096, WEB_COOKIES);
+	fetch.sniff = 1;
+	r = 0;
+	for (int spins = 0; spins < 100000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		CHECK(r != 2, "no pause for a short reply");
+	}
+	CHECK(r == 1 && fetch.n - fetch.body == 2 && fetch.length == -1 && !fetch.disposition[0], "a short reply whole: %zu", fetch.n - fetch.body);
+	web_fetch_stop(&fetch);
+
+	/* A sink that cannot be written: the fetch ends, with the reason. */
+	f = fopen(helper, "w");
+	fprintf(f, "#!/bin/sh\nprintf 'status 200\\ntype application/zip\\n\\n'\nhead -c 100000 /dev/zero\n");
+	fclose(f);
+	web_fetch_start(&fetch, "http://a.test/z.zip", NULL, NULL, 4096, WEB_COOKIES);
+	fetch.sniff = 1;
+	r = 0;
+	for (int spins = 0; spins < 100000 && r != 1; spins++) {
+		struct pollfd pf = { fetch.fd, POLLIN, 0 };
+		if (fetch.fd >= 0) poll(&pf, 1, 1000);
+		r = web_fetch_read(&fetch);
+		if (r == 2) {
+			fd = open(out, O_RDONLY);	/* read-only: every write fails */
+			web_fetch_sink(&fetch, fd);
+		}
+	}
+	CHECK(r == 1 && fetch.sink_error == EBADF && fetch.fd < 0 && fetch.pid < 0, "a write that fails ends it: %d", fetch.sink_error);
+	web_fetch_stop(&fetch);
+	if (fd >= 0) close(fd);
+	unlink(out);
+	unlink(helper);
+	char sub[300];
+	static const char *const made[] = { ".config/expedition-cookies", ".config" };	/* WEB_COOKIE_DIR */
+	for (int i = 0; i < 2; i++) {
+		snprintf(sub, sizeof sub, "%s/%s", dir, made[i]);
+		rmdir(sub);
+	}
+	rmdir(dir);
+	unsetenv("EXPEDITION_FETCH");
+	unsetenv("EXPEDITION_NOSANDBOX");
+}
+
 /* The order the application starts in (web_app.c): the window and its home
  * page first, then the confinement, and only then the bookmarks and the
  * reason Expedition is not confined, if there is one. */
@@ -2794,6 +2937,7 @@ int main(int argc, char **argv)
 	test_files_edges();
 	test_together(argv[2]);
 	test_start_order();
+	test_downloads();
 	if (failures) {
 		printf("test_web: %d failures\n", failures);
 		return 1;
