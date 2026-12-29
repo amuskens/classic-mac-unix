@@ -25,7 +25,7 @@ def ids(cat, typ, sw, hw):
     return struct.pack(">4H", cat, typ, sw, hw)
 
 if q610:
-    cards = [("e", "Test Generic 8-bit Card", [(0x80, ids(3, 1, 1, 0x13B), "Display_Video_Test")], None, None)]
+    cards = [("e", "Test Generic 8-bit Card", [(0x80, ids(3, 1, 1, 0x26F), "Display_Video_Test")], None, None)]
     model, fb, bpp, fbaddr = "Apple Macintosh Centris 610", "Generic NuBus", 8, "fe000000"
     dm = ["macfb: framebuffer at 0xfe000000, mapped to 0x1234, size 300k",
           "macfb: frame buffer is on the card in slot E (Test Generic 8-bit Card)",

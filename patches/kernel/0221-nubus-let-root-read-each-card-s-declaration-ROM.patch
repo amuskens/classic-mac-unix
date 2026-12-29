@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple-linux <apple-linux@localhost>
+Date: Tue, 29 Dec 2026 10:10:00 +0100
+Subject: [PATCH] nubus: let root read each card's declaration ROM
+
+To write a palette or mode driver for a third-party video card, or to
+check one taken from an emulator's notes, one needs what the card's own
+Mac OS driver does: the registers its SetEntries writes, what its
+primary init keeps in slot PRAM. That is in the card's declaration ROM,
+which Linux already walks at boot. nubus.populate_procfs shows single
+resources, not the ROM, and /dev/mem is off in this kernel.
+
+Add /sys/bus/nubus/devices/slot.N/rom, mode 0400: the rom_length bytes
+on the board's byte lanes that end with the format block, in ROM order,
+as the ROM chips' contents interleave (the image MAME and ROM readers
+use). Nothing outside them is read: registers can sit close under a ROM
+(MAME puts the ColorBoard 264's DAC 4 KB below its ROM) and reading a
+register can change it. A ROM whose format block gives no length (some
+Apple ROMs give zero), or a length too long for the slot or above 1 MB,
+gets no file and a line in the log.
+
+Signed-off-by: apple-linux <apple-linux@localhost>
+---
+--- a/drivers/nubus/nubus.c
++++ b/drivers/nubus/nubus.c
+@@ -17,6 +17,10 @@
+ #include <linux/module.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/sizes.h>
++#include <linux/bitops.h>
++#include <linux/device.h>
++#include <linux/sysfs.h>
+ #include <asm/setup.h>
+ #include <asm/page.h>
+ #include <asm/hwtest.h>
+@@ -719,8 +723,60 @@
+ 		}
+ 	}
+ 	return 0;
++}
++
++/*
++ * The declaration ROM as its chips hold it, for an administrator who wants
++ * to see what the card's own Mac OS driver does (which registers its
++ * SetEntries writes, what its primary init keeps in slot PRAM): the
++ * rom_length bytes on the board's byte lanes that end with the format
++ * block, at the top of standard slot space. Nothing below them is read:
++ * registers sit close under some ROMs (the ColorBoard 264's DAC 4 KB
++ * below), and reading a register can change it. A ROM whose format block
++ * gives no length, or one too long for the slot, offers an empty file.
++ */
++#define NUBUS_ROM_FILE_MAX	SZ_1M
++
++static size_t nubus_rom_file_len(const struct nubus_board *board)
++{
++	unsigned int lanes = hweight8(board->lanes & 0x0F);
++
++	if (!lanes || board->rom_length > NUBUS_ROM_FILE_MAX ||
++	    board->rom_length > (0x01000000 / 4) * lanes)
++		return 0;
++	return board->rom_length;
++}
++
++static ssize_t rom_read(struct file *filp, struct kobject *kobj,
++			const struct bin_attribute *attr, char *buf,
++			loff_t off, size_t count)
++{
++	struct nubus_board *board = container_of(kobj_to_dev(kobj),
++						 struct nubus_board, dev);
++	size_t len = nubus_rom_file_len(board);
++	unsigned char *p;
++	size_t i;
++
++	if (off >= len)
++		return 0;
++	count = min_t(size_t, count, len - off);
++	p = nubus_rom_addr(board->slot);
++	nubus_rewind(&p, len - off, board->lanes);
++	for (i = 0; i < count; i++)
++		buf[i] = nubus_get_rom(&p, 1, board->lanes);
++	return count;
+ }
++static const BIN_ATTR_ADMIN_RO(rom, 0);
+ 
++static void __init nubus_add_rom_file(struct nubus_board *board)
++{
++	if (!nubus_rom_file_len(board))
++		pr_info("Slot %X: the format block gives no usable ROM length (0x%lx); no rom file\n",
++			board->slot, board->rom_length);
++	else if (device_create_bin_file(&board->dev, &bin_attr_rom))
++		pr_warn("Slot %X: cannot add the rom file\n", board->slot);
++}
++
+ static void __init nubus_add_board(int slot, int bytelanes)
+ {
+ 	struct nubus_board *board;
+@@ -831,6 +887,8 @@
+ 
+ 	if (nubus_device_register(board))
+ 		put_device(&board->dev);
++	else
++		nubus_add_rom_file(board);
+ }
+ 
+ static void __init nubus_probe_slot(int slot)
+-- 
+2.47.0
