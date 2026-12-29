@@ -71,6 +71,49 @@ static void shot(const char *dir, const char *name, int w, int h, int bits, cons
 	fclose(out);
 }
 
+/* After any event, repainting only first_changed()'s parts gives the same
+ * picture as drawing the whole panel, and a typed letter costs one field */
+static void test_repaint(void)
+{
+	static uint8_t shown[PANEL_W * PANEL_H], whole[PANEL_W * PANEL_H];
+	static const int xs[] = {52, 141, 260, 357, 200, 200, 200, 5};
+	static const int ys[] = {228, 228, 228, 228, 65, 95, 122, 5};
+	unsigned seed = 1;
+	Surface s;
+	for (int run = 0; run < 12; run++) {
+		gfx_screen_bits = run & 1 ? 1 : 8;
+		FirstStep f = step(run % 3 != 0, run & 2);
+		strcpy(f.user, "mac");
+		f.rename = f.selected = run % 3 == 1;
+		surface_init(&s, shown, PANEL_W, PANEL_H, PANEL_W);
+		first_draw(&s, &f);
+		for (int i = 0; i < 400; i++) {
+			FirstStep was = f;
+			seed = seed * 1103515245 + 12345;
+			unsigned r = seed >> 16;
+			int kind = r % 10 < 5 ? FIRST_KEY : (int)(r % 7), at = r / 10 % 8;
+			if (first_input(&f, kind, kind == FIRST_KEY ? 32 + r / 10 % 95 : 0, xs[at], ys[at]) == FIRST_SAVE)
+				first_busy(&f, FIRST_SAVE);
+			else if (f.busy)
+				first_busy(&f, 0);
+			Rect part[FIRST_PARTS];
+			int n = first_changed(&was, &f, part);
+			assert(n <= FIRST_PARTS);
+			if (kind == FIRST_KEY && !strcmp(was.status, f.status))
+				assert(n <= 1);
+			surface_init(&s, shown, PANEL_W, PANEL_H, PANEL_W);
+			for (int k = 0; k < n; k++) {
+				s.clip = part[k];
+				first_draw(&s, &f);
+			}
+			surface_init(&s, whole, PANEL_W, PANEL_H, PANEL_W);
+			first_draw(&s, &f);
+			CHECK(!memcmp(shown, whole, sizeof whole));
+		}
+	}
+	gfx_screen_bits = 8;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -94,6 +137,8 @@ int main(int argc, char **argv)
 	for (int v = PASS_EMPTY; v <= PASS_CHARS; v++)
 		CHECK(*pass_message(v) && gfx_text_width(pass_message(v), 0) < PANEL_W - 32);
 	CHECK(!*pass_message(PASS_OK));
+
+	test_repaint();
 
 	/* Typing, Tab, Return */
 	FirstStep f = step(1, 1);

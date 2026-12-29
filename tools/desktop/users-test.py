@@ -54,6 +54,7 @@ def exercise():
     time.sleep(2)
     d.screen('first-password')
     assert not d.sh("ps -o user,args | grep -v grep | grep '^mac'").strip()
+    d.key('tab')    # keep the user name, mac
     enter('short', 'short')
     enter('testpass', 'testpass')
     assert d.wait_for(lambda: 'yes' in d.sh('pidof deskfinder >/dev/null && echo yes'), 60, 2)

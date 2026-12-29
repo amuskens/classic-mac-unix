@@ -2622,6 +2622,27 @@ static void test_app_menus(const char *dir, Win *w, uint32_t *t)
 	nev = 0;
 }
 
+/* A part of a private panel: only its pixels are written and presented */
+static int panel_ink;
+static void ink_panel(Surface *s) { gfx_fill(s, rect_make(0, 0, s->w, s->h), panel_ink); }
+static void test_private_update(void)
+{
+	Rect at = rect_make(100, 100, 200, 100), part = rect_make(20, 30, 50, 10);
+	panel_ink = C_WHITE;
+	wm_private_panel(ink_panel, at);
+	panel_ink = C_BLACK;
+	submitted = 0;
+	wm_private_update(ink_panel, at, &part, 1);
+	int wrong = 0;
+	for (int y = 0; y < 100; y++)
+		for (int x = 0; x < 200; x++)
+			wrong += scr.pix[(100 + y) * scr.stride + 100 + x] !=
+			         (x >= 20 && x < 70 && y >= 30 && y < 40 ? C_BLACK : C_WHITE);
+	CHECK(!wrong, "a panel's part repaints only itself");
+	CHECK(submitted == 500, "a panel's part presents only itself");
+	wm_private_panel(NULL, (Rect){0});
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -2676,6 +2697,7 @@ int main(int argc, char **argv)
 		free(before);
 		free(one);
 	}
+	test_private_update();
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};
