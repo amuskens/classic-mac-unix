@@ -43,7 +43,23 @@ The grayscale and 1-bit Speedometer graphics tests must still run.
 - On hardware, flag a run when the Mac slept with a timing loop open, or when it got less
   than 82% of the CPU in the first 5 s (#90 adds the counters for the first).
 
-## Where each machine stands (22 December 2026)
+## Where each machine stands (28 December 2026, Quadra)
+
+Speedometer 4.02 on the real Quadra 610 with the card built from main
+38f975c (quadra profile, default command line, 8 bits, 6 MB MacBox), three
+runs each. Native was not measured.
+
+| Machine | MacBox CPU | Spread | Share of the Centris 610 record (0.80) |
+|---|---|---|---|
+| Quadra 610, window visible | 0.704 | 0.695–0.722 | 88% |
+| Quadra 610, minimised | 0.715 | 0.711–0.720 | 89% |
+
+The 0.64 checkpoint is passed with the window visible. The one complete
+Performance Rating was 1.005 (CPU 0.699, Graphics 0.879, Disk 2.714, Math
+12.34), 126% of the Centris 610 record. Details in
+[quadra-speed.md](quadra-speed.md#28-december-2026-main-38f975c).
+
+## Where each machine stood (22 December 2026)
 
 | Machine | Native CPU | MacBox CPU | Share of native |
 |---|---|---|---|

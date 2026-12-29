@@ -538,6 +538,17 @@ drawing is off by default and main's console Mac never gets a Space, so
 the default setup is not affected. Details and next steps:
 [desktop.md](desktop.md), "The console Mac full screen at 1 bit".
 
+## Open: the Mac's Standard File dialog keeps the processor busy
+
+Seen on the real Quadra 610 on 28 December 2026 (Speedometer 4.02's drive
+dialog, main 38f975c): while a foreground MacBox shows the Mac's own Open
+dialog and waits for a click, the MacBox takes 98 to 100% of the processor.
+On 22 December the same dialog went idle. Everything else on the machine
+slows down meanwhile, and a benchmark harness that waits for the Mac to go
+idle never sees the dialog (docs/quadra-speed.md, "28 December 2026").
+Not investigated: whether the dialog's event loop now polls without
+WaitNextEvent sleeping, or the wait pacing no longer applies to it.
+
 ## Lower screen depths (docs/desktop.md)
 
 Black & White, 4 and 16 colours (and 256 on a Thousands or Millions screen)

@@ -802,6 +802,47 @@ speed per cycle; about 15% of the processor goes elsewhere with no Mac
 open). A run of D3 with an idle Quill behind gave CPU 0.417 and no Disk
 result, so no valid overall rating.
 
+##### 28 December 2026, main 38f975c
+
+The card built from main 38f975c (quadra profile, default trusted command
+line, 640x480 at 8 bits, Speedometer in a 6 MB MacBox, nothing else open),
+with the method of 22 December: input over desk's Remote Access, no SSH
+during a run, 90 s to settle after the starting login. Load at the start of
+each run was 0.41 to 0.82.
+
+| Run | CPU | Graphics | Disk | Math | Overall |
+|---|---:|---:|---:|---:|---:|
+| Centris 610 (built-in record) | 0.80 | 0.66 | 0.77 | 3.50 | 0.80 |
+| CPU alone, visible (3 runs) | 0.704 (0.695–0.722) | | | | |
+| CPU alone, minimised (3 runs) | 0.715 (0.711–0.720) | | | | |
+| Performance Rating, pr2 | 0.699 | 0.879 | 2.714 | 12.341 | 1.005 (126%) |
+| Performance Rating, pr3 | 0.695 | 0.845 | 0 | 12.690 | none |
+| Owner's Run All Tests, before the series | 0.721 | 0.817 | 2.632 | 12.753 | 0.995 |
+
+On 22 December (main f97e6df) the same tests gave CPU 0.495 visible and
+0.595 minimised, spread 0.39 to 0.61, and an overall rating of 0.657. The
+visible and minimised scores are now almost the same and the spread is
+small. Colour QuickDraw in the owner's run: 1 bit 0.74, 2 bits 0.78,
+4 bits 0.76, 8 bits 0.82. No macbox exception lines; dmesg clean. During
+a rating run macbox had about 64% of the processor, desk about 6%, and the
+machine was about 27% idle.
+
+Notes on the runs:
+
+* A rating run shows the drive dialog first. In a foreground MacBox the
+  Mac's own Standard File dialog keeps the processor at 98 to 100% while it
+  waits, so a harness that waits for the Mac to go idle never sees it. One
+  run (pr1, CPU 0.315) is invalid for that reason: the harness's own SSH
+  logins, each costing the Quadra 35 to 75 s of processor, ran during the
+  tests. Later runs click the drive dialog after a fixed 10 s and poll
+  rarely.
+* pr3 scored Disk 0 with 0 iterations although OK was clicked, as pr3 did
+  on 22 December. Not understood.
+* Not measured, because they need root on the Quadra and a new kernel
+  command line set in Penguin at the Mac: direct drawing at 8 bits, the
+  translation table over all Mac RAM (`macbox_tt=16M@0`) and the
+  frame-buffer cache modes (`m68k_fbcache=nonser|wt`).
+
 Not done:
 
 * A `sched_clock()` read from the VIA timer would let nice values and
