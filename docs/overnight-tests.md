@@ -162,6 +162,22 @@ Each cycle writes one line to `soak.tsv`:
 After five failed cycles in a row the harness stops starting Macs. It
 keeps the heartbeat going until the stop time.
 
+### Waiting costs no forks
+
+On the IIcx a fork and exec costs about 100-120 ms of CPU, so the harness
+must not fork while it only waits. Its loops use the shell's builtins:
+`read` for `/proc/uptime`, `/proc/net/tcp` and `/proc/meminfo`, a glob for
+the pid files, and a `read -t` on a FIFO that nobody writes for a pause
+(BusyBox's `sleep` is no builtin). A launch's log is followed on a file
+descriptor, a line at a time as it grows, instead of a `grep` of the
+whole file every second. Time limits count elapsed time, not passes, so
+"within 1200 s" is 1200 s on a slow Mac too. The logs are polled every
+second, every 2 s on a 68030 or a small memory tier; the soak looks at
+the stop file every 10 s while it waits out its period, every 30 s there.
+The heartbeat forks only `mv` and `sync` once a minute. Macbox-app's
+indexer pause (`index_resume_after` in `macbox-mem.sh`) waits the same
+way. `tools/overnight/test-polling.sh` checks all of this under BusyBox.
+
 With `reboot_cycles=N` the harness restarts the Mac after T7, if no test
 has failed, up to N times. The boot counter keeps the runs apart. The soak
 runs on the last boot only.

@@ -18,10 +18,15 @@ conf=/etc/copland/overnight.conf
 base=/var/lib/copland-test
 self=/run/copland/overnight.pid
 
-up() { cut -d' ' -f1 /proc/uptime; }
-upi() { cut -d. -f1 /proc/uptime; }
-# centiseconds since boot, for intervals
-ucs() { awk '{ split($1, a, "."); print a[1] * 100 + substr(a[2] "00", 1, 2) }' /proc/uptime; }
+# Time since boot with the shell's own read: on a 16 MHz 68030 a fork and
+# exec costs 100-120 ms of CPU, and the loops below only wait. In a loop,
+# uptime_now sets $now (whole seconds) without even the subshell of $(upi).
+up() { read -r _u _ < /proc/uptime; echo "$_u"; }
+upi() { read -r _u _ < /proc/uptime; echo "${_u%.*}"; }
+uptime_now() { read -r _u _ < /proc/uptime; now=${_u%.*}; }
+# centiseconds since boot, for intervals (/proc/uptime has two decimals;
+# ${_c#0}: "05" is no octal number)
+ucs() { read -r _u _ < /proc/uptime; _c=${_u#*.}; echo $(( ${_u%.*} * 100 + ${_c#0} )); }
 
 case ${1:-} in
 --stop)
@@ -72,11 +77,43 @@ exec 9> /run/copland/overnight.lock
 flock -n 9 || { echo "copland-overnight: already running" >&2; exit 1; }
 echo $$ > "$self"
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
+# Pauses without a fork (BusyBox's sleep is no shell builtin): a read with
+# a timeout (read -t, BusyBox ash's and bash's) on fd 8, a FIFO that nobody
+# writes. A signal ends it at once, so a TERM (a shutdown) is handled
+# without waiting out a sleep. Without the FIFO, or when a read ends any
+# other way than by its timeout (a shell without -t), sleep it is.
+nap_open() { # FIFO: made, opened on fd 8 and removed again
+    nap_fd=
+    rm -f "$1"
+    if mkfifo -m 600 "$1" 2>/dev/null; then
+        { command exec 8<> "$1"; } 2>/dev/null && nap_fd=1
+    fi
+    rm -f "$1"
+}
+nap() { # seconds
+    if [ -n "$nap_fd" ]; then
+        read -r -t "$1" _ <&8 2>/dev/null
+        [ $? -gt 128 ] && return 0
+        nap_fd=
+    fi
+    sleep "$1"
+}
+nap_open /run/copland/overnight.nap
 
 # ------------------------------------------------------------ results folder
 machine() { awk -F= -v k="$1" '$1 == k { print $2; exit }' /run/copland/machine 2>/dev/null; }
 class=$(machine CLASS); class=${class:-other}
 card=$(machine CARD); card=${card:-x}
+# Seconds between looks at a log or a pid file (poll), and between looks
+# at the stop file and the deadline while a soak cycle waits out its
+# period (rest). Longer on a 68030 and on the small memory tiers, where
+# every pass competes with the Mac that is starting; a launch time is then
+# up to 2 s late, against launches of minutes there.
+poll=1 rest=10
+case $(machine CPU) in 030|unknown|'') poll=2 rest=30;; esac
+case $(awk -F= '$1 == "COPLAND_MEM_TIER" { print $2; exit }' /run/copland/macbox.env 2>/dev/null) in
+    tiny|small) poll=2 rest=30;;
+esac
 # A root that e2fsck could not repair stays read-only (rootfs/init): keep
 # the results in RAM then, so a listener or SSH still gets them
 ro=
@@ -131,7 +168,7 @@ step() { # test result detail
 want() { case ",$tests," in *",$1,"*) return 0;; esac; return 1; }
 stopping() {
     [ -e "$base/stop" ] && return 0
-    [ "$(upi)" -ge "$deadline" ] && return 0
+    uptime_now; [ "$now" -ge "$deadline" ] && return 0
     return 1
 }
 
@@ -154,17 +191,22 @@ fi
 rm -f "$base/stop"
 
 # ------------------------------------------------------------ heartbeat
+# Builtins only but for mv and sync (and wget with push=): two forks a minute
 (
     exec 9>&-
     while [ -d "$dir" ] && [ ! -e "$dir/STOPPED" ] && kill -0 $$ 2>/dev/null; do
+        read -r hb_up _ < /proc/uptime
+        hb_last=; read -r hb_last < "$dir/.last" 2>/dev/null
         {
-            echo "$(up) $(cat "$dir/.last" 2>/dev/null)"
-            awk '/^(MemAvailable|Slab):/ { printf "%s %s kB\n", $1, $2 }' /proc/meminfo
-            cat /proc/loadavg
+            echo "$hb_up $hb_last"
+            while read -r hb_k hb_v _; do
+                case $hb_k in MemAvailable:|Slab:) echo "$hb_k $hb_v kB";; esac
+            done < /proc/meminfo
+            read -r hb_l < /proc/loadavg; echo "$hb_l"
         } > "$dir/heartbeat.new" && mv -f "$dir/heartbeat.new" "$dir/heartbeat"
         sync
         push_file "$dir/heartbeat"
-        sleep 60
+        nap 60
     done
 ) &
 hbpid=$!
@@ -207,12 +249,19 @@ user=$(session_user)
 as_user() {
     [ -n "$user" ] && [ "$user" != root ] || return 1
     ! no_password "$user" || return 1
-    su "$user" -c "$1"
+    su "$user" -c "$1" 7<&- 8<&-
 }
 desk_up() { [ -S /run/desk/socket ] && pidof desk > /dev/null; }
 # The desktop server: the oldest process named desk (its clients fork from it)
 desk_pid() { pidof desk | tr ' ' '\n' | sort -n | head -1; }
-port22() { awk 'NR > 1 && $2 ~ /:0016$/ && $4 == "0A" { f = 1 } END { exit !f }' /proc/net/tcp 2>/dev/null; }
+# Something listens on TCP port 22 (state 0A); the header line never matches
+port22() {
+    [ -r /proc/net/tcp ] || return 1
+    while read -r _ p22_l _ p22_st _; do
+        case $p22_l in *:0016) [ "$p22_st" = 0A ] && return 0;; esac
+    done < /proc/net/tcp
+    return 1
+}
 # boot-relative time of a file's mtime (the clock may be wrong, but it is steady within a boot)
 mark() { [ -e "$1" ] || { echo -; return; }; echo $(( $(stat -c %Y "$1") - $(date +%s) + $(upi) )); }
 
@@ -255,9 +304,10 @@ fi
 # ------------------------------------------------------------ T2 desk
 desk_ok=
 if want desk; then
-    i=0; while ! desk_up && [ $i -lt 180 ]; do sleep 1; i=$((i + 1)); done
+    uptime_now; i=$((now + 180))
+    while ! desk_up && [ "$now" -lt $i ]; do nap "$poll"; uptime_now; done
     if desk_up; then
-        p1=$(desk_pid); sleep 30; p2=$(desk_pid)
+        p1=$(desk_pid); nap 30; p2=$(desk_pid)
         deskstat > deskstat.txt 2>&1
         if [ "$p1" = "$p2" ] && desk_up; then desk_ok=1; step desk PASS "desk pid $p2, socket at $(mark /run/desk/socket) s"
         else step desk FAIL "desk restarted or exited ($p1 -> $p2)"; fi
@@ -273,7 +323,8 @@ if want ssh; then
         step ssh SKIP "no dropbear on this image (built without REMOTE_KEY)"
     else
         # Ed25519 host key generation takes minutes on a 68030
-        i=0; while ! port22 && [ $i -lt 900 ]; do sleep 2; i=$((i + 2)); done
+        uptime_now; i=$((now + 900))
+        while ! port22 && [ "$now" -lt $i ]; do nap 2; uptime_now; done
         if port22; then
             banner=$(echo | timeout 10 nc 127.0.0.1 22 2>/dev/null | head -c 64 | tr -cd 'A-Za-z0-9._ -')
             for p in $(pidof dropbear); do echo -1000 > "/proc/$p/oom_score_adj" 2>/dev/null; done
@@ -306,23 +357,50 @@ else
     mem_ok() { mem_why="MemAvailable below ${appram} MB + 1.5 MB"
         [ "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge $((appram * 1024 + 1536)) ]; }
 fi
-wait_log() { # pattern seconds count: until the log has count matching lines
-    j=0
-    while [ $j -lt "$2" ]; do
-        k=$(grep -c -E "$1" "$applog" 2>/dev/null)
-        [ "${k:-0}" -ge "${3:-1}" ] && return 0
-        sleep 1; j=$((j + 1))
+# follow_log LOG SECONDS COUNT PATTERN...: true once LOG has COUNT lines
+# that each contain one of the shell PATTERNs, false after SECONDS. The
+# log is read once, on fd 7, a line at a time as it grows, instead of a
+# grep of the whole file every pass. A log made again under the same name
+# (rm and a new launch) is read again from its start; a line that is not
+# complete yet waits for the rest. COUNT counts lines, as grep -c did.
+follow_log() {
+    fl_log=$1 fl_n=0 fl_part= fl_open=
+    uptime_now; fl_end=$((now + $2)) fl_want=$3; shift 3
+    while :; do
+        if [ -n "$fl_open" ] && ! [ "$fl_log" -ef /proc/self/fd/7 ]; then
+            exec 7<&-; fl_open=
+        fi
+        if [ -z "$fl_open" ] && [ -f "$fl_log" ]; then
+            { command exec 7< "$fl_log"; } 2>/dev/null && fl_open=1 fl_n=0 fl_part=
+        fi
+        while [ -n "$fl_open" ]; do
+            IFS= read -r fl_l <&7 || { fl_part=$fl_part$fl_l; break; }
+            fl_l=$fl_part$fl_l fl_part=
+            for fl_p in "$@"; do
+                case $fl_l in *$fl_p*) fl_n=$((fl_n + 1)); break;; esac
+            done
+            [ "$fl_n" -ge "$fl_want" ] && { exec 7<&-; return 0; }
+        done
+        uptime_now; [ "$now" -lt "$fl_end" ] || break
+        nap "$poll"
     done
+    [ -z "$fl_open" ] || exec 7<&-
     return 1
 }
+wait_log() { follow_log "$applog" "$@"; } # seconds count pattern...
 # Until the Mac reaches its idle point or ends; true only for the idle point
 wait_idle() { # seconds
-    wait_log 'restore: first idle|snapshot taken|ended after' "$1"
+    wait_log "$1" 1 'restore: first idle' 'snapshot taken' 'ended after'
     grep -q -E 'restore: first idle|snapshot taken' "$applog" 2>/dev/null
+}
+app_running() { # a pid file of this profile's app Macs (the shell's glob, no ls)
+    for ar_f in /run/macbox/app*-"$app"-[0-9].pid; do [ -e "$ar_f" ] && return 0; done
+    return 1
 }
 app_stop() {
     as_user "doas -n /usr/sbin/macbox-app --stop $app" > /dev/null 2>&1
-    j=0; while [ $j -lt 60 ] && [ -n "$(ls /run/macbox/app*-"$app"-[0-9].pid 2>/dev/null)" ]; do sleep 1; j=$((j + 1)); done
+    uptime_now; j=$((now + 60))
+    while app_running && [ "$now" -lt $j ]; do nap 1; uptime_now; done
 }
 app_launch() { # (background) one launch through desk-app, as the session user
     rm -f "$applog"
@@ -376,11 +454,9 @@ app_pair() {
     [ -e /etc/macbox/allow-duplicates ] || { : > /etc/macbox/allow-duplicates && dup=1; }
     as_user "doas -n /usr/sbin/macbox-app $app" > pair-launch.txt 2>&1 < /dev/null
     [ -z "$dup" ] || rm -f /etc/macbox/allow-duplicates
-    j=0
-    while [ $j -lt 900 ] && ! grep -q -E 'restore: first idle|ended after' "$log2" 2>/dev/null; do
-        grep -q -E 'at a time|not enough free memory|already running' pair-launch.txt 2>/dev/null && break
-        sleep 2; j=$((j + 2))
-    done
+    # pair-launch.txt is complete: macbox-app has returned
+    grep -q -E 'at a time|not enough free memory|already running' pair-launch.txt 2>/dev/null ||
+        follow_log "$log2" 900 1 'restore: first idle' 'ended after'
     t1=$(ucs)
     cp "$log2" app-pair.log 2>/dev/null
     if grep -q -E 'at a time|not enough free memory|already running' pair-launch.txt 2>/dev/null; then
@@ -391,7 +467,7 @@ app_pair() {
         step app_pair FAIL "the second Mac reached no idle point in $(( (t1 - t0) / 100 )) s (app-pair.log)"
         return 0
     fi
-    sleep 60
+    nap 60
     n=$(ls /run/macbox/app*-"$app"-[0-9].pid 2>/dev/null | wc -l)
     k1=$(awk '/^oom_kill / { print $2 }' /proc/vmstat); dp1=$(desk_pid); sp1=$(pidof dropbear | tr ' ' '\n' | sort -n | head -1)
     avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo); swap=$(awk '/^SwapTotal:/ { t = $2 } /^SwapFree:/ { f = $2 } END { print t - f }' /proc/meminfo)
@@ -411,16 +487,16 @@ if want apps; then
         t0=$(ucs); app_launch
         # "ended after" is macbox-app's line when the Mac exits: stop
         # waiting then, but only a snapshot or an idle point is a pass
-        wait_log 'snapshot taken|restore: first idle|ended after' 1200
+        wait_log 1200 1 'snapshot taken' 'restore: first idle' 'ended after'
         t1=$(ucs)
         how=$(grep -o -E 'snapshot taken|restore: first idle' "$applog" 2>/dev/null | head -1)
         if [ -n "$how" ]; then
             cp "$applog" app-cold.log
             step app_cold PASS "$how after $(( (t1 - t0) / 100 )) s"
-            wait_log 'restore: first idle|startup application .* running' 300 1 && sleep 10
+            wait_log 300 1 'restore: first idle' 'startup application * running' && nap 10
             app_stop
             t0=$(ucs); app_launch
-            if wait_log 'restore: first idle' 600; then
+            if wait_log 600 1 'restore: first idle'; then
                 t1=$(ucs); cp "$applog" app-warm.log
                 step app_warm PASS "restore: first idle after $(( (t1 - t0) / 100 )) s"
             else
@@ -446,7 +522,7 @@ if want apps; then
     if [ -f /etc/macbox/apps/Speedometer ] && [ "$(stat -c %u /etc/macbox/apps/Speedometer)" = 0 ] && apps_possible > /dev/null; then
         rm -f "/var/log/macbox-app-$user-Speedometer-1.log"
         as_user "exec desk-app Speedometer" > /dev/null 2>&1 < /dev/null &
-        sleep 300
+        nap 300
         cp "/var/log/macbox-app-$user-Speedometer-1.log" speedometer.log 2>/dev/null
         step speedometer SKIP "launched for 5 min; scoring needs a person (log saved)"
         as_user "doas -n /usr/sbin/macbox-app --stop Speedometer" > /dev/null 2>&1
@@ -455,7 +531,7 @@ fi
 
 # ------------------------------------------------------------ T5 idle cost
 cpu_sample() { # seconds label: share of user/system/irq/idle from /proc/stat
-    a=$(head -1 /proc/stat); sleep "$1"; b=$(head -1 /proc/stat)
+    read -r a < /proc/stat; nap "$1"; read -r b < /proc/stat
     echo "$a
 $b" | awk -v l="$2" '
         NR == 1 { for (i = 2; i <= 9; i++) x[i] = $i }
@@ -473,7 +549,7 @@ if want idle; then
         if apps_possible > /dev/null; then
             app_launch
             if wait_idle 900; then
-                sleep 20; cpu_sample 20 "with-$app"
+                nap 20; cpu_sample 20 "with-$app"
             else
                 echo "with-$app: no idle point, not sampled"
             fi
@@ -590,7 +666,7 @@ if want soak; then
             t0=$(ucs); app_launch
             if wait_idle 900; then
                 t1=$(ucs); ms=$(( (t1 - t0) * 10 )); res=PASS
-                sleep 30
+                nap 30
             else
                 res=FAIL note="no idle point"; cp "$applog" "soak-fail-$cycle.log" 2>/dev/null
             fi
@@ -598,10 +674,10 @@ if want soak; then
             # every 6th cycle: the Bluebox for 60 s, if memory allows
             if [ $((cycle % 6)) = 0 ] && [ "$res" = PASS ] && [ "$ccap" != 0 ] && mem_ok; then
                 as_user "exec desk-macos" > /dev/null 2>&1 < /dev/null &
-                sleep 60
+                nap 60
                 sup=$(cat /run/macbox/supervisor.pid 2>/dev/null) && kill -TERM "$sup" 2>/dev/null
                 note="Bluebox 60 s"
-                sleep 10
+                nap 10
             fi
         else
             note=$why
@@ -636,12 +712,16 @@ if want soak; then
         fi
         if [ "$fails" -ge 5 ]; then
             step soak FAIL "5 failed cycles in a row at cycle $cycle; no more launches"
-            while ! stopping; do sleep 60; done
+            while ! stopping; do nap 60; done
             break
         fi
         [ "$soak_cycles" = 0 ] || [ "$cycle" -lt "$soak_cycles" ] || break
-        # wait out the rest of the period
-        while [ $(( $(upi) - t_start )) -lt "$soak_period" ] && ! stopping; do sleep 5; done
+        # wait out the rest of the period, looking at the stop file and the
+        # deadline every $rest s (stopping sets $now)
+        while ! stopping && [ $((now - t_start)) -lt "$soak_period" ]; do
+            i=$((soak_period - (now - t_start))); [ $i -le $rest ] || i=$rest
+            nap $i
+        done
     done
     if [ "$fails" -lt 5 ]; then
         if [ "$desk_only" = "$cycle" ]; then step soak PASS "$cycle cycles, desktop only (no Mac: $why)"

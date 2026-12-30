@@ -93,7 +93,12 @@ creator_of() {
 # DESK_ROUTE (Open in Bluebox, Open in Own MacBox) overrides the saved
 # setting for this launch.
 if [ "$mode" = app ] && [ "${target%%:*}" = Unix ]; then
-    route=$(desk box-route "i-$key" "${DESK_ROUTE:-}")
+    # A staged copy (an application outside Mac, desk-import) runs in the
+    # Bluebox only when saved so: this Mac's default would keep the copy
+    # until the Bluebox quits.
+    word=${DESK_ROUTE:-}
+    [ -n "$word" ] || [ "${DESK_STAGED:-}" != 1 ] || word=saved
+    route=$(desk box-route "i-$key" "$word")
     if [ "$route" = main ] && [ -n "$doc" ]; then
         # The Bluebox's Finder opens a document with the application of its
         # creator. Only when that is this application does the document go

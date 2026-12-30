@@ -96,6 +96,11 @@
 #             NO_ROM=1 scripts/build.sh). The user's own ROM is installed
 #             at first boot (S04macrom; docs/universal-image.md, "Beta images
 #             without a ROM"). The System 7.5.3 volumes are not affected.
+#   SWAP_MB   4 to 64: put a swap file of this size on the root, written
+#             and ready for mkswap, as /var/lib/copland/swapfile.new, so a
+#             small machine does not write it itself at the first boot
+#             (S07swap, docs/low-ram.md, "Swap"). 0 (default): none. A machine
+#             that wants no swap or another size removes or resizes it.
 #   MAC_INSTALLER  optional Copland Installer (MacBinary, tools/installer/
 #             build.sh) to put at the top of the boot volume, so the user
 #             can save their Mac's ROM with it (docs/installer.md)
@@ -132,6 +137,12 @@ template=${TEMPLATE:-$HOME/repo/macemu/MacOS81.hda}
 root_mb=${ROOT_MB:-64}
 boot_mb=${BOOT_MB:-16}
 delay=${DELAY:-3}
+swap_mb=${SWAP_MB:-0}
+case $swap_mb in
+    0) ;;
+    [4-9]|[1-5][0-9]|6[0-4]) ;;
+    *) echo "make-hda: SWAP_MB is 0 or 4 to 64" >&2; exit 1 ;;
+esac
 # "ro": /init checks the root with e2fsck before it mounts it read-write
 # A lower SCSI ID may get sda. Give this image its own APM root name.
 root_name="Linux root"
@@ -257,7 +268,7 @@ rm -rf "$work/profile-icons"
 if [ -n "${APPBASE:-}" ]; then
     python3 scripts/profile-icons.py "$work/profile-icons" "$work/appbase.dsk"
 fi
-docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" -e NO_ROM="${NO_ROM:-0}" \
+docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e PHOTOSHOP_MB -e ROOT_MB="$root_mb" -e MAC_ON_DEMAND="${MAC_ON_DEMAND:-0}" -e APPSET="${APPSET:-full}" -e RAMSIZE="${RAMSIZE:-}" -e NO_ROM="${NO_ROM:-0}" -e SWAP_MB="$swap_mb" \
     -e CMDLINE="${RECORDED_CMDLINE:-$cmdline}" -e ROOTSHELL="${ROOTSHELL:-0}" -e HUID="$(id -u)" -e HGID="$(id -g)" apple-linux-build sh -ec '
   command -v mke2fs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs; } >/dev/null 2>&1
   mkdir /r && cd /r && gzip -dc /w/initrd.gz | cpio -idm --quiet
@@ -357,6 +368,13 @@ docker run --rm -v "$work:/w" -e CARD="${CARD:-}" -e BUILD_ID="${BUILD_ID:-}" -e
   install -m 644 /w/blue-ridge-*.idx usr/share/desktop/
   if [ -f /w/application.rsrc ]; then
     install -m 644 /w/application.rsrc usr/share/desktop/
+  fi
+  if [ "$SWAP_MB" != 0 ]; then
+    # Every 1 KB block non-zero: mke2fs -d leaves all-zero blocks out (holes),
+    # and swapon refuses a file with holes. mkswap on the Mac writes the header.
+    install -d -m 0755 var/lib/copland
+    tr "\000" "\377" < /dev/zero | head -c $((SWAP_MB * 1048576)) > var/lib/copland/swapfile.new
+    chown 0:0 var/lib/copland/swapfile.new && chmod 0600 var/lib/copland/swapfile.new
   fi
   install -m 755 /w/e2fsck sbin/e2fsck
   ln -sf /proc/mounts etc/mtab        # e2fsck checks whether / is mounted

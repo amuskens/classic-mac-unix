@@ -2,6 +2,7 @@
  * numeric values before choosing a snapshot or opening an overlay. */
 #define _GNU_SOURCE
 #include "boxsettings.h"
+#include "bluebox_pref.h"
 #include "settings.h"
 #include "controls.h"
 #include "deskc.h"
@@ -25,7 +26,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DIRNAME "/var/lib/macbox-settings"
+/* A host test (test_boxsettings.c) puts the folder in its work folder */
+#ifndef DIRNAME
+#define DIRNAME_PARENT "/var/lib"
+#define DIRNAME DIRNAME_PARENT "/macbox-settings"
+#define DIRNAME_OWNER 0
+#endif
 typedef struct {
 	int ram, depth, shared, priority;
 	int finder;	/* a private MacBox boots the Finder (docs/app-macs.md) */
@@ -42,13 +48,13 @@ static int valid_ram(int n) { return n >= 2 && n <= 128; }
 static int valid_depth(int n) { return n == 8 || n == 16 || n == 32; }
 int settings_directory(void)
 {
-	if (mkdir("/var/lib", 0755) && errno != EEXIST)
+	if (mkdir(DIRNAME_PARENT, 0755) && errno != EEXIST)
 		return -1;
 	if (mkdir(DIRNAME, 0700) && errno != EEXIST)
 		return -1;
 	int fd = open(DIRNAME, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
-	if (fd >= 0 && (fstat(fd, &st) || st.st_uid || (st.st_mode & 022))) {
+	if (fd >= 0 && (fstat(fd, &st) || st.st_uid != (uid_t)(DIRNAME_OWNER) || (st.st_mode & 022))) {
 		close(fd);
 		return -1;
 	}
@@ -78,6 +84,35 @@ static Options load(const char *name, int legacy)
 		o = tmp;
 	}
 	fclose(f);
+	return o;
+}
+static int saved(const char *name)
+{
+	int dir = settings_directory();
+	if (dir < 0)
+		return 0;
+	int ok = !faccessat(dir, name, F_OK, AT_SYMLINK_NOFOLLOW);
+	close(dir);
+	return ok;
+}
+/* Whether KEY runs in the Bluebox when nothing is saved for it: an
+ * application in the Mac folder (an i- key, not the installer's) on a Mac
+ * that prefers the Bluebox (bluebox_pref.h: a 68030 with room for both).
+ * Profiles keep their own MacBox: the Bluebox may have no copy of their
+ * application, and a snapshot starts them quickly. */
+static int bluebox_default(const char *key)
+{
+	return !strncmp(key, "i-", 2) && strcmp(key, "i-0000000000000000") &&
+	       bluebox_pref() == BLUEBOX_PREFERRED;
+}
+/* An application's settings, with that default when none are saved */
+static Options load_app(unsigned uid, const char *key, int legacy)
+{
+	char file[48];
+	snprintf(file, sizeof file, "%u-%s", uid, key);
+	Options o = load(file, legacy);
+	if (!saved(file) && bluebox_default(key))
+		o.shared = 1;
 	return o;
 }
 static int save(const char *name, Options o)
@@ -275,13 +310,16 @@ static int tt_window_mb(void)
 		return 0;
 	return (int)(base >> 20) + 14;
 }
-int box_shared(unsigned uid, const char *key)
+int box_shared(unsigned uid, const char *key, int saved_only)
 {
-	char file[48];
 	if (!valid_key(key))
 		return 0;
-	snprintf(file, sizeof file, "%u-%s", uid, key);
-	return load(file, 0).shared;
+	if (saved_only) {
+		char file[48];
+		snprintf(file, sizeof file, "%u-%s", uid, key);
+		return load(file, 0).shared;
+	}
+	return load_app(uid, key, 0).shared;
 }
 int box_resolve(int argc, char **argv)
 {
@@ -385,11 +423,14 @@ int box_scanner(int argc, char **argv)
 int box_request(int argc, char **argv)
 {
 	int route = !strcmp(argv[0], "box-route");
-	/* box-route KEY [bluebox|private]: where KEY's next launch runs. The
-	 * word overrides its saved setting for this launch only (Open in
-	 * Bluebox, Open in Own MacBox); empty means as saved. */
+	/* box-route KEY [bluebox|private|saved]: where KEY's next launch
+	 * runs. The word overrides its saved setting for this launch only
+	 * (Open in Bluebox, Open in Own MacBox); "saved" ignores this Mac's
+	 * default for an application with nothing saved (a staged copy);
+	 * empty means as saved, else as this Mac prefers. */
 	int once = route && argc == 3 ? !strcmp(argv[2], "bluebox") ? BOX_ROUTE_BLUEBOX
-	                              : !strcmp(argv[2], "private") ? BOX_ROUTE_PRIVATE : *argv[2] ? -1 : 0 : 0;
+	                              : !strcmp(argv[2], "private") ? BOX_ROUTE_PRIVATE
+	                              : !strcmp(argv[2], "saved") ? BOX_ROUTE_SAVED_ONLY : *argv[2] ? -1 : 0 : 0;
 	if ((route ? argc != 2 && argc != 3 : argc != 5 && argc != 6) || !valid_key(argv[1]) || once < 0)
 		return 1;
 	DeskConn c;
@@ -404,7 +445,8 @@ int box_request(int argc, char **argv)
 		req.preferred_mb = p.preferred;
 		req.minimum_mb = p.minimum;
 		req.legacy_ram = atoi(argv[3]);
-		req.shareable = !strcmp(argv[4], "yes");
+		req.shareable = !strcmp(argv[4], "yes")      ? BOX_SHARE_YES
+		              : !strcmp(argv[4], "staged") ? BOX_SHARE_STAGED : BOX_SHARE_NO;
 	}
 	if (send(c.fd, &req, sizeof req, MSG_NOSIGNAL) != sizeof req)
 		return 1;
@@ -437,6 +479,7 @@ static int H = H0;	/* + SCANNER_ROW for an application, + FINDER_ROW for a priva
 static Win *panel;
 static Options edit;
 static Partition partition;
+static int prefer_bluebox;	/* set when the panel opens (box_open) */
 static int personal, editable, can_share, typing, base, minimum, finder_row, scanner_row;
 static char file[48], label[DESK_TITLE_LEN], digits[4];
 static char previous[sizeof digits];
@@ -905,6 +948,8 @@ static void draw(void)
 						     ? "Switch the SCSI device on before Linux starts."
 			   : edit.finder	     ? "The Finder starts first: slower, uses more memory."
 			   : eff.ram > host_mb() / 2 ? "Warning: this uses over half of Linux memory."
+			   : personal && can_share && prefer_bluebox
+						     ? "On this Mac, apps start faster in the Bluebox."
 			   : priority == BOX_FOREGROUND ? "Save to favor the front MacBox immediately."
 						     : "Save to apply balanced priority immediately.";
 	gfx_text(&s, 16, 210 + dy, note, error ? C_RED : C_GRAY5, 0);
@@ -944,6 +989,9 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	typing = undo = selected = 0;
 	error = NULL;
 	panel_defaults();
+	/* Where the default is the Bluebox (load_app): the hint, Use Defaults.
+	 * Not for a staged copy, whose launch runs as saved (desk-local). */
+	prefer_bluebox = req && req->shareable != BOX_SHARE_STAGED && bluebox_default(req->key);
 	if (req) {
 		snprintf(file, sizeof file, "%u-%s", uid, req->key);
 		snprintf(label, sizeof label, "%s", req->name);
@@ -954,7 +1002,8 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 		base = 48;
 		minimum = 4;
 	}
-	edit = load(file, req ? req->legacy_ram : 0);
+	edit = !req ? load(file, 0)
+	     : prefer_bluebox ? load_app(uid, req->key, req->legacy_ram) : load(file, req->legacy_ram);
 	if (req)
 		scanner_load(file, scanner_saved, sizeof scanner_saved);
 	else
@@ -1049,7 +1098,7 @@ void box_event(Win *w, struct desk_event *e)
 		ext_open(1);
 		break;
 	case RESET:
-		edit = (Options){0};
+		edit = (Options){.shared = prefer_bluebox && can_share};
 		typing = 0;
 		scanner_choose(0);
 		break;

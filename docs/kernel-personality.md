@@ -268,6 +268,28 @@ macbox requests the flag unless `MACBOX_KFLUSH=0` and retries without it on
 `EINVAL`. Counters: `kflush_*` in `/proc/m68k_atc` ([quadra-mmu.md](quadra-mmu.md)).
 The range logic is tested on the host by `tools/speed/kflush-test.c`.
 
+**Code that macbox writes itself.** The kernel only pushes what the Mac
+asks for. When macbox's C code stores 68k instructions into Mac memory and
+the Mac then runs them, macbox has to call `FlushCodeCache()` on that range
+itself: on a copyback 68040 the instruction cache does not see host stores,
+which can still sit in the data cache. Basilisk's `audio.cpp` did not. On
+every sound component Open it writes 168 bytes of Mixer glue into a
+`NewPtrClear` block (`audio_data`, the same address each time), and
+`InitOutputDevice` runs it with `Execute68k`. On the Quadra 610 the CPU
+then ran stale lines of the block: `opcode 2f08 at pc 003e8144 -> Mac
+exception vector 10` (an illegal instruction inside OpenMixer, while the
+data side held the right glue word for word), and Speedometer 4.02 lost its
+window in one of its CPU tests. No BlockMove or kernel push fell between the
+Open and the fault. A `FlushCodeCache(Mac2HostAddr(audio_data), adatData)`
+after the last glue store fixed it: 0 losses in 24 CPU tests (4 launches,
+tests 2-7) against a loss in test 5 of a control launch from the same
+binary without the push, and no change in the score (mean 0.7814 with the
+push, 0.7773 over the 7 tests of the control that completed). QEMU models no
+040 caches and cannot show the fault. Other Basilisk files that write 68k
+code from C (`extfs.cpp`, `adb.cpp`, `ether.cpp`, `slot_rom.cpp`) have no
+flush either. They have not been checked for the same pattern, and no fault
+has been traced to them.
+
 ### 2.8 TRAP #n from guest code (`PR_M68K_MACOS_TRAPS`)
 
 Before this, `TRAP #0` executed by Mac code was a Linux system call with

@@ -251,6 +251,58 @@ mean that boot ended in a crash, a hang or a power cut. A `shutdown` line
 followed by a Mac that did not switch off or restart means the last,
 hardware, step failed.
 
+A `boot` line reads `boot`, the boot time in UTC, the card image's build ID
+(`/etc/copland/build`, empty on an image that is not a card's) and last a
+`kernel=` word: `uname -r`, then `uname -v` with its spaces as `_`, for
+example `kernel=6.18.68_#Q7e56c2ab_Tue_Dec_29_19:51:00_UTC_2026`. The
+`#` word is the kernel's build ID, the folder in `out/kernels/` that has
+its symbols. Lines written before this field existed simply end earlier.
+
+### Boot steps: rcS.log
+
+`/var/log/rcS.log` says where a boot spent its time and where it stopped.
+`rcS` writes one line when it starts, two for each `S` script it runs
+and one when it ends:
+
+```
+5.01 rcS start
+6.16 S04macrom start
+6.36 S04macrom done 0
+6.36 S05machine start
+6.82 S05machine done 0
+...
+7.37 S15bluescsi start
+7.52 S15bluescsi done 0
+...
+8.40 S95overnight start
+8.43 S95overnight done 0
+8.56 rcS done
+```
+
+(QEMU q800, not a real Mac: the times on a IIcx are much longer.)
+
+The first number is the uptime in seconds (`/proc/uptime`). `done` is
+followed by the script's exit status. A script's time is its `done`
+minus its `start`; the time before the first `start` is rcS's own work
+(console font, splash, the command-line check). A log that ends with a
+`start` line is a boot that stopped, or was reset, in that script. No
+`rcS done` line and no `start` without its `done` means rcS itself was
+stopped between scripts. What a script starts in the background (the
+Wi-Fi daemon, DHCP) is not timed.
+
+The previous boot's log is `rcS.log.0`. `rcS` writes the lines with
+shell builtins only (a fork costs about 100 ms on a IIcx) and does not
+run `sync`, which is a separate program here. Instead, while `rcS`
+runs, the kernel writes dirty data back after 2 seconds instead of 30
+(`vm.dirty_expire_centisecs` 200, `vm.dirty_writeback_centisecs` 100;
+`rcS` reads the old values with one `cat` and puts them back at its
+end), so a line is on the disk
+about 3 seconds after it is written as long as the kernel and the SCSI
+bus still work. If the root is read-only and `/var/log` cannot be
+written, the log is `/run/rcS.log`, in RAM, for that boot only. A card's
+first boot clears `/var/log` in `S05machine` but keeps this boot's
+`rcS.log`.
+
 ### Diagnostic words that keep the boot trusted
 
 A disk made by `make-hda.sh` records its command line in
