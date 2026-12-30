@@ -93,15 +93,18 @@ and removes both files; `/etc/copland/swap-mb` holds another size (4 to
 - **Written with the image.** `scripts/make-iicx.sh` and
   `scripts/make-universal.sh` set `SWAP_MB=16` for `scripts/make-hda.sh`,
   which puts a written `swapfile.new` on the root. The first boot of a
-  IIcx or a Duo then only runs `mkswap`, and the swap is on before the
-  desktop starts. The file is filled with 0xFF, not zeros: `mke2fs -d`
+  IIcx or a Duo then only runs `mkswap`. On the IIcx (tier "small") the
+  swap goes on right after the desktop has started (rcS runs `S07swap`
+  after `S49desktop`, docs/cards-runbook.md, "Boot steps"), so an app Mac
+  launched in the first minute may be refused for memory; on the Duo
+  (tier "tiny") it is on before the desktop starts. The file is filled with 0xFF, not zeros: `mke2fs -d`
   leaves all-zero blocks out, and `swapon` refuses a file with holes (a
   zero-filled 16 MB file came out with no blocks at all). The Quadra 610,
   on the normal tier, removes it at its first boot. It takes 16 MB of the
   card's root partition (384 MB on the universal image, 320 on the IIcx).
 - **Written on the Mac**, for other images or after a size change:
   `S07swap` writes it in 1 MB pieces at normal priority for at most 15 s
-  before the desktop starts, then the rest with one `dd` in the
+  (after the desktop has started, except on tier "tiny"), then the rest with one `dd` in the
   background, also at normal priority. It writes with `O_DIRECT`
   (`oflag=direct`, falling back to the page cache), so 16 MB do not push
   out the page cache a 16 MB machine runs from. The root needs the rest of

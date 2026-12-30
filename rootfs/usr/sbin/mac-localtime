@@ -11,9 +11,12 @@
 # A zone chosen in Date & Time sets TZ and takes precedence. Daylight
 # saving time is not followed: the offset is the one of the day Mac OS
 # last set it.
-off=$(cat /sys/module/kernel/parameters/mac_gmt_offset 2>/dev/null)
+# (read and test, not cat and rm: rcS runs this on every boot, and each
+# program started costs about 0.4 s on a IIcx)
+off=
+{ read -r off < /sys/module/kernel/parameters/mac_gmt_offset; } 2>/dev/null
 out=/run/localtime
-rm -f "$out"
+[ ! -e "$out" ] && [ ! -L "$out" ] || rm -f "$out"
 case $off in ''|0|*[!0-9-]*) exit 0;; esac
 [ "$off" -ge -50400 ] && [ "$off" -le 50400 ] || exit 0
 

@@ -13,7 +13,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c launch_send.c
+SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c launch_send.c about_mem.c
 SRCS    += alert.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c screenmode.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
@@ -113,7 +113,7 @@ test-sync-cross:
 	qemu-m68k $(OBJ)/shadow-68k
 	qemu-m68k $(OBJ)/shadow-68k-c
 
-test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_input_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress $(OBJ)/test_scanners $(OBJ)/test_screenmode
+test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/test_sync_row $(OBJ)/test_gfx_memset $(OBJ)/test_shadow_expand $(OBJ)/test_display $(OBJ)/test_render $(OBJ)/test_race $(OBJ)/test_clip $(OBJ)/test_route $(OBJ)/test_finder $(OBJ)/test_audio $(OBJ)/test_controls $(OBJ)/test_startup $(OBJ)/test_launch_boost $(OBJ)/test_mac_priority $(OBJ)/test_filedialog $(OBJ)/test_grants $(OBJ)/test_findindex $(OBJ)/test_bounds $(OBJ)/test_pic $(OBJ)/test_preview $(OBJ)/test_doc $(OBJ)/test_pdf $(OBJ)/test_alert $(OBJ)/test_quiet_hint $(OBJ)/test_input_hint $(OBJ)/test_pin $(OBJ)/test_web $(OBJ)/test_sdk $(OBJ)/test_confine $(OBJ)/test_first_password $(OBJ)/test_passwd_rule $(OBJ)/test_launch_progress $(OBJ)/test_bluebox_login $(OBJ)/test_scanners $(OBJ)/test_screenmode
 	$(OBJ)/test_printconf
 	$(OBJ)/test_scanners
 	$(OBJ)/test_screenmode $(OBJ)/rom-264.bin $(OBJ)/rom-plain.bin
@@ -150,6 +150,7 @@ test: $(OBJ)/test_printconf $(OBJ)/test_boxsettings $(OBJ)/test_direct $(OBJ)/te
 	$(OBJ)/test_sdk
 	$(OBJ)/test_first_password $(OBJ)/shots
 	$(OBJ)/test_launch_progress $(OBJ)/shots
+	$(OBJ)/test_bluebox_login $(OBJ)/shots
 	$(OBJ)/test_passwd_rule
 	sh ../tools/accounts/test-no-password.sh
 	sh ../tools/accounts/test-nameuser.sh
@@ -243,6 +244,10 @@ $(OBJ)/test_startup: src/test_startup.c src/startup_media.c src/startup_media.h 
 $(OBJ)/test_launch_progress: src/test_launch_progress.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_launch_progress.c src/gfx.c
+# The Bluebox at login: the rule, the wait and the panel (docs/desktop.md)
+$(OBJ)/test_bluebox_login: src/test_bluebox_login.c src/gfx.c src/startup.c $(HDRS)
+	@mkdir -p $(OBJ)
+	$(HOSTCC) -O2 -Wall -o $@ src/test_bluebox_login.c src/gfx.c src/startup.c
 $(OBJ)/test_first_password: src/test_first_password.c src/gfx.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_first_password.c src/gfx.c
@@ -274,9 +279,9 @@ $(OBJ)/test_printconf: src/test_printconf.c src/printconf.c src/printconf.h
 $(OBJ)/test_direct: src/test_direct.c ../macbox/basilisk/direct_swap.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_direct.c
-$(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
+$(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c src/about_mem.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c src/about_mem.c
 $(OBJ)/test_race: src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c

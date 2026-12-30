@@ -8,10 +8,11 @@ PS1='\u@\h:\w\$ '
 # down (docs/crash-handling.md); Control-C while no Mac runs, or a Mac
 # supervisor that stops, brings you back here; "doas macbox-start" opens it
 # again.
+# With the native desktop running, desk starts the Bluebox itself after
+# login and holds the startup picture until it is ready (the same rule:
+# 25 MB or more, or showmac; docs/desktop.md, "The Bluebox at login").
 if [ "$(tty)" = /dev/tty1 ] && [ "$(id -u)" != 0 ] && grep -qw macbox /proc/cmdline; then
-    # Small desktops bring up the console only when requested.
-    if [ ! -S /run/desk/socket ] || grep -qw showmac /proc/cmdline ||
-       awk '/^MemTotal:/ {exit !($2 >= 25600)}' /proc/meminfo; then
+    if [ ! -S /run/desk/socket ]; then
         doas /usr/sbin/macbox-start
     fi
 fi

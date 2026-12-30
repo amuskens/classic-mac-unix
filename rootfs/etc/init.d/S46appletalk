@@ -5,9 +5,15 @@
 # and hands the jobs to macprintd. Starts as root and runs as nobody: the
 # frame parser with CAP_NET_RAW, a small broker with CAP_SETUID/CAP_SETGID.
 [ -x /usr/sbin/macpapd ] || exit 0
-grep -qw noappletalk /proc/cmdline && exit 0
+. /usr/share/copland/cmdline.sh
+cmdline_word noappletalk && exit 0
 # Too little RAM for any Mac (S05machine, docs/universal-image.md)
-if grep -qx 'COPLAND_MAC_SERVICES=0' /run/copland/macbox.env 2>/dev/null; then
+# (read, not grep: each program costs about 0.4 s on a IIcx at boot)
+services=1
+if [ -r /run/copland/macbox.env ]; then
+    while IFS= read -r l; do [ "$l" != COPLAND_MAC_SERVICES=0 ] || services=0; done < /run/copland/macbox.env
+fi
+if [ "$services" = 0 ]; then
     echo "  appletalk: not started: this Mac has too little RAM for a Mac"
     exit 0
 fi

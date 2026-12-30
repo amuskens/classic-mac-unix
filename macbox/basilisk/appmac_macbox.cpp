@@ -37,6 +37,7 @@
 
 #include "sysdeps.h"
 
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
@@ -48,7 +49,7 @@
 #include "../../desktop/src/deskproto.h"	// (DESK_LS_*, DESK_BOOT_*)
 
 extern void MacboxQuit(int status);
-extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
+extern bool DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
 extern unsigned SysErrCount(void);		// syserr_macbox.cpp
 extern int SysErrLast(void);
 extern void SysErrLogLast(void);
@@ -146,10 +147,17 @@ void appmac_disk_read(void *buf, loff_t pos, size_t length)
 // after each top-level idle EMUL_OP)
 static bool idle_seen;
 
+// The Bluebox (no startupapp): its shell, the Finder, reached its event
+// loop with its menu bar while in front (bluebox_second)
+static bool shell_idle, bluebox_done;
+static bool shell_in_front(void);
+
 void appmac_idle(void)
 {
 	if (!idle_seen && app_name[0] && ReadMacInt32(0xa1c) && ReadMacInt8(0x910))
 		idle_seen = true;
+	else if (!shell_idle && !bluebox_done && checked && !app_name[0] && ReadMacInt32(0xa1c) && shell_in_front())
+		shell_idle = true;
 }
 
 // A launch that has not reached its event loop yet: so many seconds of no
@@ -167,6 +175,85 @@ static void boot_milestone(int m)
 	DeskLaunchProgress(DESK_LS_BOOT, m, DESK_BOOT_STEPS);
 }
 
+// The shell the System launches (FinderName, $2E0, from the boot blocks'
+// bbShellName; normally "Finder") is the front application (CurApName)
+static bool shell_in_front(void)
+{
+	uint8 n = ReadMacInt8(0x2e0);
+	if (!n || n > 15) return false;
+	return ReadMacInt8(0x910) == n && !memcmp(Mac2HostAddr(0x911), Mac2HostAddr(0x2e1), n);
+}
+
+extern bool RtbAgentRegistered(void);	// rtb_macbox.cpp
+extern int CPUType;			// main_macbox.cpp: 4 on a 68040
+
+// The Bluebox, a Mac without a startup application: desk's login screen
+// (desktop/src/bluebox_login.h) waits until it is ready for applications.
+// DESK_BOOT_APP once the Finder is in front; DESK_BOOT_RUNNING once it
+// has started: it reached its event loop in front with its menu bar
+// (shell_idle), or, after it was in front, another application with a
+// menu bar is (a Startup Item it opened that stays in front). Ready
+// (DESK_LS_READY) is the Linux Toolbox agent in its Startup Items
+// registering, which the Finder opens after it has started: what an
+// application in the Bluebox needs (desk-main). It is ready at once when
+// the agent registers, whatever is in front. macbox cannot tell from here
+// whether the disk has the agent (scripts/install-mac-apps.sh puts it on
+// make-hda's disks), so a disk without it is ready BLUEBOX_AGENT_WAIT
+// seconds after "running": long enough for a slow Mac's Startup Items
+// (a 68020 or 68030 gets three times as long). Sent to the window it has
+// on the desktop until the send succeeds; a desk that does not wait for it
+// ignores it (server.c, DESK_LAUNCH).
+#define BLUEBOX_AGENT_WAIT 20
+static void bluebox_second(void)
+{
+	static double t0;
+	static int running = -1;	// seconds since "running"
+	static bool seen_front, logged;
+	if (bluebox_done) return;
+	// Only the Bluebox (macbox-start: instance "main"), not a private
+	// MacBox that starts with the Finder
+	const char *inst = PrefsFindString("instance");
+	if (inst && *inst && strcmp(inst, "main")) {
+		bluebox_done = true;
+		return;
+	}
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	double now = t.tv_sec + t.tv_nsec / 1e9;
+	if (!t0) t0 = now;
+	bool agent = RtbAgentRegistered();
+	bool front = shell_in_front(), menu_bar = ReadMacInt32(0xa1c) != 0;
+	if (front) {
+		seen_front = true;
+		boot_milestone(DESK_BOOT_APP);
+	}
+	if (running < 0) {
+		bool started = agent || shell_idle ||
+		               (front && menu_bar && !PrefsFindBool("idlewait")) ||
+		               (seen_front && !front && menu_bar && ReadMacInt8(0x910));
+		if (!started) return;
+		boot_milestone(DESK_BOOT_APP);
+		boot_milestone(DESK_BOOT_RUNNING);
+		running = 0;
+		printf("macbox: Bluebox: the Finder is running (%.1f s after the first second%s)\n", now - t0,
+		       front ? "" : agent ? ", the agent registered first" : ", another application in front");
+	} else
+		running++;
+	int wait = CPUType >= 4 ? BLUEBOX_AGENT_WAIT : 3 * BLUEBOX_AGENT_WAIT;
+	if (!agent && running < wait) return;
+	if (!DeskLaunchProgress(DESK_LS_READY, 0, 0)) {
+		// (desk busy: its socket is full; again next second)
+		if (!logged) printf("macbox: Bluebox: \"ready\" not sent (%s); again each second\n", strerror(errno));
+		logged = true;
+		fflush(stdout);
+		return;
+	}
+	bluebox_done = true;
+	printf("macbox: Bluebox: ready for applications (%s, %.1f s after the first second)\n",
+	       agent ? "the Linux Toolbox agent has registered" : "no Linux Toolbox agent in time", now - t0);
+	fflush(stdout);
+}
+
 // Once a second, from the 1 Hz interrupt (Mac thread, inside an EMUL_OP)
 void appmac_second(void)
 {
@@ -177,7 +264,10 @@ void appmac_second(void)
 	// have loaded (CurApName is set). One byte a second until then.
 	if (milestone < DESK_BOOT_SYSTEM && ReadMacInt8(0x910))
 		boot_milestone(DESK_BOOT_SYSTEM);
-	if (!app_name[0]) return;
+	if (!app_name[0]) {
+		if (milestone >= DESK_BOOT_SYSTEM) bluebox_second();
+		return;
+	}
 	if (SysErrCount() != syserr_seen) {
 		syserr_seen = SysErrCount();
 		syserr_age = 0;

@@ -14,6 +14,7 @@
 		.globl	Execute68kTrap
 		.globl	EmulOpTrampoline
 		.globl	EmulOpEntry
+		.globl	EmulOpIrqEntry
 
 /*
  *  void macbox_start_rom(uint32 stack, uint32 entry)
@@ -113,6 +114,7 @@ EmulOpTrampoline:
 		movew	%a1@+,%d0		| fetch opcode and advance PC together
 		movel	%a1,%a0@(66)		| no second read of the saved PC
 		movel	%d0,%sp@-		| arg 1: zero-extended opcode
+EmulOpCall:
 		jbsr	macbox_emulop
 		addql	#8,%sp
 
@@ -126,6 +128,30 @@ EmulOpTrampoline:
 1:		moveml	%sp@+,%d0-%d7/%a0-%a6	| restore registers
 		addql	#4,%sp			| skip saved a7
 		rtr				| pop CCR + PC
+
+/*
+ *  EmulOpIrqEntry: the 60 Hz handler's EMUL_OP_IRQ without a kernel entry.
+ *  pvsr_macbox.cpp turns Basilisk's NOP; NOP; EMUL_OP_IRQ at ROM+a296 into
+ *  JSR to a stub in the trampoline area, which jumps here. The JSR pushed
+ *  ROM+a29c, the address after the EMUL_OP opcode: the PC EmulOpTrampoline
+ *  would have continued at. Same block as EmulOpEntry, with that PC; the
+ *  opcode is the constant $7129. Runs in the level-1 handler (virtual IPL
+ *  1 or more), like the EMUL_OP it replaces.
+ */
+		.type	EmulOpIrqEntry,@function
+EmulOpIrqEntry:
+		movew	%ccr,%sp@-		| sr (no flags change)
+		pea	%sp@(6)			| a7 as it was before the JSR
+		moveml	%d0-%d7/%a0-%a6,%sp@-
+		addql	#1,macbox_irq_jsr	| (flags: the CCR is saved already)
+		movel	%sp,%a0
+		movew	macbox_vcpu,%d0		| as EmulOpTrampoline
+		movew	%d0,%sp@-
+		oriw	#0x0700,%d0
+		movew	%d0,macbox_vcpu
+		movel	%a0,%sp@-		| arg 2: M68kRegisters *
+		movel	#0x7129,%sp@-		| arg 1: M68K_EMUL_OP_IRQ
+		jra	EmulOpCall
 
 /* Like macbox_close_stub below, run with the guest SR and stack restored.
  * The Palette Manager may need interrupts while it reconfigures QuickDraw. */

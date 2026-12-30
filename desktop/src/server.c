@@ -33,6 +33,7 @@
 #include <linux/kd.h>
 #include <linux/rtc.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -68,8 +69,11 @@
 #include "mac_priority.h"
 #include "rom_note.h"
 #include "pin.h"
+#include "bluebox_pref.h"
+#include "about_mem.h"
 
 static pid_t spawn_argv(char *const argv[]);
+static int bluebox_descendant(pid_t pid);
 static int user_groups(gid_t *g, int max);
 static int user_file(const char *name, char *text, int size, int write);
 struct Client;
@@ -109,6 +113,7 @@ typedef struct Client {
 	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
 	int named;		/* its DESK_HELLO came: the name stays */
 	uint32_t file_refused;	/* its file dialog requests that were refused, for the log */
+	int ram_mb;		/* a Mac's RAM (--ramsize) for About: 0 not read, -1 none */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -1953,6 +1958,13 @@ static void update_mac_priority(void)
  * first version: an active Mac only, cleared at once. */
 #include "quiet_hint.h"
 static char quiet_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+/* And "busy" beside it, /run/desk/busy, while the hint is shown and a Mac
+ * said it computes (DESK_BUSY: no idle point for 500 ms). bluescsi-wifi
+ * then lets its idle interval grow faster (macbox/bluescsi_poll.h, the
+ * quiet ramp). Only while the hint is shown, so only when no other
+ * application is in front. */
+static char busy_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static int busy_hint_shown;
 static struct quiet_hint quiet_hint;
 static int quiet_hold_ms, quiet_background;
 static enum quiet_front quiet_front_kind(int *any_mac)
@@ -1968,11 +1980,21 @@ static enum quiet_front quiet_front_kind(int *any_mac)
 	if (!f || (f->flags & DESK_WF_DESKTOP)) return QF_NONE;
 	return (f->flags & DESK_WF_RAW) ? QF_MAC_IDLE : QF_OTHER;
 }
-static void write_quiet_hint(void)
+static void write_hint_file(const char *path)
 {
-	int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	int fd = open(path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
 	if (fd >= 0) close(fd);
-	else LOG("quiet hint %s: %s", quiet_hint_path, strerror(errno));
+	else LOG("quiet hint %s: %s", path, strerror(errno));
+}
+static void write_quiet_hint(void) { write_hint_file(quiet_hint_path); }
+static int any_mac_busy(void)
+{
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if ((w->flags & DESK_WF_RAW) && w->mac_busy && w->phase != WM_PRELOADING && w->phase != WM_CLOSING)
+			return 1;
+	}
+	return 0;
 }
 static void update_quiet_hint(int quitting)
 {
@@ -1983,8 +2005,12 @@ static void update_quiet_hint(int quitting)
 		const char *slash = strrchr(sock_path, '/');
 		int len = slash ? (int)(slash - sock_path) : 0;
 		if (!slash || len + 7 > (int)sizeof quiet_hint_path) enabled = 0;
-		else snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
+		else {
+			snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
+			snprintf(busy_hint_path, sizeof busy_hint_path, "%.*s/busy", len, sock_path);
+		}
 		if (quiet_hint_path[0]) unlink(quiet_hint_path);
+		if (busy_hint_path[0]) unlink(busy_hint_path);
 		const char *s = getenv("DESK_QUIET_HOLD_MS");
 		long hold = s ? strtol(s, NULL, 10) : 3000;
 		quiet_hold_ms = hold >= 0 && hold <= 10000 ? (int)hold : 3000;
@@ -2015,6 +2041,13 @@ static void update_quiet_hint(int quitting)
 	} else if (quiet_hint_recheck(&quiet_hint, now) && access(quiet_hint_path, F_OK)) {
 		LOG("quiet hint: %s was removed, made again", quiet_hint_path);
 		write_quiet_hint();
+	}
+	int busy = on && any_mac_busy();
+	if (busy != busy_hint_shown && busy_hint_path[0]) {
+		busy_hint_shown = busy;
+		if (busy) write_hint_file(busy_hint_path);
+		else unlink(busy_hint_path);
+		VLOG("busy hint %s", busy ? "on" : "off");
 	}
 }
 
@@ -2334,7 +2367,16 @@ static void new_window(Client *c, struct desk_new_window *m)
 		close(fd);
 		return;
 	}
-	if (flags & WM_BOOT_MAC)
+	/* The Bluebox desk started at login (not any other Mac window without
+	 * a close box): its steps count for the login's wait. A Bluebox that
+	 * restarts while the login waits for it stays hidden too; once the
+	 * wait is over, the main loop clears hide_boot_mac (wm_bluebox_ended). */
+	if ((flags & (DESK_WF_RAW | DESK_WF_NOCLOSE | DESK_WF_APP)) == (DESK_WF_RAW | DESK_WF_NOCLOSE) &&
+	    wm_bluebox_waiting()) {
+		if (bluebox_descendant(c->pid)) wm_bluebox_window(win);
+		else LOG("bluebox: window \"%s\" of pid %d is not the Bluebox started at login", m->title, (int)c->pid);
+	}
+	if ((flags & WM_BOOT_MAC) && !wm_bluebox_waiting())
 		hide_boot_mac = 0;
 	win->buf_size = size;
 	if (use_dirty_pages && (flags & DESK_WF_POLL)) win->dirty_pages = collect_pages;
@@ -3046,9 +3088,14 @@ static void client_message(int slot)
 		m.launch.text[DESK_LAUNCH_TEXT - 1] = 0;
 		w = m.h.win ? client_win(c, m.h.win) : NULL;
 		if (c->mac) {
-			/* a Mac speaks for its own starting window only */
+			/* a Mac speaks for its own starting window only; the
+			 * Bluebox's (no close box, not an app Mac) for the login
+			 * screen's steps (bluebox_login.h) */
 			if (w && (w->flags & DESK_WF_APP) && !m.launch.token && m.launch.stage != DESK_LS_BEGIN)
 				wm_launch(&m.launch, 0, w, 0);
+			else if (w && !(w->flags & DESK_WF_APP) && !m.launch.token &&
+			         (w->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) == (DESK_WF_RAW | DESK_WF_NOCLOSE))
+				wm_bluebox_launch(w, &m.launch);
 		} else if (w && (w->flags & DESK_WF_DESKTOP))
 			wm_launch(&m.launch, n == sizeof m.launch, NULL, 1);
 		else if (!w && m.launch.token && m.launch.stage != DESK_LS_BEGIN) {
@@ -3242,6 +3289,146 @@ static pid_t spawn(const char *cmd)
 	return pid;
 }
 
+/* ------------------------------------------------ the Bluebox at login */
+
+/* desk-macos (macbox-start's supervisor) started with the session; until
+ * then, while the last session's supervisor is still shutting its Bluebox
+ * down, the time to give up (bluebox_login.h, docs/desktop.md "The
+ * Bluebox at login"). */
+static pid_t bluebox_pid;
+static uint32_t bluebox_old_until;
+enum { BLUEBOX_OLD_MS = 30000 };
+
+/* A Bluebox supervisor runs (macbox-supervise's pid file in root's
+ * /run/macbox): the last session's, or a console login's full-screen Mac */
+static int bluebox_supervisor_running(void)
+{
+	char buf[64], path[64];
+	FILE *f = fopen("/run/macbox/supervisor.pid", "re");
+	if (!f) return 0;
+	int pid = fgets(buf, sizeof buf, f) ? atoi(buf) : 0;
+	fclose(f);
+	if (pid <= 1) return 0;
+	snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char cmd[256];
+	ssize_t n = read(fd, cmd, sizeof cmd - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	for (ssize_t i = 0; i < n; i++)
+		if (!cmd[i]) cmd[i] = ' ';
+	cmd[n] = 0;
+	return strstr(cmd, "macbox-supervise") != NULL;
+}
+
+/* How long the login waits for a step: a cold Bluebox boot on a 16 MHz
+ * 68030 takes minutes (the IIcx: 106 s from the menu to its window), and
+ * a 68020 is slower still. Only a 68040 (S05machine's COPLAND_CPU=040)
+ * gets the short limit; an unknown CPU gets the long one. */
+static uint32_t bluebox_stall_ms(void)
+{
+	FILE *f = fopen(MACBOX_ENV, "re");
+	char line[64];
+	int fast = 0;
+	while (f && fgets(line, sizeof line, f))
+		if (!strcmp(line, "COPLAND_CPU=040\n")) fast = 1;
+	if (f) fclose(f);
+	return fast ? 120000 : 240000;
+}
+
+/* Whether the client with this pid descends from the supervisor desk
+ * started at login (desk-macos, doas, macbox-start, macbox-supervise,
+ * macbox): only that Mac's window is the one the login waits for. */
+static int bluebox_descendant(pid_t pid)
+{
+	for (int depth = 0; bluebox_pid > 0 && pid > 1 && depth < 16; depth++) {
+		if (pid == bluebox_pid) return 1;
+		char path[64], buf[512];
+		snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return 0;
+		ssize_t n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0) return 0;
+		buf[n] = 0;
+		/* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+		char *p = strrchr(buf, ')');
+		if (!p || sscanf(p + 1, " %*c %d", &pid) != 1) return 0;
+	}
+	return 0;
+}
+
+static void bluebox_spawn(uint32_t now)
+{
+	bluebox_old_until = 0;
+	bluebox_pid = spawn("desk-macos");
+	if (bluebox_pid < 0) {
+		bluebox_pid = 0;
+		wm_bluebox_exited(1, 1, 0);
+		return;
+	}
+	wm_bluebox_spawned(now);
+}
+
+/* Whether this session starts the Bluebox at login (bluebox_pref.h):
+ * asked before the screen is set up, so that a session without the boot
+ * splash (Log In and Switch User from the login window, a "nosplash"
+ * boot) gets the startup picture to hold too. */
+static int bluebox_at_login(void)
+{
+	const char *why = "";
+	if (!bluebox_login_wanted(&why)) {
+		LOG("bluebox: not started at login: %s", why);
+		return 0;
+	}
+	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
+		LOG("bluebox: not started at login: %s", access("/usr/bin/macbox", X_OK) ?
+		    "macbox is not installed" : "no ROM in /etc/macbox/ROM");
+		return 0;
+	}
+	LOG("bluebox: starting it at login (%s)", why);
+	return 1;
+}
+
+/* After the session's programs: start the Bluebox and hold the startup
+ * picture until it is ready */
+static void bluebox_login(uint32_t now)
+{
+	/* hidden unless the command line says showmac (S49desktop sets this
+	 * for "macbox"; also for /etc/desk/bluebox-login) */
+	{
+		char cmdline[1024] = "";
+		FILE *f = fopen("/proc/cmdline", "re");
+		if (f) {
+			if (!fgets(cmdline, sizeof cmdline, f)) cmdline[0] = 0;
+			fclose(f);
+		}
+		if (!bluebox_word(cmdline, "showmac")) hide_boot_mac = 1;
+	}
+	int old = bluebox_supervisor_running();
+	wm_bluebox_begin(now, bluebox_stall_ms(), old);
+	if (old) {
+		LOG("bluebox: the last Bluebox's supervisor still runs; waiting for it");
+		bluebox_old_until = now + BLUEBOX_OLD_MS;
+	} else
+		bluebox_spawn(now);
+}
+
+/* Once a second while waiting for the last session's supervisor */
+static void bluebox_login_tick(uint32_t now)
+{
+	static uint32_t checked;
+	if (!bluebox_old_until || now - checked < 1000) return;
+	checked = now;
+	if (!bluebox_supervisor_running()) bluebox_spawn(now);
+	else if ((int)(now - bluebox_old_until) >= 0) {
+		bluebox_old_until = 0;
+		LOG("bluebox: another Bluebox supervisor still runs; not starting one at login");
+		wm_bluebox_cancel();
+	}
+}
+
 static void run_session(const char *path)
 {
 	FILE *f = fopen(path, "re");
@@ -3310,66 +3497,323 @@ static void cpu_name(char *out, size_t len)
 	fclose(f);
 }
 
+/* /proc/PID/WHAT into BUF (NUL-terminated), at most LEN - 1 bytes;
+ * the length read, -1 on failure. */
+static int read_proc(pid_t pid, const char *what, char *buf, size_t len)
+{
+	char path[64];
+	snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, what);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	ssize_t got = 0, r;
+	while (got < (ssize_t)len - 1 && (r = read(fd, buf + got, len - 1 - got)) != 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		got += r;
+	}
+	close(fd);
+	buf[got] = 0;
+	return got ? (int)got : -1;
+}
+
+/* A program's memory for About: resident and swapped out (about_mem.h). */
+static void about_proc_mem(pid_t pid, AboutRow *r)
+{
+	char st[2048];
+	r->kb = r->swap_kb = -1;
+	if (read_proc(pid, "status", st, sizeof st) > 0) {
+		r->kb = about_status_kb(st, "VmRSS");
+		r->swap_kb = about_status_kb(st, "VmSwap");
+	}
+}
+
+/* A Mac's RAM in MB from macbox's command line: --ramsize, else the
+ * "ramsize" of its --config file (about_mem.h); 0 unknown. */
+static int mac_ram_mb(const char *cmd, int len)
+{
+	int mb = about_ramsize_mb(cmd, len);
+	const char *conf = mb ? NULL : about_cmdline_value(cmd, len, "--config");
+	if (conf && about_config_ok(conf)) {
+		char text[4096];
+		int fd = open(conf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		struct stat st;
+		if (fd >= 0) {
+			ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid ? read(fd, text, sizeof text - 1) : -1;
+			close(fd);
+			if (n >= 0) {
+				text[n] = 0;
+				mb = about_prefs_ramsize_mb(text);
+			}
+		}
+	}
+	return mb;
+}
+
+/* The client runs the Bluebox: its Mac window has no close box (as
+ * CMD_MACOS finds it; macbox-run's Macs have one). */
+static int client_is_bluebox(const Client *c)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl == c && (wm_wins[i]->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) ==
+						   (DESK_WF_RAW | DESK_WF_NOCLOSE))
+			return 1;
+	return 0;
+}
+
+/* The Bluebox's Mac process under macbox-supervise, connected or not:
+ * macbox.pid (root's file) is the outer macbox, and about_bluebox_mac
+ * walks down to the Mac (through "macbox-ns" and "macbox-init" when it
+ * has namespaces). Returns 0 when no Bluebox runs; *MAC is 0 while its Mac
+ * process is not found yet. The pid found is kept between refreshes. */
+#define BLUEBOX_PID_FILE "/run/macbox/macbox.pid"
+static int bluebox_proc(pid_t *mac)
+{
+	static pid_t kept_outer, kept_mac;
+	FILE *f = fopen(BLUEBOX_PID_FILE, "re");
+	long outer = 0;
+	*mac = 0;
+	if (!f)
+		return 0;
+	if (fscanf(f, "%ld", &outer) != 1 || outer <= 1 || outer > INT_MAX - ABOUT_CHILD_PIDS - 1)
+		outer = 0;
+	fclose(f);
+	if (outer != kept_outer)
+		kept_mac = 0;
+	kept_outer = (pid_t)outer;
+	if (!outer || !about_bluebox_mac(kept_outer, read_proc, &kept_mac))
+		return 0;
+	*mac = kept_mac;
+	return 1;
+}
+
+/* The Bluebox before it has a window (a 68030 boots it for a minute or
+ * more, and macbox-supervise restarts it after a crash): its Mac's memory
+ * and RAM size, or "starting" with no figure while the Mac process is not
+ * found. */
+static void bluebox_starting(AboutRow *r, pid_t mac)
+{
+	memset(r, 0, sizeof *r);
+	snprintf(r->name, sizeof r->name, "Bluebox");
+	r->mac = ABOUT_BLUEBOX;
+	r->starting = 1;
+	r->kb = r->swap_kb = -1;
+	if (!mac)
+		return;
+	char buf[2048];
+	int len = read_proc(mac, "cmdline", buf, sizeof buf);
+	r->mac_mb = len > 0 ? mac_ram_mb(buf, len) : 0;
+	about_proc_mem(mac, r);
+}
+
 #define ABOUT_W 380
 #define ABOUT_H 240
+/* About This Computer refreshes its figures while it is open. Drawing it
+ * whole each time (the emblem is about 4,200 one-pixel fills) and sending
+ * all 380x240 pixels to the screen took about 500 ms of a 16 MHz 68030
+ * every 2 s, a quarter of the machine with nothing else happening (out/
+ * iicx-ux/measure). The fixed part is drawn once; then each line that can
+ * change is kept with everything it showed (for a program's row,
+ * about_row_key: its memory, and for a Mac its RAM size, what is swapped
+ * out and "Starting"), and only a line that changed is drawn again and
+ * sent. When the lines move (a program starts or ends, a note comes or
+ * goes) everything below the rule is drawn again. */
+#define ABOUT_FRONT_MS 2000	/* refresh while About is in front */
+#define ABOUT_BACK_MS 6000	/* and while another window is */
+#define ABOUT_LINES 24
+#define ABOUT_ROWS_BOTTOM (ABOUT_H - 8)
+enum { ABOUT_AVAIL, ABOUT_ROW, ABOUT_POLL };
+typedef struct {
+	int kind, y;		/* y: the text's baseline */
+	int next;		/* ABOUT_ROW: the next row's baseline (about_row_next) */
+	AboutRow row;		/* ABOUT_ROW */
+	char text[96];		/* ABOUT_AVAIL, ABOUT_POLL */
+	char key[192];		/* everything the line shows */
+} AboutLine;
+static AboutLine about_line[ABOUT_LINES];
+static int about_nlines = -1;	/* -1: draw the whole window next time */
+static long about_total;
+
+static Rect about_line_rect(const AboutLine *l)
+{
+	if (l->kind == ABOUT_AVAIL) return (Rect){ 90, l->y - 11, ABOUT_W - 4, l->y + 5 };
+	if (l->kind == ABOUT_ROW) return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->next - 11 };	/* with its note */
+	return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->y + 3 };	/* poll lines are 14 apart */
+}
+
+static void about_line_draw(Surface *s, const AboutLine *l)
+{
+	gfx_fill(s, about_line_rect(l), C_WHITE);
+	if (l->kind == ABOUT_ROW)
+		about_row_draw(s, &l->row, about_total, l->y, ABOUT_W, ABOUT_ROWS_BOTTOM);
+	else
+		gfx_text(s, l->kind == ABOUT_AVAIL ? 90 : 12, l->y, l->text, l->kind == ABOUT_AVAIL ? C_BLACK : C_GRAY5, 0);
+}
+
+/* One row per program, as "About This Macintosh" lists applications: the
+ * desktop, then the Macs (so the bottom cuts off other programs first;
+ * four Macs fit), then the rest (about_mem.h says what a Mac's row
+ * counts). Returns how many. */
+static int about_rows(AboutRow *rows)
+{
+	int n = 0, bluebox = 0;
+	pid_t bb_mac;
+	int bb_runs = bluebox_proc(&bb_mac);
+	memset(rows, 0, (MAX_CLIENTS + 2) * sizeof rows[0]);
+	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
+	about_proc_mem(getpid(), &rows[n++]);
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++) {
+			Client *c = clients[i];
+			int mac = c && (c->mac || c->clip.is_mac);
+			if (!c || mac != !pass)
+				continue;
+			AboutRow *r = &rows[n++];
+			snprintf(r->name, sizeof r->name, "%s", c->name);
+			about_proc_mem(c->pid, r);
+			if (!mac)
+				continue;
+			/* the Bluebox: by its window, or (connected, no window
+			 * yet) by its process */
+			int win = client_is_bluebox(c);
+			r->mac = win || (bb_mac && c->pid == bb_mac) ? ABOUT_BLUEBOX : ABOUT_APP_MAC;
+			if (r->mac == ABOUT_BLUEBOX) {
+				snprintf(r->name, sizeof r->name, "Bluebox");
+				r->starting = !win;
+				bluebox = 1;
+			}
+			if (!c->ram_mb) {
+				char cmd[2048];
+				int len = read_proc(c->pid, "cmdline", cmd, sizeof cmd);
+				c->ram_mb = len > 0 ? mac_ram_mb(cmd, len) : 0;
+				if (!c->ram_mb)
+					c->ram_mb = -1;
+			}
+			r->mac_mb = c->ram_mb > 0 ? c->ram_mb : 0;
+		}
+	/* the Bluebox before it connects: macbox-supervise's Mac, which on a
+	 * 68030 boots for a minute or more before its window opens */
+	if (!bluebox && bb_runs) {
+		AboutRow boot;
+		bluebox_starting(&boot, bb_mac);
+		/* after the desktop, with the other Macs */
+		memmove(&rows[2], &rows[1], (n - 1) * sizeof rows[0]);
+		rows[1] = boot;
+		n++;
+	}
+	return n;
+}
+
+/* The lines that can change, as they read now. Returns how many. */
+static int about_lines(AboutLine *out)
+{
+	int n = 0;
+	AboutLine *l = &out[n++];
+	memset(out, 0, ABOUT_LINES * sizeof out[0]);
+	l->kind = ABOUT_AVAIL, l->y = 72;
+	snprintf(l->text, sizeof l->text, "Available: %ld K", meminfo_kb("MemAvailable"));
+	AboutRow rows[MAX_CLIENTS + 2];
+	int nrows = about_rows(rows), y = 100;
+	for (int i = 0; i < nrows && n < ABOUT_LINES && y < ABOUT_ROWS_BOTTOM; i++) {
+		l = &out[n++];
+		l->kind = ABOUT_ROW, l->y = y;
+		l->row = rows[i];
+		y = l->next = about_row_next(&rows[i], y, ABOUT_ROWS_BOTTOM);
+	}
+	/* polling cost of Mac windows, the main CPU cost of the desktop */
+	for (int i = 0; i < wm_nwins && n < ABOUT_LINES; i++) {
+		Win *w = wm_wins[i];
+		if (!(w->flags & DESK_WF_POLL) || !w->polls || y >= ABOUT_H - 4)
+			continue;
+		l = &out[n++];
+		l->kind = ABOUT_POLL, l->y = y + 4;
+		snprintf(l->text, sizeof l->text, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
+		y += 14;
+	}
+	for (int i = 0; i < n; i++) {
+		char row[160] = "";
+		if (out[i].kind == ABOUT_ROW)
+			about_row_key(&out[i].row, row, sizeof row);
+		snprintf(out[i].key, sizeof out[i].key, "%d %d %d %s%s", out[i].kind, out[i].y, out[i].next,
+		         row, out[i].kind == ABOUT_ROW ? "" : out[i].text);
+	}
+	return n;
+}
 
 static void about_draw(void)
 {
 	Surface s;
 	surface_init(&s, about_win->buf, ABOUT_W, ABOUT_H, ABOUT_W);
-	gfx_fill(&s, rect_make(0, 0, ABOUT_W, ABOUT_H), C_WHITE);
-	struct utsname u;
-	uname(&u);
-	char cpu[48], line[96];
-	cpu_name(cpu, sizeof cpu);
-	long total = meminfo_kb("MemTotal"), avail = meminfo_kb("MemAvailable");
-	about_emblem(&s, 12, 10);
-	gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
-	gfx_text(&s, ABOUT_W - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
-	snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
-	gfx_text(&s, 90, 37, line, C_BLACK, 0);
-	snprintf(line, sizeof line, "Built-in Memory: %ld K", total);
-	gfx_text(&s, 90, 56, line, C_BLACK, 0);
-	snprintf(line, sizeof line, "Available: %ld K", avail);
-	gfx_text(&s, 90, 72, line, C_BLACK, 0);
-	gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
-	/* one row per program, as "About This Macintosh" lists applications */
-	struct { char name[32]; long kb; } rows[MAX_CLIENTS + 2];
-	int n = 0;
-	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
-	rows[n++].kb = rss_kb(getpid());
-	for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++)
-		if (clients[i]) {
-			snprintf(rows[n].name, sizeof rows[n].name, "%s", clients[i]->name);
-			rows[n++].kb = rss_kb(clients[i]->pid);
-		}
-	int y = 100;
-	for (int i = 0; i < n && y < ABOUT_H - 8; i++, y += 16) {
-		gfx_text(&s, 12, y, rows[i].name, C_BLACK, 0);
-		snprintf(line, sizeof line, "%ld K", rows[i].kb);
-		gfx_text(&s, 150 - gfx_text_width(line, 0), y, line, C_BLACK, 0);
-		Rect bar = { 162, y - 9, ABOUT_W - 12, y + 1 };
-		gfx_frame(&s, bar, C_BLACK);
-		int fill = total > 0 && rows[i].kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * rows[i].kb / total) : 0;
-		if (fill < 1 && rows[i].kb > 0) fill = 1;
-		gfx_fill(&s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+	AboutLine now[ABOUT_LINES];
+	int full = about_nlines < 0;
+	if (full) {
+		gfx_fill(&s, rect_make(0, 0, ABOUT_W, ABOUT_H), C_WHITE);
+		struct utsname u;
+		uname(&u);
+		char cpu[48], line[96];
+		cpu_name(cpu, sizeof cpu);
+		about_total = meminfo_kb("MemTotal");
+		about_emblem(&s, 12, 10);
+		gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
+		gfx_text(&s, ABOUT_W - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
+		snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
+		gfx_text(&s, 90, 37, line, C_BLACK, 0);
+		snprintf(line, sizeof line, "Built-in Memory: %ld K", about_total);
+		gfx_text(&s, 90, 56, line, C_BLACK, 0);
+		gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
 	}
-	/* polling cost of Mac windows, the main CPU cost of the desktop */
-	for (int i = 0; i < wm_nwins; i++) {
-		Win *w = wm_wins[i];
-		if (!(w->flags & DESK_WF_POLL) || !w->polls || y >= ABOUT_H - 4)
-			continue;
-		snprintf(line, sizeof line, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
-		gfx_text(&s, 12, y + 4, line, C_GRAY5, 0);
-		y += 14;
+	int n = about_lines(now);
+	/* Lines that moved, came or went, or a row whose note came or went:
+	 * draw everything below the rule. */
+	int moved = !full && n != about_nlines;
+	for (int i = 1; i < n && !moved; i++)
+		moved = now[i].kind != about_line[i].kind || now[i].y != about_line[i].y ||
+			now[i].next != about_line[i].next;
+	if (moved) gfx_fill(&s, (Rect){ 0, 86, ABOUT_W, ABOUT_H }, C_WHITE);
+	Rect dirty = { 0, 0, 0, 0 };
+	int any = 0;
+	for (int i = 0; i < n; i++) {
+		if (!full && !moved && !strcmp(now[i].key, about_line[i].key)) continue;
+		about_line_draw(&s, &now[i]);
+		Rect r = about_line_rect(&now[i]);
+		dirty = any ? rect_union(dirty, r) : r;
+		any = 1;
 	}
-	wm_damage(about_win, rect_make(0, 0, ABOUT_W, ABOUT_H));
+	memcpy(about_line, now, n * sizeof now[0]);
+	about_nlines = n;
+	if (full) wm_damage(about_win, rect_make(0, 0, ABOUT_W, ABOUT_H));
+	else if (moved) wm_damage(about_win, (Rect){ 0, about_line_rect(&now[0]).y0, ABOUT_W, ABOUT_H });
+	else if (any) wm_damage(about_win, dirty);
+}
+
+/* When About is next due, from NOW. Nothing while the screen is off: the
+ * first refresh after it comes back on is due at once. */
+static int about_timeout(uint32_t now, int timeout)
+{
+	if (!about_win || wm_energy_level() == 2) return timeout;
+	/* brought to the front by a click while due in 6 s: refresh now */
+	if (wm_front() == about_win && (int)(about_next - now) > ABOUT_FRONT_MS)
+		about_next = now;
+	int t = (int)(about_next - now);
+	if (t < 0) t = 0;
+	return timeout < 0 || t < timeout ? t : timeout;
+}
+
+static void about_tick(uint32_t now)
+{
+	if (!about_win || wm_energy_level() == 2 || (int)(now - about_next) < 0) return;
+	about_draw();
+	about_next = now + (wm_front() == about_win ? ABOUT_FRONT_MS : ABOUT_BACK_MS);
 }
 
 static void about_open(void)
 {
 	if (about_win) {
 		wm_select(about_win);
+		about_next = now_ms();	/* in front now: the figures of now */
 		return;
 	}
 	uint8_t *buf = calloc(ABOUT_W, ABOUT_H);
@@ -3381,8 +3825,9 @@ static void about_open(void)
 		free(buf);
 		return;
 	}
+	about_nlines = -1;
 	about_draw();
-	about_next = now_ms() + 2000;
+	about_next = now_ms() + ABOUT_FRONT_MS;
 }
 
 /* The Macs among the windows: raw-input windows are macbox's (one per Mac).
@@ -3489,6 +3934,7 @@ static int set_clock(time_t when)
 {
 	struct timeval tv = {when, 0};
 	if (settimeofday(&tv, NULL)) return -1;
+	wm_clock_set();	/* the menu bar's next minute moved */
 	int fd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
 	if (fd < 0) fd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
 	if (fd >= 0) {
@@ -3726,6 +4172,9 @@ void plat_energy(int level)
 /* Apply what the server owns, then tell every client to repaint. */
 static void prefs_changed(unsigned groups)
 {
+	/* About: its colours may have changed; draw it whole now */
+	about_nlines = -1;
+	about_next = now_ms();
 	if (groups & DESK_PREFS_KEYBOARD) {
 		int delay = prefs_delay_ms[desk_prefs.v[P_REPEAT_DELAY]];
 		unsigned rep[2] = {delay ? delay : 250, prefs_repeat_ms[desk_prefs.v[P_REPEAT_RATE]]};
@@ -3744,6 +4193,8 @@ static void prefs_changed(unsigned groups)
 		if (tz) setenv("TZ", tz, 1);
 		else unsetenv("TZ");
 		tzset();
+		/* wm_prefs_changed read the clock under the old zone: again */
+		wm_clock_set();
 	}
 	struct desk_prefs p = desk_prefs;
 	p.changed = groups;
@@ -3927,6 +4378,16 @@ static void preload_tick(uint32_t now)
 	if (pid > 0) preload.child = pid;
 }
 
+/* preload_tick's next turn, which the loop used to reach through the
+ * menu-bar clock's wakeup each second. */
+static int preload_timeout(uint32_t now, int timeout)
+{
+	if (preload.child || preload.next >= preload.count || users.page) return timeout;
+	int t = (int)(preload.idle - now);
+	if (t < 0) t = 0;
+	return timeout < 0 || t < timeout ? t : timeout;
+}
+
 static void dump_stats(void)
 {
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
@@ -3987,11 +4448,56 @@ static void shutdown_screen(void)
 	plat_present(full);
 }
 
+/* The handler sets a flag and writes a byte here, so a signal that comes
+ * while desk is busy outside poll() still ends the next poll at once. The
+ * loop can sleep up to a minute on a quiet desktop, so without this a
+ * child's exit or a SIGTERM could wait that long. */
+static int signal_pipe[2] = { -1, -1 };
+
 static void on_signal(int sig)
 {
+	int saved = errno;
 	if (sig == SIGUSR1) dump_flag = 1;
 	else if (sig == SIGCHLD) child_flag = 1;
 	else quit_flag = 1;
+	if (signal_pipe[1] >= 0) (void)!write(signal_pipe[1], "", 1);
+	errno = saved;
+}
+
+static void signal_pipe_drain(void)
+{
+	char buf[64];
+	while (read(signal_pipe[0], buf, sizeof buf) > 0)
+		;
+}
+
+/* A timer on the wall clock that the kernel cancels when the clock is set
+ * (Date & Time, set-clock's NTP step at boot, anything calling
+ * settimeofday): the menu-bar clock then reads the time again at once,
+ * instead of at the minute it worked out from the old time. */
+#ifndef TFD_TIMER_CANCEL_ON_SET
+#define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+#endif
+static int clock_step_fd = -1;
+
+static void clock_step_arm(void)
+{
+	struct timespec wall;
+	if (clock_step_fd < 0 || clock_gettime(CLOCK_REALTIME, &wall)) return;
+	struct itimerspec its = { .it_value = { wall.tv_sec + 365L * 86400, 0 } };
+	if (timerfd_settime(clock_step_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, NULL)) {
+		close(clock_step_fd);
+		clock_step_fd = -1;
+	}
+}
+
+static void clock_step_service(void)
+{
+	uint64_t ticks;
+	if (read(clock_step_fd, &ticks, sizeof ticks) < 0 && errno == EAGAIN) return;
+	/* ECANCELED: the clock was set; a value: a year went by. Either way. */
+	wm_clock_set();
+	clock_step_arm();
 }
 
 int desk_server_main(int argc, char **argv)
@@ -4064,6 +4570,9 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
 	sigaction(SIGUSR1, &sa, NULL);
+	if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK)) signal_pipe[0] = signal_pipe[1] = -1;
+	clock_step_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+	clock_step_arm();
 	sigaction(SIGCHLD, &sa, NULL);
 	child_flag = 1; /* reap clients that exited during a desktop exec */
 	signal(SIGPIPE, SIG_IGN);
@@ -4119,13 +4628,17 @@ int desk_server_main(int argc, char **argv)
 	int welcome = getenv("DESK_WELCOME") != NULL;
 	unsetenv("DESK_WELCOME");
 	if (welcome && !first) wm_welcome(sess_name);
-	if ((boot || welcome) && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	int bluebox_start = session && sess_uid && !first && !login && boot != 2 && bluebox_at_login();
+	if ((boot || welcome || bluebox_start) && !first)
+		wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
 	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", first ? "none (first password)" : sock_path, rss_kb(getpid()));
-	if (session && !first)
+	if (session && !first) {
 		run_session(session);
+		if (bluebox_start) bluebox_login(now_ms());
+	}
 
 	if (session && sess_uid && !first && access("/etc/macbox/ROM", R_OK) == 0) {
 		FILE *mounts = fopen("/proc/mounts", "re");
@@ -4148,7 +4661,7 @@ int desk_server_main(int argc, char **argv)
 		update_quiet_hint(0);
 		update_input_hint(0);
 		pin_trace_tick(0);
-		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
+		struct pollfd pf[4 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
 		for (int i = 0; i < ninputs; i++)
@@ -4161,19 +4674,23 @@ int desk_server_main(int argc, char **argv)
 			}
 		uint32_t now = now_ms();
 		int timeout = sound_timeout(now, tcp_timeout(now, wm_timeout(now)));
-		if (about_win) {
-			int t = (int)(about_next - now);
-			if (t < 0) t = 0;
-			if (timeout < 0 || t < timeout) timeout = t;
-		}
+		timeout = about_timeout(now, timeout);
+		timeout = preload_timeout(now, timeout);
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
 		timeout = input_hint_timeout(&input_hint, now, input_hold_ms, timeout);
 		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
+		if (bluebox_old_until && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
-		int r = poll(pf, n+1, timeout);
+		pf[n + 1] = (struct pollfd){ signal_pipe[0], POLLIN, 0 };
+		pf[n + 2] = (struct pollfd){ clock_step_fd, POLLIN, 0 };
+		/* a flag set since the last poll: don't sleep on it */
+		if (child_flag || quit_flag || dump_flag) timeout = 0;
+		int r = poll(pf, n + 3, timeout);
+		if (r > 0 && pf[n + 1].revents) signal_pipe_drain();
+		if (r > 0 && pf[n + 2].revents) clock_step_service();
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
@@ -4209,6 +4726,14 @@ int desk_server_main(int argc, char **argv)
 						"SSH stopped. The backup server takes over.";
 					remote_draw();
 				}
+				if (child == bluebox_pid) {
+					bluebox_pid = 0;
+					LOG("bluebox: its supervisor (started at login) exited, status %d%s",
+					    WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status),
+					    WIFEXITED(status) ? "" : " (signal)");
+					wm_bluebox_exited(WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+					                  WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+				}
 				tcp_reaped(child, status);
 				users_reaped(child, status);
 			}
@@ -4238,13 +4763,16 @@ int desk_server_main(int argc, char **argv)
 		wm_tick(now);
 		now = input_checkpoint(pf + 1, &input_checked);
 		users_tick(now);
+		bluebox_login_tick(now);
+		{	/* the login's wait is over: the Bluebox's next window
+			 * (a restart) is shown again, as before the wait */
+			int had;
+			if (wm_bluebox_ended(&had) && had) hide_boot_mac = 0;
+		}
 		preload_tick(now);
 		tcp_tick(now);
 		sound_tick(now);
-		if (about_win && (int)(now - about_next) >= 0) {
-			about_draw();
-			about_next = now + 2000;
-		}
+		about_tick(now);
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Client *c = wm_wins[i]->cl;
