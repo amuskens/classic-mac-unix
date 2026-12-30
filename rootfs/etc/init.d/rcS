@@ -1,4 +1,50 @@
 #!/bin/sh
+# Boot steps (docs/cards-runbook.md, "Boot steps"): /var/log/rcS.log gets
+# a line with the uptime when rcS starts, when each S script starts and
+# ends, and when rcS ends, so a boot that stalls says in which script. The
+# previous boot's log is kept as rcS.log.0. /init has mounted the root
+# read-write (or /var/log on a tmpfs) before init starts rcS; only a root
+# left read-only some other way has no writable /var/log, and then the log
+# is /run/rcS.log for this boot.
+# Only shell builtins write the lines: a fork costs about 100 ms on a
+# IIcx, and this BusyBox runs sync as a separate program (no NOFORK
+# applets), so a sync per script would add more than a second there.
+# Instead the kernel writes dirty data back after 2 s, not 30 s, until rcS
+# ends: a Mac reset during a stalled script still has that script's start
+# line on its disk.
+# (BusyBox's "test -w" is true for root even on a read-only mount, so
+# the test is an append. With "true", not ":": a failed redirection on a
+# special builtin such as ":" ends the shell, and rcS with it.)
+rcs_log=/var/log/rcS.log
+if { true >> $rcs_log; } 2>/dev/null; then
+    [ ! -s $rcs_log ] || mv -f $rcs_log $rcs_log.0
+else
+    rcs_log=/run/rcS.log
+fi
+rcs_note() { # words: one line with the uptime
+    read -r rcs_up rcs_idle < /proc/uptime
+    { echo "$rcs_up $*" >> "$rcs_log"; } 2>/dev/null
+}
+rcs_step() { # script: run it between a start and a done line
+    rcs_note "${1##*/} start"
+    "$1"
+    rcs_rc=$?
+    rcs_note "${1##*/} done $rcs_rc"
+}
+# One cat for both old values: the builtin read takes a byte at a time,
+# and a sysctl file reads as empty past its first byte, so read gets "3"
+# of "3000".
+rcs_vm=/proc/sys/vm
+rcs_expire= rcs_wb=
+set -- $(cat $rcs_vm/dirty_expire_centisecs $rcs_vm/dirty_writeback_centisecs 2>/dev/null)
+case "$#:$1$2" in
+    2:*[!0-9]*) ;;
+    2:?*)
+        rcs_expire=$1 rcs_wb=$2
+        { echo 200 > $rcs_vm/dirty_expire_centisecs; echo 100 > $rcs_vm/dirty_writeback_centisecs; } 2>/dev/null;;
+esac
+set --
+rcs_note "rcS start"
 # The text console in Monaco 9 from the Mac ROM, black on white ("nomacfont"
 # keeps the kernel's font and colours; docs/desktop.md, "Text console").
 case " $(cat /proc/cmdline) " in
@@ -101,9 +147,14 @@ echo "  rcS: starting services"
 # set of services.
 for s in /etc/init.d/S*; do
     case "${s##*/}" in *.*|*~) continue;; esac
-    [ -x "$s" ] && "$s"
+    [ -x "$s" ] && rcs_step "$s"
 done
 if [ -n "$DESK_SPLASH_PAINTED" ] && [ ! -S /run/desk/socket ]; then
     /usr/bin/desk -R
 fi
 echo "  rcS: done"
+rcs_note "rcS done"
+{
+    [ -z "$rcs_expire" ] || echo "$rcs_expire" > $rcs_vm/dirty_expire_centisecs
+    [ -z "$rcs_wb" ] || echo "$rcs_wb" > $rcs_vm/dirty_writeback_centisecs
+} 2>/dev/null
