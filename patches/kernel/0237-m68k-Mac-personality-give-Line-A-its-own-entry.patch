@@ -256,7 +256,7 @@ A-line, about 1-2 % of CPU.
 +	movel	%sp@(MA_SR),%d1		| 0 : CCR : PC high (system byte is 0)
 +	andil	#0xf7000000,%d2		| virtual system byte; IPL kept for n_ipl0
 +	orl	%d2,%d1
-+.Lma5:	movesl	%d1,%a0@-		| also the write-back fixup for .Lma4
++.Lma5:	movesl	%d1,%a0@-
 +.Lma5n:	MF_SYNC
 +	movel	%a0,%usp		| commit; the virtual SR is unchanged
 +	movel	%d0,%sp@(MA_PC)		| (S already set, no trace)

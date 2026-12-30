@@ -13,8 +13,10 @@
  *    virtual interrupt delivery from the kernel when the IPL drops, and
  *    delivery from a SIGALRM handler (the userspace half of the design),
  *    fork inheritance, exec clearing, DISABLE, a CLONE_VM thread that has
- *    not registered, PTRACE_SINGLESTEP over an A-line, and the same A-line
- *    workload on the C and the assembly path with the same results.  Cache instructions
+ *    not registered, PTRACE_SINGLESTEP over an A-line, the same A-line
+ *    workload on the C and the assembly path with the same results, the
+ *    assembly path faster than the C one (so it is really taken), and
+ *    signals arriving during a tight A-line loop.  Cache instructions
  *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
  *    the kernel's BlockMove flush and line/page pushes (M68K_MACOS_F_KFLUSH,
  *    68040, root), and the SIGILL fallbacks for an unusable vector table.
@@ -483,7 +485,74 @@ __asm__(
 "	.globl mac_code_end\n"
 "mac_code_end:\n"
 "	rts\n"
+
+/* aline_sigloop(n): n A-lines in a tight loop with known values in d0-d6
+ * and a0-a5; returns 0 if they are all still there afterwards.  The
+ * vbr[10] handler aline_sig_h changes no register: it skips the trap
+ * word and returns with the frame's CCR. */
+"	.globl aline_sigloop, aline_sigword, aline_sigloop_out\n"
+"	.globl aline_sig_h, aline_sig_h_end\n"
+"aline_sigloop:\n"
+"	movel	%sp@(4),%d0\n"
+"	moveml	%d2-%d7/%a2-%a5,%sp@-\n"
+"	movel	%d0,%d7\n"
+"	movel	#0x10000001,%d0\n"
+"	movel	#0x11000011,%d1\n"
+"	movel	#0x12000012,%d2\n"
+"	movel	#0x13000013,%d3\n"
+"	movel	#0x14000014,%d4\n"
+"	movel	#0x15000015,%d5\n"
+"	movel	#0x16000016,%d6\n"
+"	movel	#0x20000002,%a0\n"
+"	movel	#0x21000021,%a1\n"
+"	movel	#0x22000022,%a2\n"
+"	movel	#0x23000023,%a3\n"
+"	movel	#0x24000024,%a4\n"
+"	movel	#0x25000025,%a5\n"
+"aline_sigword:\n"
+"	.short	0xA9FF\n"
+"	subql	#1,%d7\n"
+"	jne	aline_sigword\n"
+"aline_sigloop_out:\n"
+"	moveq	#1,%d7\n"
+"	cmpil	#0x10000001,%d0\n"
+"	jne	1f\n"
+"	cmpil	#0x11000011,%d1\n"
+"	jne	1f\n"
+"	cmpil	#0x12000012,%d2\n"
+"	jne	1f\n"
+"	cmpil	#0x13000013,%d3\n"
+"	jne	1f\n"
+"	cmpil	#0x14000014,%d4\n"
+"	jne	1f\n"
+"	cmpil	#0x15000015,%d5\n"
+"	jne	1f\n"
+"	cmpil	#0x16000016,%d6\n"
+"	jne	1f\n"
+"	cmpal	#0x20000002,%a0\n"
+"	jne	1f\n"
+"	cmpal	#0x21000021,%a1\n"
+"	jne	1f\n"
+"	cmpal	#0x22000022,%a2\n"
+"	jne	1f\n"
+"	cmpal	#0x23000023,%a3\n"
+"	jne	1f\n"
+"	cmpal	#0x24000024,%a4\n"
+"	jne	1f\n"
+"	cmpal	#0x25000025,%a5\n"
+"	jne	1f\n"
+"	moveq	#0,%d7\n"
+"1:	movel	%d7,%d0\n"
+"	moveml	%sp@+,%d2-%d7/%a2-%a5\n"
+"	rts\n"
+"aline_sig_h:\n"
+"	addql	#2,%sp@(2)\n"			/* past the trap word */
+"	movew	%sp@+,%ccr\n"
+"	rtd	#2\n"				/* drop the format word */
+"aline_sig_h_end:\n"
 );
+long aline_sigloop(long n);
+void aline_sigword(void), aline_sigloop_out(void), aline_sig_h(void), aline_sig_h_end(void);
 
 /* ---------------------------------------------------------------- helpers */
 static int failures;
@@ -2079,6 +2148,146 @@ static void print_aline_run(const char *what, const struct aline_run *r)
 	       r->frames_at, r->sum_sr, r->sum_ccr);
 }
 
+/*
+ * Work pending on the way out of a fast A-line (mac_aline's .Lma_work, or
+ * ret_from_exception on the C path): ITIMER_PROF ticks while a tight
+ * A-line loop runs, so most ticks land in the kernel's A-line code and the
+ * signal is delivered on the way back to the guest.  The handler must see
+ * the loop's registers and, when it interrupts the vbr[10] handler's first
+ * instruction, the A-line's frame on the guest stack.
+ */
+static volatile uint32_t asig_n, asig_at_h, asig_bad;
+
+static void on_aline_sigprof(int sig, siginfo_t *si, void *uc_)
+{
+	static const uint32_t want[14] = {
+		0x10000001, 0x11000011, 0x12000012, 0x13000013, 0x14000014,
+		0x15000015, 0x16000016, 0, 0x20000002, 0x21000021, 0x22000022,
+		0x23000023, 0x24000024, 0x25000025 };
+	ucontext_t *uc = uc_;
+	greg_t *g = uc->uc_mcontext.gregs;
+	uint32_t pc = g[R_PC];
+
+	(void)sig; (void)si;
+	asig_n++;
+	if ((pc >= (uint32_t)aline_sigword && pc <= (uint32_t)aline_sigloop_out) ||
+	    (pc >= (uint32_t)aline_sig_h && pc < (uint32_t)aline_sig_h_end)) {
+		for (int i = 0; i < 14; i++)
+			if (i != 7 && (uint32_t)g[i] != want[i])	/* d0-d6, a0-a5 */
+				asig_bad |= 1;
+	}
+	if (pc == (uint32_t)aline_sig_h) {
+		const uint8_t *sp = (const uint8_t *)g[R_SP];
+		uint16_t sr, fv;
+		uint32_t fpc;
+
+		memcpy(&sr, sp, 2);
+		memcpy(&fpc, sp + 2, 4);
+		memcpy(&fv, sp + 6, 2);
+		asig_at_h++;
+		if ((sr & 0xff00) != (macos_vcpu.sr & 0xf700) ||
+		    fpc != (uint32_t)aline_sigword || fv != 0x0028)
+			asig_bad |= 2;
+	}
+}
+
+/*
+ * The workload above gives the same results on both paths by design, so it
+ * would also pass if every A-line declined from mac_aline to the C path.
+ * There is no counter that tells them apart (adding one would cost every
+ * trap), so compare speeds: how many A-lines run in 8 ticks of ITIMER_PROF
+ * (CPU time, counted by the timer tick, so neither the clocksource nor
+ * time spent in other tasks enters), with and without F_FASTASM,
+ * alternately, best of 3.  A decline costs the C path plus mac_aline's
+ * tests, so a broken assembly path would be slower than the C path, not
+ * faster.
+ */
+static long aline_rate(unsigned long flags)
+{
+	struct itimerval it = { { 0, 1000 }, { 0, 1000 } }, off;
+	long n = 0;
+	uint32_t t0;
+
+	memset(&off, 0, sizeof off);
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, flags) != 0)
+		return -1;
+	asig_n = 0;
+	setitimer(ITIMER_PROF, &it, NULL);
+	while (asig_n == 0)		/* start on a tick */
+		;
+	t0 = asig_n;
+	while (asig_n - t0 < 8) {
+		aline_sigloop(500);
+		n += 500;
+	}
+	setitimer(ITIMER_PROF, &off, NULL);
+	return n;
+}
+
+static void aline_asm_used(void)
+{
+	unsigned long fl = base_flags & ~(M68K_MACOS_F_STATS | M68K_MACOS_F_FASTASM);
+	struct sigaction sa, old;
+	long c = 0, a = 0;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_aline_sigprof;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigaction(SIGPROF, &sa, &old);
+	macos_vcpu.sr = 0x2000;
+	macos_vcpu.pending = 0;
+	vectors[10] = (uint32_t)aline_sig_h;
+	for (int r = 0; r < 3 && a >= 0; r++) {
+		long t = aline_rate(fl);
+
+		if (t > c)
+			c = t;
+		t = aline_rate(fl | M68K_MACOS_F_FASTASM);
+		a = t < 0 ? t : (t > a ? t : a);
+	}
+	sigaction(SIGPROF, &old, NULL);
+	vectors[10] = (uint32_t)aline_rts;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+	if (a < 0) {
+		printf("  (F_FASTASM refused; kernel without 0070, skipped)\n");
+		return;
+	}
+	printf("  A-lines in 8 ticks of CPU time, best of 3: C path %ld, assembly %ld (x%.2f)\n",
+	       c, a, c ? (double)a / c : 0.0);
+	check(a * 4 > c * 5, "F_FASTASM A-lines take the assembly entry (25 % faster than C)");
+}
+
+static void aline_signal_tests(void)
+{
+	struct itimerval it = { { 0, 1000 }, { 0, 1000 } }, off;
+	struct sigaction sa, old;
+	double t0 = now();
+	long bad = 0, loops = 0;
+
+	memset(&off, 0, sizeof off);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_aline_sigprof;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigaction(SIGPROF, &sa, &old);
+	asig_n = asig_at_h = asig_bad = 0;
+	macos_vcpu.sr = 0x2000;
+	macos_vcpu.pending = 0;
+	vectors[10] = (uint32_t)aline_sig_h;
+	setitimer(ITIMER_PROF, &it, NULL);
+	while (asig_n < 20 && now() - t0 < 5) {
+		bad |= aline_sigloop(20000);
+		loops++;
+	}
+	setitimer(ITIMER_PROF, &off, NULL);
+	sigaction(SIGPROF, &old, NULL);
+	vectors[10] = (uint32_t)aline_rts;
+	printf("  SIGPROF during A-lines: %u in %ld x 20000, %u at the vbr[10] handler's entry\n",
+	       asig_n, loops, asig_at_h);
+	check(!bad, "A-line loop: registers intact across signals");
+	check(asig_n >= 5 && !(asig_bad & 1), "signal handler sees the loop's registers");
+	check(!(asig_bad & 2), "signal right after an A-line sees its frame on the guest stack");
+}
+
 /* CLONE_VM thread (process semantics): shares the address space, not the
  * personality, until it registers its own block */
 static struct m68k_macos_vcpu thread_vcpu __attribute__((aligned(4)));
@@ -2290,6 +2499,8 @@ static void tests(void)
 		check(ra || !memcmp(&c, &as, sizeof c),
 		      "same frames, CCR, interrupts and counters on both paths");
 	}
+	aline_asm_used();
+	aline_signal_tests();
 
 	printf("virtual interrupts\n");
 	test_irq_masks();
