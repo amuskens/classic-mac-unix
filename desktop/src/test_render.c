@@ -26,6 +26,7 @@
 #include "rom_note.h"
 #include "launch_progress.h"
 #include "power_screen.h"
+#include "about_mem.h"
 
 static int preferences = -1;
 int settings_directory(void) { return dup(preferences); }
@@ -2777,6 +2778,254 @@ static void test_private_update(void)
  * full-screen private panel it covers everything, with no pattern. */
 static int power_restart, power_step;
 static void power_test_panel(Surface *s) { power_draw(s, power_restart, power_step); }
+/* About This Computer's memory rows (about_mem.c): the Bluebox and app
+ * Macs with their resident memory, RAM size and swapped-out part. The
+ * window is drawn as server.c's about_draw does, header and all. */
+static void about_shot(const char *dir, const char *name, const uint8_t *pix, int w, int h)
+{
+	char path[512];
+	snprintf(path, sizeof path, "%s/%s.ppm", dir, name);
+	FILE *f = fopen(path, "wb");
+	if (!f)
+		return;
+	fprintf(f, "P6\n%d %d\n255\n", w, h);
+	for (int i = 0; i < w * h; i++)
+		fwrite(desk_palette[pix[i]], 3, 1, f);
+	fclose(f);
+	printf("wrote %s\n", path);
+}
+
+static int about_count(const uint8_t *pix, int w, int y0, int y1, int x0, int x1, int c)
+{
+	int n = 0;
+	for (int y = y0; y < y1; y++)
+		for (int x = x0; x < x1; x++)
+			n += pix[y * w + x] == c;
+	return n;
+}
+
+static int about_window(uint8_t *pix, const AboutRow *rows, int n)
+{
+	enum { AW = 380, AH = 240 };
+	Surface s;
+	surface_init(&s, pix, AW, AH, AW);
+	gfx_fill(&s, rect_make(0, 0, AW, AH), C_WHITE);
+	about_emblem(&s, 12, 10);
+	gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
+	gfx_text(&s, AW - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
+	gfx_text(&s, 90, 37, "Linux 6.12.0, 68030", C_BLACK, 0);
+	gfx_text(&s, 90, 56, "Built-in Memory: 15864 K", C_BLACK, 0);
+	gfx_text(&s, 90, 72, "Available: 7412 K", C_BLACK, 0);
+	gfx_hline(&s, 8, AW - 8, 84, C_GRAY3);
+	return about_rows_draw(&s, rows, n, 15864, 100, AW, AH - 8);
+}
+
+/* A fake /proc for about_bluebox_mac: pid, ppid, command line */
+static struct { pid_t pid, ppid; const char *cmd; size_t len; int reads; } fake_proc[8];
+static int fake_n, fake_reads;
+#define FAKE(p, pp, c) (fake_proc[fake_n++] = (typeof(fake_proc[0])){ p, pp, c, sizeof c - 1, 0 })
+static int fake_read(pid_t pid, const char *what, char *buf, size_t len)
+{
+	fake_reads++;
+	for (int i = 0; i < fake_n; i++) {
+		if (fake_proc[i].pid != pid)
+			continue;
+		if (!strcmp(what, "stat"))
+			return snprintf(buf, len, "%d (x) S %d 1 1 0", (int)pid, (int)fake_proc[i].ppid);
+		size_t n = fake_proc[i].len < len - 1 ? fake_proc[i].len : len - 1;
+		memcpy(buf, fake_proc[i].cmd, n);
+		buf[n] = 0;
+		return (int)n;
+	}
+	return -1;
+}
+
+static void about_test_bluebox(void)
+{
+	static const char mac[] = "/usr/bin/macbox\0--config\0/etc/macbox/prefs\0--ramsize\0004\0";
+	static const char ns[] = "macbox-ns\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char init[] = "macbox-init\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char pty[] = "macbox-pty\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char other[] = "/bin/sh\0-c\0true\0";
+	pid_t m = 0;
+	/* with namespaces, as on the IIcx: the outer is renamed; a shell and
+	 * the Mac's pty helper got pids in between */
+	fake_n = 0;
+	FAKE(300, 290, ns);
+	FAKE(301, 1, other);
+	FAKE(303, 300, init);
+	FAKE(305, 1, mac);	/* a macbox, not under this init (an app Mac) */
+	FAKE(306, 303, mac);
+	FAKE(307, 306, pty);
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 306,
+	      "the Bluebox's Mac is found under macbox-ns and macbox-init (%d)", (int)m);
+	fake_reads = 0;
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 306 && fake_reads <= 6,
+	      "a found Mac is kept (%d reads)", fake_reads);
+	/* the Mac not forked yet: the Bluebox runs, its Mac is unknown */
+	fake_n = 0;
+	FAKE(300, 290, ns);
+	FAKE(303, 300, init);
+	FAKE(304, 303, pty);
+	m = 0;
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 0,
+	      "no Mac yet: running, but no process (not the pty helper's)");
+	/* without namespaces the outer is the Mac, its pty helper is not */
+	fake_n = 0;
+	FAKE(400, 290, mac);
+	FAKE(401, 400, pty);
+	CHECK(about_bluebox_mac(400, fake_read, &m) == 1 && m == 400, "without namespaces the outer is the Mac");
+	/* a stale pid file: the pid is another program now */
+	fake_n = 0;
+	FAKE(300, 1, other);
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 0 && m == 0, "a stale macbox.pid is no Bluebox");
+	CHECK(about_bluebox_mac(999, fake_read, &m) == 0, "a gone macbox.pid is no Bluebox");
+}
+
+static void test_about_memory(const char *dir)
+{
+	/* /proc/PID/status, as Linux 6 writes it */
+	const char *st = "Name:\tmacbox\nVmPeak:\t   9000 kB\nVmRSS:\t    3120 kB\n"
+			 "RssAnon:\t    2900 kB\nVmSwap:\t     612 kB\n";
+	CHECK(about_status_kb(st, "VmRSS") == 3120, "VmRSS read from status");
+	CHECK(about_status_kb(st, "VmSwap") == 612, "VmSwap read from status");
+	CHECK(about_status_kb(st, "VmRSSx") == -1 && about_status_kb("", "VmRSS") == -1,
+	      "a missing status key is unknown, not a prefix match");
+	/* macbox's command line, NUL-separated (macbox-start, macbox-app) */
+	static const char c1[] = "/usr/bin/macbox\0--config\0/etc/macbox/prefs\0--user\0mac\0--ramsize\0004\0";
+	static const char c2[] = "macbox\0--ramsize=8\0";
+	static const char c3[] = "/usr/bin/macbox\0--ramsize\0004194304\0";
+	static const char c4[] = "/usr/bin/macbox\0--ramsize\0";
+	static const char c5[] = "/usr/bin/macbox\0--ramsize\0004";	/* cut: no final NUL */
+	static const char c6[] = "/usr/bin/macbox\0--ramsize\0004\0--ramsize\0002\0";
+	CHECK(about_ramsize_mb(c1, sizeof c1 - 1) == 4, "--ramsize 4 is a 4 MB Mac");
+	CHECK(about_ramsize_mb(c2, sizeof c2 - 1) == 8, "--ramsize=8 is an 8 MB Mac");
+	CHECK(about_ramsize_mb(c3, sizeof c3 - 1) == 4, "--ramsize in bytes, as macbox reads it");
+	CHECK(about_ramsize_mb(c4, sizeof c4 - 1) == 0, "--ramsize without a value is unknown");
+	CHECK(about_ramsize_mb(c5, sizeof c5 - 1) == 0, "a cut-off last argument is not read");
+	CHECK(about_ramsize_mb(c6, sizeof c6 - 1) == 2, "the last --ramsize wins, as in macbox");
+	/* macbox-start passes no --ramsize when the prefs' size fits: the
+	 * --config file's "ramsize" (bytes or MB), else macbox's 8 MB */
+	static const char c7[] = "/usr/bin/macbox\0--config\0/etc/macbox/prefs\0--user\0mac\0";
+	const char *conf = about_cmdline_value(c7, sizeof c7 - 1, "--config");
+	CHECK(conf && !strcmp(conf, "/etc/macbox/prefs") && about_ramsize_mb(c7, sizeof c7 - 1) == 0,
+	      "--config found, no --ramsize");
+	CHECK(about_prefs_ramsize_mb("rom /etc/macbox/ROM\n# ramsize 2\nramsize 32\nramsize 4\n") == 32,
+	      "the first ramsize line of the prefs, comments skipped");
+	CHECK(about_prefs_ramsize_mb("ramsize\t16777216\n") == 16, "ramsize in bytes in the prefs");
+	CHECK(about_prefs_ramsize_mb("rom ROM\nramsizex 4\n") == 8, "no ramsize: macbox's default 8 MB");
+	CHECK(about_config_ok("/etc/macbox/prefs") && about_config_ok("/etc/macbox/instances/second"),
+	      "macbox's own config files are read");
+	CHECK(!about_config_ok("/etc/shadow") && !about_config_ok("/etc/macbox/../shadow") &&
+	      !about_config_ok("/etc/macbox/./x") && !about_config_ok("/home/mac/prefs") &&
+	      !about_config_ok("/etc/macboxes/prefs"), "no file outside /etc/macbox is read for a Mac");
+	CHECK(about_is_macbox(c1, sizeof c1 - 1) && about_is_macbox(c2, sizeof c2 - 1),
+	      "macbox's command line is recognised");
+	static const char sh[] = "/bin/sh\0/usr/sbin/macbox-supervise\0";
+	static const char lm[] = "/usr/bin/macboxer\0";
+	CHECK(!about_is_macbox(sh, sizeof sh - 1) && !about_is_macbox(lm, sizeof lm - 1) &&
+	      !about_is_macbox("macbox", 6), "other programs are not macbox");
+	static const char ns[] = "macbox-ns\0\0\0\0\0\0\0\0";
+	CHECK(!about_is_macbox(ns, sizeof ns - 1) && about_cmdline_is(ns, sizeof ns - 1, "macbox-ns"),
+	      "the renamed outer macbox is macbox-ns, not the Mac");
+	about_test_bluebox();
+	CHECK(about_stat_ppid("412 (macbox) S 411 412 300 0") == 411, "ppid from stat");
+	CHECK(about_stat_ppid("412 (a) (b) R 7 1 1") == 7, "ppid after a comm with ')'");
+	CHECK(about_stat_ppid("412 (macbox") == 0, "a cut stat line has no ppid");
+
+	AboutRow rows[] = {
+		{ "Desktop", 1840, 0, ABOUT_NOT_MAC, 0, 0 },
+		{ "Bluebox", 3120, 612, ABOUT_BLUEBOX, 4, 0 },
+		{ "SimpleText", 1460, 0, ABOUT_APP_MAC, 2, 0 },
+		{ "Finder", 412, 0, ABOUT_NOT_MAC, 0, 0 },
+		{ "Clock", 96, 0, ABOUT_NOT_MAC, 0, 0 },
+		{ "Index", 208, 0, ABOUT_NOT_MAC, 0, 0 },
+	};
+	char note[96];
+	about_mac_note(&rows[1], note, sizeof note);
+	CHECK(!strcmp(note, "Mac OS with 4 MB RAM, 612 K swapped out"), "Bluebox note: \"%s\"", note);
+	about_mac_note(&rows[2], note, sizeof note);
+	CHECK(!strcmp(note, "App Mac with 2 MB RAM"), "app Mac note: \"%s\"", note);
+	about_mac_note(&rows[3], note, sizeof note);
+	CHECK(!*note, "no note under a program that is not a Mac");
+	AboutRow boot = { "Bluebox", 1210, 0, ABOUT_BLUEBOX, 4, 1 };
+	about_mac_note(&boot, note, sizeof note);
+	CHECK(!strcmp(note, "Starting: Mac OS with 4 MB RAM"), "starting note: \"%s\"", note);
+
+	enum { AW = 380, AH = 240 };
+	static uint8_t pix[AW * AH];
+	int y = about_window(pix, rows, 6);
+	about_shot(dir, "13-about-bluebox-memory", pix, AW, AH);
+	CHECK(y <= AH - 8 + 16, "the rows end inside the window (%d)", y);
+	/* the Bluebox's bar (second row, baseline 116): 3120 of 15864 K of a
+	 * 204-pixel bar is 40 pixels a line */
+	int filled = about_count(pix, AW, 116 - 8, 116, 163, AW - 13, C_BAR);
+	CHECK(filled >= 8 * 38 && filled <= 8 * 42, "the Bluebox's bar is its share of memory (%d)", filled);
+	/* its gray note right under it, before the next row */
+	CHECK(about_count(pix, AW, 120, 131, 24, 300, C_GRAY5) > 50, "the Bluebox's note is drawn under it");
+	/* the Desktop row has no note: the Bluebox row comes 16 pixels later */
+	CHECK(about_count(pix, AW, 102, 106, 12, 150, C_GRAY5) == 0, "no note under the Desktop row");
+	/* every program got its row: the last one (Index) is drawn */
+	CHECK(y > 100 + 5 * 16 + 2 * 13, "all six rows and two notes fit (%d)", y);
+
+	/* the Bluebox booting: its row says so and counts what it holds */
+	AboutRow booting[] = { rows[0], boot, rows[3] };
+	static uint8_t pix2[AW * AH];
+	about_window(pix2, booting, 3);
+	about_shot(dir, "13-about-bluebox-starting", pix2, AW, AH);
+	filled = about_count(pix2, AW, 116 - 8, 116, 163, AW - 13, C_BAR);
+	CHECK(filled > 0, "a starting Bluebox's memory is shown (%d)", filled);
+	boot.kb = boot.swap_kb = -1;
+	booting[1] = boot;
+	about_window(pix2, booting, 3);
+	CHECK(about_count(pix2, AW, 116 - 8, 116, 163, AW - 13, C_BAR) == 0,
+	      "an unknown size draws an empty bar, not a full one");
+	/* about_draw redraws a row only when its about_row_key changed (#243's
+	 * incremental refresh): a change in any one figure a row shows, and
+	 * nothing else, has to change the key, and the row drawn again has to
+	 * differ only inside its own lines */
+	{
+		AboutRow was = rows[1];
+		char k0[160], k1[160];
+		about_row_key(&was, k0, sizeof k0);
+		AboutRow same = was;
+		about_row_key(&same, k1, sizeof k1);
+		CHECK(!strcmp(k0, k1), "an unchanged row keeps its key");
+		AboutRow ch[4] = { was, was, was, was };
+		ch[0].swap_kb = 700;	/* only what is swapped out */
+		ch[1].mac_mb = 8;	/* only the RAM size */
+		ch[2].starting = 1;	/* only "Starting" */
+		ch[3].kb = 3121;	/* only the resident figure */
+		static const char *what[] = { "swapped-out", "RAM size", "Starting", "resident" };
+		for (int i = 0; i < 4; i++) {
+			about_row_key(&ch[i], k1, sizeof k1);
+			CHECK(strcmp(k0, k1), "a change in only the %s figure changes the row's key", what[i]);
+		}
+		static uint8_t a[AW * AH], b[AW * AH];
+		Surface sa, sb;
+		surface_init(&sa, a, AW, AH, AW);
+		surface_init(&sb, b, AW, AH, AW);
+		gfx_fill(&sa, (Rect){ 0, 0, AW, AH }, C_WHITE);
+		gfx_fill(&sb, (Rect){ 0, 0, AW, AH }, C_WHITE);
+		int na = about_row_draw(&sa, &was, 15864, 116, AW, AH - 8);
+		int nb = about_row_draw(&sb, &ch[0], 15864, 116, AW, AH - 8);
+		CHECK(na == 116 + 29 && nb == na && about_row_next(&was, 116, AH - 8) == na,
+		      "a Mac's row with its note is 29 pixels (%d, %d)", na, nb);
+		CHECK(about_row_next(&rows[0], 100, AH - 8) == 116, "a row without a note is 16 pixels");
+		int in = 0, out = 0;
+		for (int y = 0; y < AH; y++)
+			for (int x = 0; x < AW; x++)
+				if (a[y * AW + x] != b[y * AW + x])
+					*(y >= 116 - 11 && y < na - 11 ? &in : &out) += 1;
+		CHECK(in > 0 && out == 0, "only the swapped-out figure changed: the row's note "
+		      "differs (%d pixels), nothing outside it (%d)", in, out);
+	}
+	/* a row bigger than the total (shared pages) stays inside its bar */
+	AboutRow huge = { "Bluebox", 40000, 0, ABOUT_BLUEBOX, 32, 0 };
+	about_window(pix2, &huge, 1);
+	CHECK(pix2[(100 - 4) * AW + AW - 12 - 1] == C_BLACK, "a full bar keeps its right frame");
+}
+
 static void test_power_screen(const char *dir)
 {
 	int bits = gfx_screen_bits;
@@ -2988,6 +3237,7 @@ int main(int argc, char **argv)
 	}
 	test_private_update();
 	test_power_screen(dir);
+	test_about_memory(dir);
 	test_force_quit(dir, &t);
 	test_paged_menu(dir, &t);
 	WmMotion batch = {0};

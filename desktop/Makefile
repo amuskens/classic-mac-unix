@@ -13,7 +13,7 @@ OBJ     ?= obj
 OUT     ?= .
 CFLAGS   = $(CPUFLAGS) $(OPT) -Wall -Wno-sign-compare -fno-delete-null-pointer-checks
 LDFLAGS  = $(CPUFLAGS) -static -pthread
-SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c launch_send.c
+SRCS     = main.c prefs.c printconf.c panels.c controls.c snapshots.c netmount.c afp.c boxsettings.c dockprefs.c mission.c terminal.c patterns.c finder.c finder_ops.c finder_types.c finder_files.c finder_resources.c finder_hfs.c findindex.c deskindex.c tcpip.c server.c startup.c clients.c clip.c route.c filedialog.c grants.c appreg.c launch_send.c about_mem.c
 SRCS    += alert.c
 SRCS    += startup_disk.c startup_device.c startup_media.c consolefont.c screenmode.c
 # Preview and the picture decoders it shares with Quick Look (docs/preview.md)
@@ -279,9 +279,9 @@ $(OBJ)/test_printconf: src/test_printconf.c src/printconf.c src/printconf.h
 $(OBJ)/test_direct: src/test_direct.c ../macbox/basilisk/direct_swap.h
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -o $@ src/test_direct.c
-$(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c $(HDRS)
+$(OBJ)/test_render: src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c src/about_mem.c $(HDRS)
 	@mkdir -p $(OBJ)
-	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c
+	$(HOSTCC) -O2 -Wall -o $@ src/test_render.c src/dockprefs.c src/mission.c src/panels.c src/prefs.c src/printconf.c src/wm.c src/controls.c src/gfx.c src/startup.c src/about_mem.c
 $(OBJ)/test_race: src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c $(HDRS)
 	@mkdir -p $(OBJ)
 	$(HOSTCC) -O2 -Wall -pthread -o $@ src/test_race.c src/wm.c src/panels.c src/prefs.c src/printconf.c src/controls.c src/gfx.c src/startup.c
