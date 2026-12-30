@@ -1,5 +1,6 @@
 """Simulate DaynaPort SG_IO in a disposable QEMU guest with a real TAP."""
 from pathlib import Path
+import argparse
 import subprocess
 import sys
 import time
@@ -7,15 +8,21 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appmacs"))
 from deskqemu import Desk
 
-out = Path("out/bluescsi-test")
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("--kernel", default="out/vmlinux")
+ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
+ap.add_argument("--disk", default="images/system753.dsk")
+ap.add_argument("--out", type=Path, default=Path("out/bluescsi-test"))
+a = ap.parse_args()
+out = a.out
 out.mkdir(parents=True, exist_ok=True)
 mock = out / "wifi-mock"
-subprocess.run(["docker", "run", "--rm", "-v", f"{Path.cwd()}:/src", "-w", "/src",
+subprocess.run(["docker", "run", "--rm", "-v", f"{Path.cwd()}:/src:ro", "-v", f"{out.resolve()}:/out", "-w", "/src",
                 "apple-linux-build", "m68k-linux-gnu-gcc", "-m68030", "-Os", "-static", "-Wall",
-                "tools/nettest/bluescsi-mock.c", "-o", str(mock)], check=True)
-disk = "images/system753.dsk"
+                "tools/nettest/bluescsi-mock.c", "-o", "/out/wifi-mock"], check=True)
+disk = a.disk
 d = Desk(str(out), [disk, disk], hfs=disk, geometry="800x600x24",
-         downloads=[mock], append="desktop rootshell")
+         downloads=[mock], append="desktop rootshell", kernel=a.kernel, initrd=a.initrd)
 
 
 def check(msg, ok):
