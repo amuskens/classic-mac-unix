@@ -233,6 +233,19 @@ summary() {
         echo "  (no record yet)"
     fi
 
+    section "Boot steps (/var/log/rcS.log: uptime in s, script, start or done and its exit status)"
+    if [ -r $R/var/log/rcS.log ] || [ -r $R/var/log/rcS.log.0 ]; then
+        for f in $R/var/log/rcS.log.0 $R/var/log/rcS.log; do
+            [ -r "$f" ] || continue
+            echo "  ${f##*/}:"
+            sed 's/^/    /' "$f"
+        done
+        echo "  A log that ends with a 'start' line: that boot stopped, or the Mac"
+        echo "  was reset, in that script. rcS.log.0 is the boot before."
+    else
+        echo "  (no record yet)"
+    fi
+
     section "NuBus and PDS cards"
     if command -v nubus-report > /dev/null 2>&1; then
         NUBUS_REPORT_ROOT=$R NUBUS_REPORT_DMESG=$tmp/boot nubus-report 2>&1 | sed 's/^/  /'
