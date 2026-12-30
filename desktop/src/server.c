@@ -69,6 +69,7 @@
 #include "mac_priority.h"
 #include "rom_note.h"
 #include "pin.h"
+#include "about_mem.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -110,6 +111,7 @@ typedef struct Client {
 	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
 	int named;		/* its DESK_HELLO came: the name stays */
 	uint32_t file_refused;	/* its file dialog requests that were refused, for the log */
+	int ram_mb;		/* a Mac's RAM (--ramsize) for About: 0 not read, -1 none */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -3311,6 +3313,118 @@ static void cpu_name(char *out, size_t len)
 	fclose(f);
 }
 
+/* /proc/PID/WHAT into BUF (NUL-terminated), at most LEN - 1 bytes;
+ * the length read, -1 on failure. */
+static int read_proc(pid_t pid, const char *what, char *buf, size_t len)
+{
+	char path[64];
+	snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, what);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	ssize_t got = 0, r;
+	while (got < (ssize_t)len - 1 && (r = read(fd, buf + got, len - 1 - got)) != 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		got += r;
+	}
+	close(fd);
+	buf[got] = 0;
+	return got ? (int)got : -1;
+}
+
+/* A program's memory for About: resident and swapped out (about_mem.h). */
+static void about_proc_mem(pid_t pid, AboutRow *r)
+{
+	char st[2048];
+	r->kb = r->swap_kb = -1;
+	if (read_proc(pid, "status", st, sizeof st) > 0) {
+		r->kb = about_status_kb(st, "VmRSS");
+		r->swap_kb = about_status_kb(st, "VmSwap");
+	}
+}
+
+/* A Mac's RAM in MB from macbox's command line: --ramsize, else the
+ * "ramsize" of its --config file (about_mem.h); 0 unknown. */
+static int mac_ram_mb(const char *cmd, int len)
+{
+	int mb = about_ramsize_mb(cmd, len);
+	const char *conf = mb ? NULL : about_cmdline_value(cmd, len, "--config");
+	if (conf && about_config_ok(conf)) {
+		char text[4096];
+		int fd = open(conf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		struct stat st;
+		if (fd >= 0) {
+			ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid ? read(fd, text, sizeof text - 1) : -1;
+			close(fd);
+			if (n >= 0) {
+				text[n] = 0;
+				mb = about_prefs_ramsize_mb(text);
+			}
+		}
+	}
+	return mb;
+}
+
+/* The client runs the Bluebox: its Mac window has no close box (as
+ * CMD_MACOS finds it; macbox-run's Macs have one). */
+static int client_is_bluebox(const Client *c)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl == c && (wm_wins[i]->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) ==
+						   (DESK_WF_RAW | DESK_WF_NOCLOSE))
+			return 1;
+	return 0;
+}
+
+/* The Bluebox's Mac process under macbox-supervise, connected or not:
+ * macbox.pid (root's file) is the outer macbox, and about_bluebox_mac
+ * walks down to the Mac (through "macbox-ns" and "macbox-init" when it
+ * has namespaces). Returns 0 when no Bluebox runs; *MAC is 0 while its Mac
+ * process is not found yet. The pid found is kept between refreshes. */
+#define BLUEBOX_PID_FILE "/run/macbox/macbox.pid"
+static int bluebox_proc(pid_t *mac)
+{
+	static pid_t kept_outer, kept_mac;
+	FILE *f = fopen(BLUEBOX_PID_FILE, "re");
+	long outer = 0;
+	*mac = 0;
+	if (!f)
+		return 0;
+	if (fscanf(f, "%ld", &outer) != 1 || outer <= 1 || outer > INT_MAX - ABOUT_CHILD_PIDS - 1)
+		outer = 0;
+	fclose(f);
+	if (outer != kept_outer)
+		kept_mac = 0;
+	kept_outer = (pid_t)outer;
+	if (!outer || !about_bluebox_mac(kept_outer, read_proc, &kept_mac))
+		return 0;
+	*mac = kept_mac;
+	return 1;
+}
+
+/* The Bluebox before it has a window (a 68030 boots it for a minute or
+ * more, and macbox-supervise restarts it after a crash): its Mac's memory
+ * and RAM size, or "starting" with no figure while the Mac process is not
+ * found. */
+static void bluebox_starting(AboutRow *r, pid_t mac)
+{
+	memset(r, 0, sizeof *r);
+	snprintf(r->name, sizeof r->name, "Bluebox");
+	r->mac = ABOUT_BLUEBOX;
+	r->starting = 1;
+	r->kb = r->swap_kb = -1;
+	if (!mac)
+		return;
+	char buf[2048];
+	int len = read_proc(mac, "cmdline", buf, sizeof buf);
+	r->mac_mb = len > 0 ? mac_ram_mb(buf, len) : 0;
+	about_proc_mem(mac, r);
+}
+
 #define ABOUT_W 380
 #define ABOUT_H 240
 /* About This Computer refreshes its figures while it is open. Drawing it
@@ -3318,18 +3432,22 @@ static void cpu_name(char *out, size_t len)
  * all 380x240 pixels to the screen took about 500 ms of a 16 MHz 68030
  * every 2 s, a quarter of the machine with nothing else happening (out/
  * iicx-ux/measure). The fixed part is drawn once; then each line that can
- * change is kept with the text it showed, and only a line whose text
- * changed is drawn again and sent. When the lines move (a program starts
- * or ends) everything below the rule is drawn again. */
+ * change is kept with everything it showed (for a program's row,
+ * about_row_key: its memory, and for a Mac its RAM size, what is swapped
+ * out and "Starting"), and only a line that changed is drawn again and
+ * sent. When the lines move (a program starts or ends, a note comes or
+ * goes) everything below the rule is drawn again. */
 #define ABOUT_FRONT_MS 2000	/* refresh while About is in front */
 #define ABOUT_BACK_MS 6000	/* and while another window is */
 #define ABOUT_LINES 24
+#define ABOUT_ROWS_BOTTOM (ABOUT_H - 8)
 enum { ABOUT_AVAIL, ABOUT_ROW, ABOUT_POLL };
 typedef struct {
 	int kind, y;		/* y: the text's baseline */
-	long kb;		/* ABOUT_ROW: its memory, for the bar */
-	char text[96];		/* ABOUT_ROW: the name */
-	char key[112];		/* everything the line shows */
+	int next;		/* ABOUT_ROW: the next row's baseline (about_row_next) */
+	AboutRow row;		/* ABOUT_ROW */
+	char text[96];		/* ABOUT_AVAIL, ABOUT_POLL */
+	char key[192];		/* everything the line shows */
 } AboutLine;
 static AboutLine about_line[ABOUT_LINES];
 static int about_nlines = -1;	/* -1: draw the whole window next time */
@@ -3338,26 +3456,71 @@ static long about_total;
 static Rect about_line_rect(const AboutLine *l)
 {
 	if (l->kind == ABOUT_AVAIL) return (Rect){ 90, l->y - 11, ABOUT_W - 4, l->y + 5 };
-	if (l->kind == ABOUT_ROW) return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->y + 5 };
+	if (l->kind == ABOUT_ROW) return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->next - 11 };	/* with its note */
 	return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->y + 3 };	/* poll lines are 14 apart */
 }
 
 static void about_line_draw(Surface *s, const AboutLine *l)
 {
-	char line[32];
 	gfx_fill(s, about_line_rect(l), C_WHITE);
-	if (l->kind != ABOUT_ROW) {
+	if (l->kind == ABOUT_ROW)
+		about_row_draw(s, &l->row, about_total, l->y, ABOUT_W, ABOUT_ROWS_BOTTOM);
+	else
 		gfx_text(s, l->kind == ABOUT_AVAIL ? 90 : 12, l->y, l->text, l->kind == ABOUT_AVAIL ? C_BLACK : C_GRAY5, 0);
-		return;
+}
+
+/* One row per program, as "About This Macintosh" lists applications: the
+ * desktop, then the Macs (so the bottom cuts off other programs first;
+ * four Macs fit), then the rest (about_mem.h says what a Mac's row
+ * counts). Returns how many. */
+static int about_rows(AboutRow *rows)
+{
+	int n = 0, bluebox = 0;
+	pid_t bb_mac;
+	int bb_runs = bluebox_proc(&bb_mac);
+	memset(rows, 0, (MAX_CLIENTS + 2) * sizeof rows[0]);
+	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
+	about_proc_mem(getpid(), &rows[n++]);
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++) {
+			Client *c = clients[i];
+			int mac = c && (c->mac || c->clip.is_mac);
+			if (!c || mac != !pass)
+				continue;
+			AboutRow *r = &rows[n++];
+			snprintf(r->name, sizeof r->name, "%s", c->name);
+			about_proc_mem(c->pid, r);
+			if (!mac)
+				continue;
+			/* the Bluebox: by its window, or (connected, no window
+			 * yet) by its process */
+			int win = client_is_bluebox(c);
+			r->mac = win || (bb_mac && c->pid == bb_mac) ? ABOUT_BLUEBOX : ABOUT_APP_MAC;
+			if (r->mac == ABOUT_BLUEBOX) {
+				snprintf(r->name, sizeof r->name, "Bluebox");
+				r->starting = !win;
+				bluebox = 1;
+			}
+			if (!c->ram_mb) {
+				char cmd[2048];
+				int len = read_proc(c->pid, "cmdline", cmd, sizeof cmd);
+				c->ram_mb = len > 0 ? mac_ram_mb(cmd, len) : 0;
+				if (!c->ram_mb)
+					c->ram_mb = -1;
+			}
+			r->mac_mb = c->ram_mb > 0 ? c->ram_mb : 0;
+		}
+	/* the Bluebox before it connects: macbox-supervise's Mac, which on a
+	 * 68030 boots for a minute or more before its window opens */
+	if (!bluebox && bb_runs) {
+		AboutRow boot;
+		bluebox_starting(&boot, bb_mac);
+		/* after the desktop, with the other Macs */
+		memmove(&rows[2], &rows[1], (n - 1) * sizeof rows[0]);
+		rows[1] = boot;
+		n++;
 	}
-	gfx_text(s, 12, l->y, l->text, C_BLACK, 0);
-	snprintf(line, sizeof line, "%ld K", l->kb);
-	gfx_text(s, 150 - gfx_text_width(line, 0), l->y, line, C_BLACK, 0);
-	Rect bar = { 162, l->y - 9, ABOUT_W - 12, l->y + 1 };
-	gfx_frame(s, bar, C_BLACK);
-	int fill = about_total > 0 && l->kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * l->kb / about_total) : 0;
-	if (fill < 1 && l->kb > 0) fill = 1;
-	gfx_fill(s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+	return n;
 }
 
 /* The lines that can change, as they read now. Returns how many. */
@@ -3365,17 +3528,16 @@ static int about_lines(AboutLine *out)
 {
 	int n = 0;
 	AboutLine *l = &out[n++];
+	memset(out, 0, ABOUT_LINES * sizeof out[0]);
 	l->kind = ABOUT_AVAIL, l->y = 72;
 	snprintf(l->text, sizeof l->text, "Available: %ld K", meminfo_kb("MemAvailable"));
-	/* one row per program, as "About This Macintosh" lists applications */
-	int y = 100;
-	for (int i = -1; i < MAX_CLIENTS && n < ABOUT_LINES && y < ABOUT_H - 8; i++) {
-		if (i >= 0 && !clients[i]) continue;
+	AboutRow rows[MAX_CLIENTS + 2];
+	int nrows = about_rows(rows), y = 100;
+	for (int i = 0; i < nrows && n < ABOUT_LINES && y < ABOUT_ROWS_BOTTOM; i++) {
 		l = &out[n++];
 		l->kind = ABOUT_ROW, l->y = y;
-		snprintf(l->text, sizeof l->text, "%.31s", i < 0 ? "Desktop" : clients[i]->name);
-		l->kb = rss_kb(i < 0 ? getpid() : clients[i]->pid);
-		y += 16;
+		l->row = rows[i];
+		y = l->next = about_row_next(&rows[i], y, ABOUT_ROWS_BOTTOM);
 	}
 	/* polling cost of Mac windows, the main CPU cost of the desktop */
 	for (int i = 0; i < wm_nwins && n < ABOUT_LINES; i++) {
@@ -3387,9 +3549,13 @@ static int about_lines(AboutLine *out)
 		snprintf(l->text, sizeof l->text, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
 		y += 14;
 	}
-	for (int i = 0; i < n; i++)
-		snprintf(out[i].key, sizeof out[i].key, "%d %d %ld %s", out[i].kind, out[i].y,
-		         out[i].kind == ABOUT_ROW ? out[i].kb : 0, out[i].text);
+	for (int i = 0; i < n; i++) {
+		char row[160] = "";
+		if (out[i].kind == ABOUT_ROW)
+			about_row_key(&out[i].row, row, sizeof row);
+		snprintf(out[i].key, sizeof out[i].key, "%d %d %d %s%s", out[i].kind, out[i].y, out[i].next,
+		         row, out[i].kind == ABOUT_ROW ? "" : out[i].text);
+	}
 	return n;
 }
 
@@ -3416,10 +3582,12 @@ static void about_draw(void)
 		gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
 	}
 	int n = about_lines(now);
-	/* Lines that moved, came or went: draw everything below the rule. */
+	/* Lines that moved, came or went, or a row whose note came or went:
+	 * draw everything below the rule. */
 	int moved = !full && n != about_nlines;
 	for (int i = 1; i < n && !moved; i++)
-		moved = now[i].kind != about_line[i].kind || now[i].y != about_line[i].y;
+		moved = now[i].kind != about_line[i].kind || now[i].y != about_line[i].y ||
+			now[i].next != about_line[i].next;
 	if (moved) gfx_fill(&s, (Rect){ 0, 86, ABOUT_W, ABOUT_H }, C_WHITE);
 	Rect dirty = { 0, 0, 0, 0 };
 	int any = 0;
