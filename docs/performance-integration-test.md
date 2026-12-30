@@ -2,7 +2,8 @@
 
 This candidate combines main `6310bbf` with drafts #241 (Wi-Fi quiet
 backoff), #246 (hrtimer tick clock), and #247 (poll/select overhead).
-The Quadra profile remains at 100 Hz. The separate 60 Hz draft #229 is
+#247 was subsequently merged into main as `adbab7a`; the tested binaries
+already contain those changes. The Quadra profile remains at 100 Hz. The separate 60 Hz draft #229 is
 not included, so it does not confound the first comparison. Wi-Fi's
 quiet ramp remains off by default.
 
