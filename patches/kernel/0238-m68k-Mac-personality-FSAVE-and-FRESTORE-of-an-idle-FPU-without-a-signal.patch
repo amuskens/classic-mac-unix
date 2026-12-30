@@ -30,8 +30,8 @@ a 68020/030 without a coprocessor, FSAVE is an F-line trap and the
 flag does nothing.
 
 ---
---- a/arch/m68k/include/uapi/asm/macos.h
-+++ b/arch/m68k/include/uapi/asm/macos.h
+--- a/arch/m68k/include/uapi/asm/macos.h	2026-12-30 03:55:08
++++ b/arch/m68k/include/uapi/asm/macos.h	2026-12-30 03:56:37
 @@ -191,7 +191,12 @@
  					 * by the kernel for just the lines
  					 * or pages named, no signal or
@@ -46,8 +46,8 @@ flag does nothing.
  
  /* virtual SR bits */
  #define M68K_MACOS_SR_T1	0x8000
---- a/arch/m68k/kernel/asm-offsets.c
-+++ b/arch/m68k/kernel/asm-offsets.c
+--- a/arch/m68k/kernel/asm-offsets.c	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/asm-offsets.c	2026-12-30 03:56:37
 @@ -62,6 +62,7 @@
  	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
  	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
@@ -56,12 +56,12 @@ flag does nothing.
  #endif
  	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
  	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
---- a/arch/m68k/kernel/entry.S
-+++ b/arch/m68k/kernel/entry.S
-@@ -131,12 +131,14 @@
- 	| modify any of it; RESTORE_SWITCH_STACK reloads the result.
+--- a/arch/m68k/kernel/entry.S	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/entry.S	2026-12-30 03:56:53
+@@ -133,12 +133,14 @@
+ 	| result.
  	|
- 	| Assembly fast path (M68K_MACOS_F_FASTASM): Line-A, and MOVE SR,-(SP),
+ 	| Assembly fast path (M68K_MACOS_F_FASTASM): MOVE SR,-(SP),
 -	| MOVE (SP)+,SR, ORI/ANDI #imm,SR and MOVE #imm,SR, taken in virtual
 -	| supervisor mode with no virtual interrupt to deliver, are handled
 -	| here with eight scratch registers and no C call.  Same semantics as
@@ -123,18 +123,18 @@ flag does nothing.
  .Lmac_cacr_read:
  	swap	%d0
  	cmpiw	#0x0002,%d0
-@@ -504,6 +536,9 @@
+@@ -469,6 +501,9 @@
  	.long	.Lmf18,.Lmac_c_restore
  	.long	.Lmf19,.Lmac_c_restore
  	.long	.Lmf20,.Lmac_c_restore
 +	.long	.Lmfs1,.Lmac_c_restore
 +	.long	.Lmfs1n,.Lmac_c_restore
 +	.long	.Lmfs2,.Lmac_c_restore
- 	.long	.Lmf6,.Lmac_c_restore
- 	.long	.Lmf7,.Lmac_c_restore
- 	.long	.Lmf8,.Lmac_c_restore
---- a/arch/m68k/kernel/macos.c
-+++ b/arch/m68k/kernel/macos.c
+ 	.long	.Lmf15,.Lmac_c_restore
+ 	.long	.Lmf16,.Lmac_c_restore
+ 	.long	.Lmf17,.Lmac_c_restore
+--- a/arch/m68k/kernel/macos.c	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/macos.c	2026-12-30 03:56:37
 @@ -19,6 +19,8 @@
   *    virtual SR, then deliver a pending virtual interrupt if the IPL
   *    dropped below it.  With M68K_MACOS_F_CACHE also the 68040 CINV/CPUSH
@@ -144,7 +144,7 @@ flag does nothing.
   *  - TRAP #n from the guest code range set with PR_M68K_MACOS_TRAPS: the
   *    virtual exception 32 + n, instead of a system call (TRAP #0, see
   *    mac_syscall in entry.S) or SIGILL/SIGTRAP (TRAP #1..#15).
-@@ -457,6 +459,32 @@
+@@ -458,6 +460,32 @@
  			mac_set_reg(c, imm >> 12, M68K_MACOS_CACR_VALUE);
  		else
  			c->flush = true;
