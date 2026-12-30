@@ -455,6 +455,7 @@ m68k:68030`), and they run in every macbox test above.
 | `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
 | `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
 | `hrtimer_lowres_tick_clock=0` (kernel) | on | the tick's hrtimer run reads the clock again and skips only with nothing due within three ticks, as with 0177 before patch 0240 (also at run time); see "The hrtimer run at the tick's clock read" below |
+| `hrtimer_lowres_tick_window_us=N` (kernel) | a sixteenth of a tick | with 0240, a tick whose earliest expiry is within N µs of the tick's clock read reads the clock again; 0 trusts the read alone (also at run time) |
 | `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
 | `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
 | `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
@@ -1397,48 +1398,71 @@ is due within three ticks of the coarse time, and each run reads the VIA
 again although the same tick's `update_wall_time()` read it a few
 microseconds before.
 
-0240 keeps that read in the timekeeper (`tick_cycles`, `tick_jiffies`).
-Ticks with nothing due within 1.125 ticks of the coarse time are still
-decided by 0177's check. The read is less than one interval past the
-coarse time: a tick, about 1.1 at most with `ADJ_TICK`. For the one or two
-ticks before an expiry, `ktime_get_update_offsets_tick()` turns the read
-into the time. The tick is skipped when every hard expiry is later than
-that time and no base's first timer has passed its soft expiry. Otherwise
-the queues run at that time, with no second read.
+0240 keeps that read in the timekeeper (`tick_cycles`, `tick_jiffies`);
+call its time R. Ticks with nothing due within 1.125 ticks plus a window W
+of the coarse time are still decided by 0177's check. The read is less than
+one interval past the coarse time: a tick, about 1.1 at most with
+`ADJ_TICK`. For the one or two ticks before an expiry,
+`ktime_get_update_offsets_tick()` turns the read into R without a new read,
+and then:
+
+- **nothing due by R + W** (every hard expiry later, no base's first timer
+  past its soft expiry): the tick is skipped, with no read;
+- **something due at R:** the queues run at R, and if anything else is then
+  due by R + W, the clock is read and they run again;
+- **otherwise:** the clock is read and the queues run, as with 0177.
+
+W (`hrtimer_lowres_tick_window_us`, a sixteenth of a tick: 625 µs at
+100 Hz, 1041 µs at 60 Hz) covers the time from the tick's read to its
+hrtimer run (the rest of the timekeeping update and the process
+accounting), plus the 327 µs step of the VIA clock, which ignores the
+counter's low byte. A timer due in that time is run by a fresh read, as
+with 0177. One due later than R + W would not be due at a fresh read
+either. So while W is longer than that time, every timer runs at the same
+tick as with 0177. With W = 0 a timer due between the read and the run
+waits a tick.
 
 No timer runs early: the read is never later than now, and 0002 keeps the
 VIA clock from going back. A clock set, a clocksource change and resume
 move `tick_cycles` on with `cycle_last`. A read from another jiffy is
-refused, and then the tick reads the clock as with 0177.
+refused, and a `clock_was_set_seq` change takes a fresh read, as with 0177.
 
-What is left of the difference from 0177 is the time between the tick's
-read and its hrtimer run (the rest of the timekeeping update and the
-process accounting). A timer that comes due in that window runs a tick
-later. A thread that re-arms for a whole number of ticks right after its
-wake can sit in that window on every round. The 60 Hz QEMU run below shows
-this for nanosleep. A timer with a slack of more than about a tick can also
-run a tick after its soft expiry, never after the tick past its hard one.
+The cheap check compares hard expiries. It misses a timer whose soft
+expiry has passed only if its slack is more than 0.125 tick, up to 1.125
+ticks plus W, depending on the read's phase, which is fixed at boot. Such a
+timer runs a tick after its soft expiry, never after the tick past its hard
+one. `poll()` and `select()` get 0.1% of the timeout as slack, so only
+polls longer than about 1.25 s at 100 Hz (2.1 s at 60 Hz) can be affected,
+and only on some boots. 0177 has the same for a slack of more than about
+two ticks.
 
-QEMU q800, `-icount shift=6`, the same quadra kernel booted with
-`hrtimer_lowres_tick_clock` 1 and 0, wakepath plugin and `wakecnt -n 400
--t 20 -r 3`, thread waker, per wake over the background (counts, not
-timings of a 68040):
+QEMU q800, `-icount shift=6`, the quadra kernel booted with
+`hrtimer_lowres_tick_clock=0`, the defaults and
+`hrtimer_lowres_tick_window_us=0`, wakepath plugin and `wakecnt -n 400 -t
+20 -r 3`, thread waker, per wake over the background (counts, not timings
+of a 68040):
 
-| | 0177 (`tick_clock=0`) | 0240 | difference |
+| | 0177 (`tick_clock=0`) | 0240 | 0240, W = 0 |
 |---|---:|---:|---:|
-| kernel instructions | 5,074 | 4,579 | -495 |
-| kernel I-line misses (model) | 1,122 | 1,053 | -69 |
-| kernel D-line misses (model) | 319 | 311 | -9 |
-| I/O accesses (VIA1, in `mac_read_clk`) | 10.07 | 3.91 | -6.2 |
-| `ktime_get_update_offsets_now` from `hrtimer_run_queues` | 3.0 | 0 | |
-| `ktime_get_update_offsets_tick` from `hrtimer_run_queues` | 0 | 2.07 | |
-| background, kernel instructions per million guest instructions | 15,809 | 15,821 | noise (about ±100) |
+| kernel instructions | 5,087 | 4,941 | 4,688 |
+| kernel I-line misses (model) | 1,161 | 1,137 | 1,070 |
+| kernel D-line misses (model) | 329 | 307 | 318 |
+| I/O accesses (VIA1, in `mac_read_clk`) | 10.0 | 5.7 | 4.0 |
+| `ktime_get_update_offsets_now` from `hrtimer_run_queues` | 3.0 | 0.91 | 0 |
+| `ktime_get_update_offsets_tick` from `hrtimer_run_queues` | 0 | 2.0 | 2.18 |
+| background, kernel instructions per million guest instructions | 15,853 | 15,897 | 15,888 |
+| proc waker, kernel instructions | 5,258 | 5,228 | 4,858 |
 
-With the wake-path model's costs (CPI 1.5, 13 cycles a line fill, 6 a
-writeback, 40 a VIA access) that is about 2.0k cycles a wake, about 80 µs
-of the 1.19 ms. The proc waker gives 5,292 and 4,788.
+The background is noise (about ±100). In QEMU the waker re-arms within
+625 µs of the tick's read. So with the default W, the tick before the
+expiry still reads the clock in nine wakes of ten. With the wake-path
+model's costs (CPI 1.5, 13 cycles a line fill, 6 a writeback, 40 a VIA
+access) the default saves about 1.0k cycles a wake and W = 0 about 2.2k
+(90 µs of the 1.19 ms). By the wake-path analysis a Quadra re-arms about
+1 ms after the tick, outside the window. Then the default should save
+close to the W = 0 figure. That has not been measured.
 
-Two earlier versions were counted the same way:
+Three earlier versions were counted the same way:
 
 - **Every tick converted the read.** It saved 825 instructions a wake but
   cost about 95 a tick.
@@ -1447,39 +1471,79 @@ Two earlier versions were counted the same way:
   about 3.2k cycles. But a timer then ran at the first tick after its hard
   expiry, not its soft one. In a 60 Hz loop of whole-tick sleeps that
   moved every wake a tick later.
+- **No window (W = 0 now).** A timer due between the tick's read and its
+  run waited a tick.
 
-Sleeps of 5 ms to 0.5 s were run with nanosleep, `poll()` and absolute
-`clock_nanosleep(CLOCK_MONOTONIC)`, switched between 1 and 0 at run time,
-under `timekeeping_shadow_check=1`, four rounds of three, with
-`-icount shift=6,sleep=off` so that virtual time does not follow the host:
+Sleeps were run on both kernels, switched between the three settings at
+run time in one boot, three rounds in rotated order, under
+`timekeeping_shadow_check=1`, with `-icount shift=6,sleep=off` so that
+virtual time does not follow the host:
+
+- **Loop:** nanosleep, `poll()` and absolute
+  `clock_nanosleep(CLOCK_MONOTONIC)` of 5 ms to 0.5 s, each re-armed right
+  after the last wake, then again after a random busy spin of up to a tick.
+- **Scan:** 300 sleeps each of absolute `clock_nanosleep`, `ppoll()` (which
+  has slack) and nanosleep, to t0 + 1, 2, 6 or 12 ticks + i/300 of a tick.
+  The expiries cover every phase of the tick, including the read-to-run
+  time. Each wake is checked against its absolute `CLOCK_MONOTONIC` target.
+  For nanosleep that is the only way to see an early wake, because
+  `CONFIG_TIME_LOW_RES` adds a jiffy to it.
+
+Results:
 
 - **Early wakes and warnings:** no sleep woke early on either kernel, and
   `dmesg` had no warning.
-- **Quadra kernel (100 Hz):** the two sides agree, apart from a few
-  single sleeps that moved by up to 1 ms either way. The 5 ms nanosleep,
-  whose phase varies, averaged 14.6 ms (on) and 15.9 ms (off).
-- **Portable kernel (60 Hz, 68030 build, on the q800):**
-  - The sleeps that are a whole number of ticks (50 to 500 ms) land on
-    either side of a tick on both settings. `poll()` and the absolute
-    sleeps average 1.1 ms (on) and 2.1 ms (off) late.
-  - nanosleep, which gets one more jiffy from `CONFIG_TIME_LOW_RES`,
-    averages 29.1 ms (on) and 25.7 ms (off) late. That is the
-    read-to-run window above.
-- **Clock sets:**
+- **Scan:** on both kernels, each of the 300 points of each kind woke at
+  the same tick in every round on all three settings, except one absolute
+  sleep in one 0240 round at 100 Hz, a tick later. Mean lateness of the
+  absolute sleeps: 5.28 to 5.29 ms (100 Hz), 8.38 ms (60 Hz), for all
+  three.
+- **Quadra kernel (100 Hz) loop:** the three settings agree, with and
+  without the spin, except the 5 ms nanosleep, whose phase varies: 15.2,
+  15.2 and 14.7 ms without the spin.
+- **Portable kernel (60 Hz) loop:**
+  - With the random spin, the three agree to within 0.4 ms per row.
+  - Without it, the sleeps of a whole number of ticks are decided by the
+    clock's 327 µs step, not by 0240. At 60 Hz a tick is exactly 51 steps
+    (13,056 VIA cycles), so the step grid is locked to the tick. A
+    nanosleep of whole ticks re-armed right after a wake expires one step
+    after the tick's read, or in the same step, depending on whether a step
+    boundary falls between the program's clock read and the kernel's arm,
+    and on ns rounding. A timing change of about 20 µs flips that.
+    0240 makes the wake path that much shorter.
+  - In one boot, nanosleep of 50 to 500 ms averaged 33.3 to 33.5 ms late
+    with 0240 (W at the default or 0) and 16.7 to 29.4 ms with 0177. In a
+    second boot (`portable/boot2/`) nearly all were 16.7 ms on all three.
+    Of the 24 whole-tick nanosleeps, 2 (default) and 1 (W = 0) woke a
+    tick later with 0240, and none with 0177.
+  - Moving the re-arm in steps of about 20 µs (a busy loop of 150
+    iterations more each time, 40 steps of three sleeps) gives the same
+    curve for all three settings. 3, 4 and 2 of the 120 sleeps woke at the
+    first tick, and the means are 32.4, 32.2 and 32.5 ms.
+  - A debug ring in `hrtimer_run_queues()` (a separate build, not part of
+    the patch) recorded the whole-tick nanosleep. At the first tick that
+    could take it, 0240 took the slow way. The fresh read was in the same
+    step as the tick's read and the expiry one step later, so neither
+    setting ran it there. In that boot 0177 and 0240 both woke 33.3 ms
+    late.
+- **Clock sets, all three settings:**
   - A set of +1 h woke a `CLOCK_REALTIME` sleeper due at the set one tick
     later.
   - A sleeper due 1 s after the set was not early.
   - A set of -1 h did not wake a sleeper that it had moved an hour away.
   - A sleeper armed after that set woke 1.5 s plus at most a tick later.
 
-Results: `out/wake-path/patches/0240/` and `0240-030/` (`v1` to `v4` are
-the earlier versions).
+Results: `out/wake-path/patches/0240-fix/` (`quadra/`, `portable/`;
+`dbgk/` is the debug build). The earlier versions are in
+`out/wake-path/patches/0240/` and `0240-030/`.
 
-Not tested: a real Mac; adjtimex, leap seconds, suspend and a clocksource
-change, which were only read in the code; a NO_HZ or SMP kernel. The
-Quadra A/B is `wake-probe -l reg -m thread -t 20` with
-`hrtimer_lowres_tick_clock` toggled between rounds. The model expects
-about 80 µs less a wake.
+Not tested: a real Mac, and so the real read-to-run time, which W must
+exceed; adjtimex, leap seconds, suspend and a clocksource change, which
+were only read in the code; a NO_HZ or SMP kernel. The Quadra A/B is
+`wake-probe -l reg -m thread -t 20`, with `hrtimer_lowres_tick_clock` 0
+and 1, and `hrtimer_lowres_tick_window_us` at the default and 0, all
+switched between rounds without a reboot. The model expects 40 to 90 µs
+less a wake.
 
 ## personality_test on a real 68030 (IIcx, patch 0235)
 
