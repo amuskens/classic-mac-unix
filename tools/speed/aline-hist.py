@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Compare two dumps of /proc/m68k_aline_hist (kernel patch 0236) and
 print the A-line traps made between them, most frequent first.
+
+Normal kernels do not expose this proc file. The historical diagnostic
+patch is archived in tools/speed/diagnostics/0236-aline-hist-54213d3.patch
+and targets main 54213d3, before the separate Line-A entry. Port it before
+using it on newer kernels; it is deliberately outside the build series.
 
   cat /proc/m68k_aline_hist > before.txt   # or: echo 0 > /proc/m68k_aline_hist
   ... run the benchmark for N seconds ...
