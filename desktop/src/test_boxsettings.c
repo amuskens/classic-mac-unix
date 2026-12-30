@@ -9,6 +9,8 @@
  */
 static char scanner_root[256];
 #define SCANNER_ROOT scanner_root
+static char macbox_env[300] = "/nonexistent/macbox.env";	/* S05machine's, made up below */
+#define MACBOX_ENV macbox_env
 #include "boxsettings.c"
 #include <sys/stat.h>
 
@@ -254,6 +256,63 @@ int main(int argc, char **argv)
 	click(16 + 57, 223 + SCANNER_ROW + 12);	/* Use Defaults */
 	CHECK(!scanner_addr[0], "Use Defaults chooses None");
 	dismiss();
+
+	/* Where an application runs with nothing saved (bluebox_pref.h): the
+	 * Bluebox on a 68030 with room for the Bluebox and app Macs together,
+	 * for an application in the Mac folder only. (This assumes no settings
+	 * are saved: as a user on macOS or Linux the folder in /var/lib cannot
+	 * be made, so every key has none. Run as root on Linux it can be, and
+	 * keys saved there would change these answers.) */
+	static const struct { const char *env; int mac_folder, profile; const char *what; } machines[] = {
+		{NULL, 0, 0, "without S05machine's file"},
+		{"COPLAND_CPU=040\nCOPLAND_CONSOLE_RAM=\nCOPLAND_MEM_TIER=normal\n", 0, 0, "a 68040 with RAM to spare"},
+		{"COPLAND_CPU=030\nCOPLAND_CONSOLE_RAM=\nCOPLAND_MEM_TIER=normal\n", 1, 0, "a 68030"},
+		{"COPLAND_CPU=040\nCOPLAND_CONSOLE_RAM=4\nCOPLAND_MEM_TIER=small\n", 0, 0, "a 68040 with 13 to 24 MB"},
+		{"COPLAND_CPU=030\nCOPLAND_CONSOLE_RAM=4\nCOPLAND_MEM_TIER=small\n", 0, 0,
+		 "a 68030 with 13 to 24 MB (the Bluebox or app Macs, not both)"},
+		{"COPLAND_CPU=030\nCOPLAND_CONSOLE_RAM=0\nCOPLAND_MEM_TIER=tiny\n", 0, 0, "a 68030 with no Bluebox"},
+	};
+	snprintf(macbox_env, sizeof macbox_env, "%s/macbox.env", state);
+	for (unsigned m = 0; m < sizeof machines / sizeof *machines; m++) {
+		unlink(macbox_env);
+		if (machines[m].env) {
+			FILE *e = fopen(macbox_env, "w");
+			if (e) { fputs(machines[m].env, e); fclose(e); }
+		}
+		CHECK(!box_shared(501, "i-0123456789abcdef", 1), "%s: a staged copy runs as saved", machines[m].what);
+		CHECK(box_shared(501, "i-0123456789abcdef", 0) == machines[m].mac_folder,
+		      "%s: an application in the Mac folder runs %s", machines[m].what,
+		      machines[m].mac_folder ? "in the Bluebox" : "in its own MacBox");
+		CHECK(box_shared(501, "p-SimpleText", 0) == machines[m].profile,
+		      "%s: a profile runs in its own MacBox", machines[m].what);
+		CHECK(!box_shared(501, "i-0000000000000000", 0), "%s: the installer's Mac is not shared",
+		      machines[m].what);
+		/* The panel shows the same default, and on a Mac that prefers the
+		 * Bluebox says why while Its own MacBox is chosen */
+		strcpy(req.key, "i-0123456789abcdef");
+		req.shareable = 1;
+		box_open(501, &req, 0);
+		CHECK(edit.shared == machines[m].mac_folder, "%s: the panel shows the same", machines[m].what);
+		CHECK(prefer_bluebox == machines[m].mac_folder, "%s: the hint %s", machines[m].what,
+		      machines[m].mac_folder ? "is shown" : "is not shown");
+		if (m == 2) {
+			edit.shared = 0;
+			draw();
+			shot(dir, "box-08-030-own-macbox");
+		}
+		/* Use Defaults chooses this Mac's default */
+		edit.shared = !machines[m].mac_folder;
+		click(16 + 57, 223 + SCANNER_ROW + FINDER_ROW + 12);
+		CHECK(edit.shared == machines[m].mac_folder, "%s: Use Defaults chooses %s", machines[m].what,
+		      machines[m].mac_folder ? "the Bluebox" : "its own MacBox");
+		dismiss();
+		/* A shortcut to a private disk cannot be shared, whatever the Mac */
+		req.shareable = 0;
+		box_open(501, &req, 0);
+		CHECK(!edit.shared && !can_share, "%s: a shortcut keeps its own MacBox", machines[m].what);
+		dismiss();
+	}
+	unlink(macbox_env);
 	unlink(EXT_HELPER);
 	char cmd[600];
 	snprintf(cmd, sizeof cmd, "rm -rf '%s'", state);

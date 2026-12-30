@@ -338,8 +338,10 @@ struct desk_box_settings {
 	uint16_t legacy_ram, shareable, preferred_mb, minimum_mb;
 };
 /* In DESK_BOX_ROUTE, shareable says where this one launch runs instead of
- * the saved setting: 0 as saved, BOX_ROUTE_BLUEBOX or BOX_ROUTE_PRIVATE. */
-enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE };
+ * the saved setting: 0 as saved (else this Mac's default for the key),
+ * BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE, or BOX_ROUTE_SAVED_ONLY as saved
+ * without the Mac's default (a staged copy). */
+enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE, BOX_ROUTE_SAVED_ONLY };
 
 struct desk_welcome {
 	struct desk_hdr h;

@@ -15,7 +15,8 @@ for the supported screen formats.
 
 Select an application in Linux Finder and choose File > MacBox Settings
 or Get Info > MacBox. Each setting can inherit its default independently.
-Use Defaults resets all three and selects **Run in: Its own MacBox**. Save applies
+Use Defaults resets all three and selects **Run in: Its own MacBox**, or
+**Bluebox** where that is this Mac's default (below). Save applies
 CPU priority immediately. Relaunch for memory, color or sharing changes.
 Settings live in `/var/lib/macbox-settings`
 by user and profile or installation. They persist on a writable Linux
@@ -233,6 +234,28 @@ memory. Shortcuts to private disks need their own Mac: for those,
 ([Installing classic applications](desktop.md#installing-classic-applications)). Copy the application's folder to Mac to
 run it in the Bluebox. Direct `macbox-app` invocations always request a
 private launch.
+
+An application in Mac with nothing saved for it runs in its own MacBox,
+except on a 68030 with more than 24 MB visible to Linux (`COPLAND_CPU=030`
+and `COPLAND_MEM_TIER=normal` in `/run/copland/macbox.env`, written by
+`S05machine`). There it runs in the Bluebox: a private MacBox boots its
+own System 7 and holds its own RAM, which costs much more on a 68030 than
+opening the application in the Bluebox, which is already running. Below
+25 MB the Bluebox and app Macs cannot run at the same time, so those Macs
+keep their own MacBox as the default: a Bluebox default for some
+applications would refuse the launch of others. MacBox Settings shows
+this default, and while **Its own MacBox** is chosen on such a Mac it says
+"On this Mac, apps start faster in the Bluebox." The installer question
+defaults to **Bluebox** there too. A setting saved in MacBox Settings,
+including one saved before this default existed, keeps its own choice.
+The default does not look at the application's memory: an application
+too large for the Bluebox's free RAM needs **Its own MacBox**. Application
+profiles (SimpleText, Photoshop) and applications opened from outside Mac
+(which run from a temporary copy) keep their own MacBox unless saved
+otherwise: the Bluebox may have no copy of a profile's application, a
+prepared snapshot starts it quickly, and a temporary copy would stay
+until the Bluebox quits. Startup times on a real 68030 have not been
+measured for this.
 
 To choose for one launch only, leaving the saved setting alone, select
 the application in Linux Finder and choose **File > Open in Bluebox**

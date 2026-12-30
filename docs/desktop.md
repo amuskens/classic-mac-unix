@@ -2311,7 +2311,9 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   [App Macs](app-macs.md#private-macs-without-the-finder)).
 * Opening an installer (a name containing Install or Setup, or a .sea
   file) first asks where it installs. **Own MacBox**, the default (Return),
-  runs it as below. **Bluebox** runs it in the Bluebox, onto the Bluebox's
+  runs it as below; on a 68030 with more than 24 MB the default is
+  **Bluebox** instead ([Sharing the
+  Bluebox](control-panels.md#sharing-the-bluebox)). **Bluebox** runs it in the Bluebox, onto the Bluebox's
   disk, as on a real Mac: its extensions and control panels load for
   every application in the Bluebox, and an installer that asks to restart
   restarts the Bluebox and quits the applications in it. Copland watches

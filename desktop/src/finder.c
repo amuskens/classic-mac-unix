@@ -16,6 +16,7 @@
 #include "finder_mac.h"
 #include "netshare.h"
 #include "preview.h"
+#include "bluebox_pref.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -41,6 +42,10 @@ enum { B_NONE, B_COMPUTER, B_NETWORK, B_DISK, B_SCSI, B_CD, B_FLOPPY, B_SERVER }
 static const char everything[] = "Everything";
 /* Finder-only dialogs, never sent on the wire. */
 enum { D_CONFLICT = 1000, D_INSTALL };	/* D_INSTALL: where an installer installs */
+/* The installer dialog's default (Return): 1 the Bluebox where this Mac
+ * prefers it (bluebox_pref.h: a 68030 with over 24 MB), else 2 its own
+ * MacBox. The default button is the rightmost. */
+static int install_default = 2;
 static void network_show(int cmd);
 #define WINDOWS 8
 typedef struct {
@@ -1329,9 +1334,10 @@ static void draw_region(View *v, Rect dirty)
 		if (v->dialog == D_CONFLICT) {
 			draw_conflict(v, s, r);
 		} else if (v->dialog == D_INSTALL) {
+			static const char *const where[] = {"", "Bluebox", "Own MacBox"};
 			gfx_button(s, rect_make(x + 15, y + 90, 74, 22), "Cancel", 0);
-			gfx_button(s, rect_make(x + 150, y + 90, 82, 22), "Bluebox", 0);
-			gfx_button(s, rect_make(x + 246, y + 90, 92, 22), "Own MacBox", BUTTON_DEFAULT);
+			gfx_button(s, rect_make(x + 144, y + 90, 92, 22), where[3 - install_default], 0);
+			gfx_button(s, rect_make(x + 246, y + 90, 92, 22), where[install_default], BUTTON_DEFAULT);
 		} else {
 			if (dialog_edits(v->dialog))
 				draw_input(v);
@@ -1571,20 +1577,6 @@ static int bluebox_shortcut(const char *path)
 	ssize_t n = read(fd, line, sizeof line - 1);
 	close(fd);
 	return n >= 5 && !memcmp(line, "main\n", 5);
-}
-
-/* Whether this machine has a Bluebox: S05machine gives one of 12 MB or
- * less none (COPLAND_CONSOLE_RAM=0 in /run/copland/macbox.env). */
-static int bluebox_available(void)
-{
-	FILE *f = fopen("/run/copland/macbox.env", "re");
-	if (!f) return 1;
-	char line[64];
-	int ok = 1;
-	while (fgets(line, sizeof line, f))
-		if (!strcmp(line, "COPLAND_CONSOLE_RAM=0\n")) ok = 0;
-	fclose(f);
-	return ok;
 }
 
 /* desk-import's rule for an installer: Install or Setup in the name, or .sea */
@@ -1960,12 +1952,19 @@ static void open_item(View *v, Item *i)
 		if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "8BIM", 4)) app = "Photoshop";
 		else if (below(p, MAC_VOLUME) && !memcmp(i->mac.creator, "ttxt", 4)) app = "SimpleText";
 		if (!app) {
-			if (!route_once && installer_name(i->name) && bluebox_available()) {
-				/* Ask where it installs: its own MacBox or the Bluebox. */
+			int pref = route_once || !installer_name(i->name) ? BLUEBOX_NONE : bluebox_pref();
+			if (pref != BLUEBOX_NONE) {
+				/* Ask where it installs: its own MacBox or the Bluebox.
+				 * A Mac with no Bluebox (12 MB or less) is not asked. */
 				v->dialog = D_INSTALL;
+				install_default = pref == BLUEBOX_PREFERRED ? 1 : 2;
 				snprintf(v->input, sizeof v->input, "%s", p);
 				char label[256];
-				snprintf(v->prompt, sizeof v->prompt,
+				snprintf(v->prompt, sizeof v->prompt, install_default == 1 ?
+				         "Install \"%.60s\" in:\n"
+				         "Bluebox, faster on this Mac: onto its disk. Its\n"
+				         "extensions load for every app; it may restart.\n"
+				         "Its own MacBox: a private copy of System 7." :
 				         "Install \"%.60s\" in:\n"
 				         "Its own MacBox: a private copy of System 7.\n"
 				         "Bluebox: onto its disk. Its extensions load for\n"
@@ -2216,7 +2215,7 @@ static void confirm_dialog(View *v)
 {
 	int cmd = v->dialog;
 	if (cmd == D_INSTALL) {
-		install_in(v, 2);
+		install_in(v, install_default);
 		return;
 	}
 	v->dialog = 0;
@@ -3295,8 +3294,8 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		}
 		if (y >= 90 && y < 112 && v->dialog == D_INSTALL) {
 			if (x >= 15 && x < 89) v->dialog = 0;
-			else if (x >= 150 && x < 232) install_in(v, 1);
-			else if (x >= 246 && x < 338) install_in(v, 2);
+			else if (x >= 144 && x < 236) install_in(v, 3 - install_default);
+			else if (x >= 246 && x < 338) install_in(v, install_default);
 			return;
 		}
 		if (y >= 90 && y < 112) {
