@@ -229,8 +229,10 @@ def relogin(d):
           d.wait_log("/run/desk/desk.log", r"bluebox: ready [0-9]+ s after login", 900, every=10))
     time.sleep(3)
     # Log Out / Log In as enter_session does it: a new desk without -b or
-    # DESK_WELCOME, the old session's Bluebox still shutting down
-    d.sh("kill $(pgrep -o -x desk); sleep 2; "
+    # DESK_WELCOME. Log Out shuts the Bluebox down first (users.h
+    # end_session); here its supervisor is stopped with desk and may still
+    # be going when the new desk starts (its wait for the old one).
+    d.sh("kill $(pgrep -o -x desk); pkill -TERM -f macbox-supervise; pkill -TERM -x macbox; sleep 3; "
          "(cd /; HOME=/root DESK_HIDE_BOOT_MAC=1 setsid /usr/bin/desk -v -u $(sed -n 1p /etc/autologin) "
          "-s /etc/desk/session > /run/desk/desk2.log 2>&1 < /dev/null &)", timeout=60)
     seen, desktop = panel_shots(d)
