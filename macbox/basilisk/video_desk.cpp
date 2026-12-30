@@ -1718,7 +1718,9 @@ void DeskIdleAgain(void)
  *  the Mac thread: the driver install and the 1 Hz check) and the pages of
  *  a first launch's snapshot (DESK_LS_SNAPSHOT). A new milestone goes at
  *  once, page counts at most four times a second; nothing once the
- *  application runs. Only an integrated app Mac has the dialog.
+ *  application runs. Only an integrated app Mac has the dialog; the
+ *  Bluebox's window sends its milestones and DESK_LS_READY for desk's login
+ *  screen (appmac_macbox.cpp bluebox_second, desktop/src/bluebox_login.h).
  */
 void DeskLaunchProgress(int stage, uint32 done, uint32 total)
 {

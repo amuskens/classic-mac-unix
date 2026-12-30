@@ -94,6 +94,15 @@ Rect startup_welcome(Surface *s, const char *name, int frame)
 	return frame ? in : all;
 }
 
+/* The rows the startup picture covers on s: the artwork's top, and the
+ * bottom of its credit line (bluebox_login.h puts its panel below). */
+void startup_art_rows(const Surface *s, int *top, int *bottom)
+{
+	int scale = s->h >= 840 && s->w >= 640 ? 2 : 1;
+	*top = (s->h - BRAND_H * scale) / 2;
+	*bottom = *top + (BRAND_H + 22) * scale + 4;
+}
+
 void startup_draw(Surface *s)
 {
 	uint8_t ink[16];

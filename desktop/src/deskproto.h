@@ -273,6 +273,9 @@ struct desk_busy {
  * own stages with token 0 and its window in h.win. The dialog closes when
  * the Mac's first window appears, or after DESK_LS_END or DESK_LS_FAIL.
  * Only DESK_LS_BEGIN carries the icon: shorter messages end at pixels.
+ * The Bluebox (a Mac window without a close box, not an app Mac) sends the
+ * same DESK_LS_BOOT milestones with token 0, then DESK_LS_READY once it can
+ * take applications: desk's login screen waits for that (bluebox_login.h).
  */
 enum {
 	DESK_LS_BEGIN = 1,	/* the user opened the application (Finder only) */

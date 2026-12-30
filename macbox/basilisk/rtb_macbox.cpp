@@ -1324,6 +1324,15 @@ void RtbPrepare(void)
 	open_socket();
 }
 int RtbListenFd(void) { return listen_fd; }
+// The Mac's Linux Toolbox agent has registered (the Bluebox's login
+// progress, appmac_macbox.cpp: its Startup Items have run)
+bool RtbAgentRegistered(void)
+{
+	pthread_mutex_lock(&rtb_lock);
+	bool r = agent_registered;
+	pthread_mutex_unlock(&rtb_lock);
+	return r;
+}
 const char *RtbSocketPath(void) { return listen_fd >= 0 ? sock_path.c_str() : ""; }
 
 static void rtb_start(void)

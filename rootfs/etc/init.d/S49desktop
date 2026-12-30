@@ -1,8 +1,10 @@
 #!/bin/sh
 # The native desktop (docs/desktop.md): "desktop" on the kernel command line
 # starts it on the frame buffer instead of the full-screen Mac. With "macbox"
-# as well, the console login's macbox-start runs the Mac in a window of the
-# desktop.
+# as well, desk starts the Bluebox in a window of the desktop after login
+# and holds the startup picture until it is ready (docs/desktop.md, "The
+# Bluebox at login"); the console login's macbox-start only runs it when
+# the desktop did not start.
 #
 # desk itself runs as root (frame buffer, input devices). The programs it
 # starts run as the session's user, the one /etc/autologin names
