@@ -299,7 +299,12 @@ cmd_install() {
     umount "$mnt/boot" || die "cannot unmount Linux Boot of the other slot"
     # Mac OS mounted this volume at this boot and never unmounted it: let
     # it check the volume at the next mount (docs/wifi-update.md)
-    [ "$(setting hfs-dirty 1)" = 0 ] || hfsclean -d "/dev/$t_dev$t_boot" > /dev/null || say "hfsclean -d failed"
+    if [ "$(setting hfs-dirty 1)" != 0 ]; then
+        hfsclean -d "/dev/$t_dev$t_boot" > /dev/null
+        hfs_rc=$?
+        # hfsclean returns 10 when it successfully changes the bit.
+        case $hfs_rc in 0|10) ;; *) say "hfsclean -d failed (status $hfs_rc)";; esac
+    fi
 
     # 3. the root
     status "installing system $sys_seq into $t_label: root"
