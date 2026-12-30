@@ -39,7 +39,8 @@ int mock_open(const char *path, int flags, ...)
 		}
 		return open("/dev/null", flags);
 	}
-	assert(!strncmp(path, "/etc/bluescsi-wifi/", 19) || !strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
+	assert(!strncmp(path, "/etc/bluescsi-wifi/", 19) || !strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun") ||
+	       !strcmp(path, "/etc/bluescsi-wifi-quiet-ramp"));
 	return open(path, flags, 0600);
 }
 static int joined = 2, enabled, request_sent, reported;
@@ -84,6 +85,12 @@ int mock_ioctl(int fd, unsigned long op, ...)
 	} else if (c[0] == 8) {
 		assert(enabled && c[5] == 0xc0 && n >= 5000);
 		io->resid = n - 6;
+		if (fd == connected_fd) {
+			/* Reads of bswifi0 so far, for the quiet ramp check. */
+			static unsigned frame_reads;
+			int f = open("/run/mock-reads", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+			if (f >= 0) dprintf(f, "%u\n", ++frame_reads), close(f);
+		}
 		// Two padded Ethernet frames including FCS space. The second asks
 		// for our address. A reply tests both directions through Linux.
 		if (reported == 1 && !request_sent) {
