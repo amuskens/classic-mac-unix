@@ -48,6 +48,29 @@ wakes the poll at once and restores 100 ms, as before. What does get later:
   program copying by itself): up to 2 s instead of 0.5 s. A copy made with
   the keyboard or the mouse, and every focus change, still goes at once.
 
+**Shape scan of an app Mac that computes.** An app Mac with windows in
+front scans its window shapes every 35 ms. Once desk has been told it is
+busy (`DESK_BUSY`) and nothing has come from desk for 0.7 s, the scan
+used to slow to 100 ms; it now waits 500 ms (`MACBOX_SCAN_COMPUTING_MS`),
+under the quiet scan's rules: only while the Mac's ticks run (a stalled
+tick count gets its 100 ms checks for the tick watchdog), and never
+longer than `CrashQuietMs()` allows. The Window Manager calls the Mac
+makes still publish their shapes from the Mac thread (`DeskWmEnd`), at
+once. A wake pipe ends the wait early when the Mac reaches an idle point
+again (`DeskIdleAgain`: back to 35 ms at once) and when macbox stops
+(`DeskVideoExit`), so quitting is not delayed. What gets later while the
+Mac computes: a window that changes without a Window Manager call shows
+up to 500 ms late, the Mac's clipboard reaches desk up to 500 ms late,
+and the tick watchdog's first look at a stall up to 0.5 s later. The
+input thread logs the interval at start and, at the end, how many long
+waits it made and how many early wakes it had. A Mac stopped with a
+signal never logs that end line, so each busy stretch (`DESK_BUSY`) of a
+second or more also gets a line when it ends (`window shape scan: busy
+5.2 s, 12 scans, 9 computing, 9 long`): with 100 ms the long count is 0.
+`tools/desktop/scan-computing-test.py` checks in QEMU that the Bluebox and
+an app Mac's document window follow a drag and that the app Mac quits
+cleanly, with `--scan-ms` or `--switch-file` for the other settings.
+
 **slirp.** `slirp_select_fill()` returns -1 only when slirp has no timer to
 run: no TCP socket, no IP fragment and no UDP socket that expires. Every
 event then arrives through a descriptor (a frame from the Mac, the
@@ -120,6 +143,8 @@ Wi-Fi adapter's reads are unchanged here.
 | `DESK_FINDER_QUIET_MS=6000` | 30000 | the Finder's idle checks under the quiet hint (1500-60000) |
 | `/etc/desk/no-quiet-wakes` | absent | the Finder's 6 s |
 | `MACBOX_QUIET_SCAN=0`, `/etc/macbox/no-quiet-scan` | on | the input thread scans every 100 ms (#134) |
+| `MACBOX_SCAN_COMPUTING_MS=100` | 500 | an app Mac's shape scan while it computes (100-5000; 100 is the earlier behaviour) |
+| `/etc/macbox/no-computing-scan` | absent | the same as `MACBOX_SCAN_COMPUTING_MS=100`, read when the Mac starts |
 
 ## Measurements
 
