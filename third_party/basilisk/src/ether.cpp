@@ -254,6 +254,10 @@ int16 EtherOpen(uint32 pb, uint32 dce)
 	WriteMacInt16(ether_data + ed_ReadPacket + 18, M68K_EMUL_OP_ETHER_READ_PACKET);	//2
 	WriteMacInt16(ether_data + ed_ReadPacket + 20, 0x4a43);	//  tst.w	d3
 	WriteMacInt16(ether_data + ed_ReadPacket + 22, 0x4e75);	//  rts
+
+	// macbox: the deferred task and ReadPacket/ReadRest are run as code: push them
+	// out of a copyback 68040 data cache and drop stale instruction-cache lines.
+	FlushCodeCache(Mac2HostAddr(ether_data), SIZEOF_etherdata);
 	return 0;
 }
 

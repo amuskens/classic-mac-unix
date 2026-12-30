@@ -810,6 +810,11 @@ void InstallExtFS(void)
 	if (p - fs_data != SIZEOF_fsdat)
 		goto fsdat_error;
 
+	// macbox: the stubs are run as code from here on. A copyback 68040 would
+	// otherwise fetch them from memory before the stores reach it, or run
+	// stale I-cache lines left by an earlier user of this heap block.
+	FlushCodeCache(Mac2HostAddr(fs_data), SIZEOF_fsdat);
+
 	// Set up drive status
 	WriteMacInt8(fs_data + fsDrvStatus + dsDiskInPlace, 8);	// Fixed disk
 	WriteMacInt8(fs_data + fsDrvStatus + dsInstalled, 1);
