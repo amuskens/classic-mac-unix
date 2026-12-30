@@ -95,7 +95,14 @@ if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
     ) &
 fi
 echo "  rcS: starting services"
-for s in /etc/init.d/S*; do [ -x "$s" ] && "$s"; done
+# Only plain names, as run-parts does: a copy kept beside a script while
+# it is replaced by hand (S49desktop.before-main, S07swap.orig, S10cards~)
+# keeps its mode, and running it too would start a second desk or a second
+# set of services.
+for s in /etc/init.d/S*; do
+    case "${s##*/}" in *.*|*~) continue;; esac
+    [ -x "$s" ] && "$s"
+done
 if [ -n "$DESK_SPLASH_PAINTED" ] && [ ! -S /run/desk/socket ]; then
     /usr/bin/desk -R
 fi
