@@ -1,0 +1,10 @@
+#!/bin/sh
+# Trial boot of a slot that copland-update wrote (docs/update-client.md,
+# "Trial boot"). On the committed slot: put PRAM right and hide a slot whose
+# trial failed. On any other slot: point PRAM back at the committed slot and
+# restart into it after the deadline unless "copland-update commit" runs.
+# Quick and silent on a Mac with one disk; never stops the boot.
+[ -x /usr/sbin/copland-update ] && [ -x /usr/sbin/copland-slot ] || exit 0
+[ -e /dev/nvram ] || exit 0
+/usr/sbin/copland-update boot 2>&1 | sed 's/^/  /'
+exit 0

@@ -12,10 +12,16 @@
  *    user mode with stack switching and a virtual privilege violation,
  *    virtual interrupt delivery from the kernel when the IPL drops, and
  *    delivery from a SIGALRM handler (the userspace half of the design),
- *    fork inheritance, exec clearing, DISABLE.  Cache instructions
+ *    fork inheritance, exec clearing, DISABLE, a CLONE_VM thread that has
+ *    not registered, PTRACE_SINGLESTEP over an A-line, the same A-line
+ *    workload on the C and the assembly path with the same results, the
+ *    assembly path faster than the C one (so it is really taken), and
+ *    signals arriving during a tight A-line loop.  Cache instructions
  *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
  *    the kernel's BlockMove flush and line/page pushes (M68K_MACOS_F_KFLUSH,
- *    68040, root), and the SIGILL fallbacks for an unusable vector table.
+ *    68040, root), FSAVE -(SP)/FRESTORE (SP)+ of an idle or null frame
+ *    (M68K_MACOS_F_FPUIDLE), and the SIGILL fallbacks for an unusable
+ *    vector table.
  * 4. Fast-path timings, printed in trapbench's format.
  *
  * Exit status: 0 all passed, 1 a check failed, 3 kernel lacks the prctl.
@@ -23,6 +29,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +40,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -88,6 +96,7 @@ struct m68k_macos_vcpu {
 #define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
 #define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
 #define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0100 */
+#define M68K_MACOS_F_FPUIDLE	0x80	/* patches/kernel/0238 */
 #define M68K_MACOS_F_BMRANGE	0x100	/* patches/kernel/0239 */
 
 #define SR_S	0x2000
@@ -124,6 +133,8 @@ void pop_sr_on(uint32_t sp), emulop_on(uint32_t sp), ori_sr_try(void), call_page
 void pop_sr_back(void), emulop_on_back(void), ori_sr_back(void), call_page_back(void);
 uint32_t rte_on(uint32_t sp);
 void rte_back(void);
+uint32_t fsave_on(uint32_t sp), frestore_on(uint32_t sp);
+void fsave_back(void), frestore_back(void);
 volatile uint32_t page_saved_sp;
 volatile uint32_t emulop_count, emulop_pc;
 long kflush_call(uint32_t start, uint32_t len), kflush_lines(uint32_t addr);
@@ -472,6 +483,29 @@ __asm__(
 "call_page_back:\n"
 "	movel	page_saved_sp,%sp\n"
 "	rts\n"
+/* FSAVE -(SP) / FRESTORE (SP)+ with A7 = the argument; returns A7 after
+ * it.  A SIGILL (declined) continues at the *_back label with A7 as the
+ * kernel left it. */
+"	.globl fsave_on\n"
+"fsave_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xf327\n"
+"	.globl fsave_back\n"
+"fsave_back:\n"
+"	movel	%sp,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl frestore_on\n"
+"frestore_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xf35f\n"
+"	.globl frestore_back\n"
+"frestore_back:\n"
+"	movel	%sp,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
 
 "	.globl aline_insn\n"
 "aline_insn:\n"
@@ -481,7 +515,74 @@ __asm__(
 "	.globl mac_code_end\n"
 "mac_code_end:\n"
 "	rts\n"
+
+/* aline_sigloop(n): n A-lines in a tight loop with known values in d0-d6
+ * and a0-a5; returns 0 if they are all still there afterwards.  The
+ * vbr[10] handler aline_sig_h changes no register: it skips the trap
+ * word and returns with the frame's CCR. */
+"	.globl aline_sigloop, aline_sigword, aline_sigloop_out\n"
+"	.globl aline_sig_h, aline_sig_h_end\n"
+"aline_sigloop:\n"
+"	movel	%sp@(4),%d0\n"
+"	moveml	%d2-%d7/%a2-%a5,%sp@-\n"
+"	movel	%d0,%d7\n"
+"	movel	#0x10000001,%d0\n"
+"	movel	#0x11000011,%d1\n"
+"	movel	#0x12000012,%d2\n"
+"	movel	#0x13000013,%d3\n"
+"	movel	#0x14000014,%d4\n"
+"	movel	#0x15000015,%d5\n"
+"	movel	#0x16000016,%d6\n"
+"	movel	#0x20000002,%a0\n"
+"	movel	#0x21000021,%a1\n"
+"	movel	#0x22000022,%a2\n"
+"	movel	#0x23000023,%a3\n"
+"	movel	#0x24000024,%a4\n"
+"	movel	#0x25000025,%a5\n"
+"aline_sigword:\n"
+"	.short	0xA9FF\n"
+"	subql	#1,%d7\n"
+"	jne	aline_sigword\n"
+"aline_sigloop_out:\n"
+"	moveq	#1,%d7\n"
+"	cmpil	#0x10000001,%d0\n"
+"	jne	1f\n"
+"	cmpil	#0x11000011,%d1\n"
+"	jne	1f\n"
+"	cmpil	#0x12000012,%d2\n"
+"	jne	1f\n"
+"	cmpil	#0x13000013,%d3\n"
+"	jne	1f\n"
+"	cmpil	#0x14000014,%d4\n"
+"	jne	1f\n"
+"	cmpil	#0x15000015,%d5\n"
+"	jne	1f\n"
+"	cmpil	#0x16000016,%d6\n"
+"	jne	1f\n"
+"	cmpal	#0x20000002,%a0\n"
+"	jne	1f\n"
+"	cmpal	#0x21000021,%a1\n"
+"	jne	1f\n"
+"	cmpal	#0x22000022,%a2\n"
+"	jne	1f\n"
+"	cmpal	#0x23000023,%a3\n"
+"	jne	1f\n"
+"	cmpal	#0x24000024,%a4\n"
+"	jne	1f\n"
+"	cmpal	#0x25000025,%a5\n"
+"	jne	1f\n"
+"	moveq	#0,%d7\n"
+"1:	movel	%d7,%d0\n"
+"	moveml	%sp@+,%d2-%d7/%a2-%a5\n"
+"	rts\n"
+"aline_sig_h:\n"
+"	addql	#2,%sp@(2)\n"			/* past the trap word */
+"	movew	%sp@+,%ccr\n"
+"	rtd	#2\n"				/* drop the format word */
+"aline_sig_h_end:\n"
 );
+long aline_sigloop(long n);
+void aline_sigword(void), aline_sigloop_out(void), aline_sig_h(void), aline_sig_h_end(void);
 
 /* ---------------------------------------------------------------- helpers */
 static int failures;
@@ -511,12 +612,13 @@ static volatile unsigned long trap_sigills;
 static unsigned expected_slow;		/* deliberate fallbacks (n_slow) */
 static volatile int expect_trap_sigill;
 static volatile uint16_t slow_virt_sr = 0x2000;
-static int slow_mode;
+static volatile int slow_mode;	/* read by on_sigill */
 static int asm_mode, emulop_bench;
 static unsigned long base_flags = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS;
 static volatile uint32_t fault_resume;	/* SIGILL on a bad stack: continue here */
 static volatile unsigned long fault_sigills;
 static volatile uint32_t fault_sp;		/* A7 at the deliberate SIGILL */
+static volatile int fault_si_code;		/* and its si_code */
 static volatile uint32_t segv_resume;	/* SIGSEGV expected: continue here */
 static volatile unsigned long segv_count;
 static volatile uint32_t segv_pc, segv_sp, segv_addr;
@@ -529,10 +631,11 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 	uint16_t *pc = (uint16_t *)g[R_PC];
 	uint16_t op = pc[0];
 
-	(void)sig; (void)si;
+	(void)sig;
 	if (fault_resume) {		/* deliberate: the guest stack is unwritable */
 		fault_sigills++;
 		fault_sp = g[R_SP];
+		fault_si_code = si->si_code;
 		g[R_PC] = fault_resume;
 		fault_resume = 0;
 		return;
@@ -1726,6 +1829,8 @@ static struct m68k_macos_vcpu *vcpu_on(uint8_t *pg, int off, unsigned long flags
 	return t;
 }
 
+static int has_fpu(void);
+
 static void fault_tests(void)
 {
 	static uint8_t fstack[2048] __attribute__((aligned(4)));
@@ -1910,6 +2015,87 @@ static void fault_tests(void)
 	segv_resume = 0;
 	munmap(pg, 8192);
 
+	/* [.Lmfs1] FSAVE -(SP) with A7 at the start of a writable page and
+	 * the page below read-only; [.Lmfs2] FRESTORE (SP)+ from an
+	 * unreadable page, and of a frame that runs into an unmapped page */
+	if (!has_fpu()) {
+		printf("  (no FPU: FSAVE is an F-line trap, [mfs1]/[mfs2] skipped)\n");
+	} else if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			       fl | M68K_MACOS_F_FPUIDLE) != 0) {
+		printf("  (F_FPUIDLE refused; kernel without 0238, skipped)\n");
+	} else {
+		uint32_t sp;
+
+		fs = fault_sigills;
+		a0 = macos_vcpu.n_priv;
+		pg = map2(PROT_READ, -1);
+		fault_resume = (uint32_t)fsave_back;
+		sp = fsave_on((uint32_t)pg + 4096);
+		check(fault_sigills == fs + 1 && fault_sp == (uint32_t)pg + 4096 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mfs1] FSAVE -(SP), the page below read-only: SIGILL, A7 kept");
+		expected_slow++;
+		munmap(pg, 8192);
+		pg = map2(PROT_NONE, -1);
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on((uint32_t)pg + 2048);
+		check(fault_sigills == fs + 2 && fault_sp == (uint32_t)pg + 2048 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mfs2] FRESTORE (SP)+, stack unreadable: SIGILL, A7 kept");
+		expected_slow++;
+		munmap(pg, 8192);
+		pg = map2(-1, PROT_NONE);
+		*(uint16_t *)(pg + 4094) = 0x4100;	/* half an idle frame */
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on((uint32_t)pg + 4094);
+		check(fault_sigills == fs + 3 && fault_sp == (uint32_t)pg + 4094 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mfs2] FRESTORE (SP)+ of a frame cut by the page end: SIGILL");
+		expected_slow++;
+		fault_resume = 0;
+		munmap(pg, 8192);
+
+		/* [mfs3] the vcpu block as in [mf11]: the SR word on page 0,
+		 * vbr, alt_sp and the counters on an unreadable page 1.  This
+		 * tells the paths apart: mac_fast() reads vbr and alt_sp for
+		 * every trap and declines (SIGILL), while .Lmac_fsave and
+		 * .Lmac_frestore need only the flags and the SR word and skip
+		 * the counters.  If the assembly path declined these to C,
+		 * the asm-mode checks here would fail. */
+		pg = map2(-1, -1);
+		t = vcpu_on(pg, 4096 - 4, fl | M68K_MACOS_F_FPUIDLE, -1, PROT_NONE);
+		fs = fault_sigills;
+		*(uint32_t *)(top - 4) = 0xdeadbeef;
+		fault_resume = (uint32_t)fsave_back;
+		sp = fsave_on(top);
+		if (asm_mode)
+			check(t && fault_sigills == fs && sp == top - 4 &&
+			      *(uint32_t *)(top - 4) == 0x41000000,
+			      "[mfs3] FSAVE -(SP), counters unreadable: handled by the assembly path");
+		else
+			check(t && fault_sigills == fs + 1 && fault_sp == top && sp == top &&
+			      *(uint32_t *)(top - 4) == 0xdeadbeef,
+			      "FSAVE -(SP), vbr unreadable: SIGILL, A7 kept (C path)");
+		*(uint32_t *)(top - 4) = 0x41000000;
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on(top - 4);
+		if (asm_mode)
+			check(fault_sigills == fs && sp == top,
+			      "[mfs3] FRESTORE (SP)+, counters unreadable: handled by the assembly path");
+		else
+			check(fault_sigills == fs + 2 && fault_sp == top - 4 && sp == top - 4,
+			      "FRESTORE (SP)+, vbr unreadable: SIGILL, A7 kept (C path)");
+		/* a frame the kernel never pushes: declined on both paths */
+		*(uint32_t *)(top - 4) = 0x12345678;
+		fault_resume = (uint32_t)frestore_back;	/* one-shot: re-arm */
+		sp = frestore_on(top - 4);
+		check(fault_sigills == fs + (asm_mode ? 1 : 3) && sp == top - 4,
+		      "[mfs3] FRESTORE (SP)+ of a $12345678 frame, counters unreadable: SIGILL");
+		fault_resume = 0;
+		munmap(pg, 8192);
+		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
+	}
+
 	if (asm_mode) {			/* EMUL_OP (0071): the C path has none */
 		fs = fault_sigills;
 		pg = map2(-1, -1);
@@ -1941,6 +2127,129 @@ static void fault_tests(void)
 	}
 	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
 	check(macos_vcpu.sr == 0x2000, "vSR untouched by all of it");
+}
+
+/*
+ * FSAVE -(SP) / FRESTORE (SP)+ (M68K_MACOS_F_FPUIDLE, patch 0238): as
+ * macbox's SIGILL handler does them, FSAVE pushes the 68040 idle frame
+ * $41000000 and FRESTORE pops an idle or a null frame, with no signal and
+ * without touching the FPU.  Any other frame, and both instructions
+ * without the flag, are declined: SIGILL with A7 as it was.  They come
+ * through the privilege violation vector on a CPU with an FPU.  Without
+ * one (68LC040, "FPU: none" in /proc/cpuinfo) FSAVE is an F-line trap,
+ * the flag does nothing and only the SIGILL checks run.  The math
+ * emulator also reports such an F-line FSAVE with si_code ILL_PRVOPC
+ * (fpemu_unimplemented), so the si_code alone does not tell the two
+ * apart.  QEMU's FPU frames are not a real 68040's, but only the
+ * kernel's own constant is pushed here, so that does not matter.
+ */
+static int has_fpu(void)
+{
+	char line[128];
+	int fpu = 0;
+	FILE *f = fopen("/proc/cpuinfo", "r");
+
+	while (f && fgets(line, sizeof line, f))
+		if (!strncmp(line, "FPU:", 4)) {
+			char *n = line + 4;
+
+			while (*n == ' ' || *n == '\t')
+				n++;
+			fpu = strncmp(n, "none", 4) != 0;
+		}
+	if (f)
+		fclose(f);
+	return fpu;
+}
+
+static void fpuidle_tests(struct m68k_macos_vcpu *v)
+{
+	static uint32_t fstk[16] __attribute__((aligned(4)));
+	uint32_t top = (uint32_t)&fstk[8], sp, p0, s0;
+	unsigned long fs, u0 = unexpected_sigill;
+	unsigned bad = 0;
+	int fpu = has_fpu();
+
+	printf("FSAVE/FRESTORE of an idle FPU (M68K_MACOS_F_FPUIDLE)\n");
+	/* without the flag: declined, SIGILL as before */
+	fstk[7] = 0xdeadbeef;
+	fs = fault_sigills;
+	s0 = v->n_slow;
+	fault_si_code = 0;
+	fault_resume = (uint32_t)fsave_back;
+	sp = fsave_on(top);
+	check(fault_sigills == fs + 1 && fault_sp == top && sp == top &&
+	      fstk[7] == 0xdeadbeef && (!fpu || v->n_slow == s0 + 1),
+	      "FSAVE -(SP) without F_FPUIDLE: SIGILL, A7 kept");
+	if (fpu)
+		check(fault_si_code == ILL_PRVOPC, "FSAVE comes as a privilege violation (ILL_PRVOPC)");
+	printf("  (FSAVE: si_code %d, FPU %s)\n", fault_si_code, fpu ? "present" : "none");
+	if (fpu)
+		expected_slow++;	/* else F-line: not a fast-path decline */
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(fault_sigills == fs + 2 && fault_sp == top - 4 && sp == top - 4,
+	      "FRESTORE (SP)+ without F_FPUIDLE: SIGILL, A7 kept");
+	if (fpu)
+		expected_slow++;
+	fault_resume = 0;
+	if (!fpu) {
+		printf("  (no FPU: FSAVE is an F-line trap, F_FPUIDLE checks skipped)\n");
+		return;
+	}
+
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			base_flags | M68K_MACOS_F_FPUIDLE) != 0) {
+		printf("  (F_FPUIDLE refused: %s; kernel without 0238, skipped)\n", strerror(errno));
+		return;
+	}
+	{
+		unsigned long p = 0;
+
+		check(macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0) ==
+		      (long)(base_flags | M68K_MACOS_F_FPUIDLE), "PR_M68K_MACOS_GET has F_FPUIDLE");
+	}
+	fs = fault_sigills;
+	p0 = v->n_priv;
+	s0 = v->n_slow;
+	fstk[7] = 0xdeadbeef;
+	fstk[8] = 0x5a5a5a5a;
+	fault_resume = (uint32_t)fsave_back;	/* a SIGILL would end here */
+	sp = fsave_on(top);
+	check(sp == top - 4 && fstk[7] == 0x41000000 && fstk[8] == 0x5a5a5a5a &&
+	      v->n_priv == p0 + 1 && fault_sigills == fs && unexpected_sigill == u0,
+	      "FSAVE -(SP): idle frame $41000000, A7 - 4, no signal");
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(sp);
+	check(sp == top && v->n_priv == p0 + 2 && fault_sigills == fs,
+	      "FRESTORE (SP)+ of the idle frame: A7 + 4, no signal");
+	fstk[7] = 0;
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(sp == top && v->n_priv == p0 + 3 && fault_sigills == fs,
+	      "FRESTORE (SP)+ of a null frame: A7 + 4, no signal");
+	/* a 68881/2 idle frame, never one the kernel pushed: declined */
+	fstk[7] = 0x1f180000;
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(fault_sigills == fs + 1 && fault_sp == top - 4 && sp == top - 4 &&
+	      v->n_priv == p0 + 3 && v->n_slow == s0 + 1,
+	      "FRESTORE (SP)+ of a $1F180000 frame: SIGILL, A7 kept");
+	expected_slow++;
+	/* the ROM's pair, many times: A7 ends where it started */
+	fault_resume = (uint32_t)fsave_back;
+	for (int i = 0; i < 1000; i++) {
+		sp = fsave_on(top);
+		if (sp != top - 4 || fstk[7] != 0x41000000)
+			bad++;
+		fstk[7] = i & 1 ? 0 : 0x41000000;
+		if (frestore_on(sp) != top)
+			bad++;
+	}
+	check(!bad && fault_sigills == fs + 1 && v->n_priv == p0 + 3 + 2000 &&
+	      unexpected_sigill == u0, "1000 FSAVE/FRESTORE pairs: no signal, counted");
+	fault_resume = 0;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
 }
 
 /* Patch 0085 takes D0..D5 from mactrap's MOVEM save area. D6/D7 use
@@ -2032,6 +2341,345 @@ static void test_irq_masks(void)
 	      "IRQ and entry IPL counters across all masks");
 }
 
+/*
+ * One A-line workload, run with the given flags: virtual IPL 0, 1, 3 and
+ * 7, a pending level 2 every fifth trap (taken at IPL 0 and 1, held at 3
+ * and 7), every CCR value, and two kinds of decline (unreadable vector
+ * table, odd handler), each answered by the SIGILL handler.  With and
+ * without M68K_MACOS_F_FASTASM the results must be the same: the
+ * assembly entry (mac_aline, patch 0237) and mac_fast() push the same
+ * frames, keep the same CCR, deliver the same interrupts, decline the
+ * same traps and count the same.  The block is macos_vcpu (irq2_handler
+ * acks it); its counters are put back afterwards.
+ */
+struct aline_run {
+	uint32_t n_aline, n_ipl0, n_irq, n_priv, n_slow;
+	uint32_t handled, irqs, sigills, frames_at, sum_sr, sum_ccr;
+};
+
+static int aline_workload(unsigned long flags, struct aline_run *r)
+{
+	static const uint16_t srs[4] = { 0x2000, 0x2300, 0x2700, 0x2100 };
+	struct m68k_macos_vcpu *v = &macos_vcpu, save = macos_vcpu;
+	uint32_t a0 = aline_count, i0 = irq_count;
+	unsigned long s0 = slow_atraps;
+	int sm = slow_mode;
+
+	memset(r, 0, sizeof *r);
+	v->n_aline = v->n_ipl0 = v->n_irq = v->n_priv = v->n_slow = 0;
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)v, flags) != 0)
+		return -1;
+	vectors[10] = (uint32_t)aline_rts;
+	vectors[26] = (uint32_t)irq2_handler;
+	slow_mode = 1;
+	for (int i = 0; i < 240; i++) {
+		uint16_t ccr;
+
+		v->sr = srs[i & 3];
+		v->pending = i % 5 == 0 ? 1 << 2 : 0;
+		if (i % 24 == 7)
+			v->vbr = 0x1000;			/* unmapped */
+		if (i % 24 == 13)
+			vectors[10] = (uint32_t)aline_rts + 1;	/* odd */
+		last_sr = 0;
+		last_pc = 0;
+		__asm__ volatile("move.w %1,%%ccr\n\tjsr aline_insn\n\tmove.w %%ccr,%0"
+				 : "=d"(ccr) : "d"((uint16_t)(i & 0x1f))
+				 : "cc", "memory", "a0", "a1", "d0", "d1");
+		v->vbr = (uint32_t)vectors;
+		vectors[10] = (uint32_t)aline_rts;
+		r->frames_at += last_pc == (uint32_t)aline_insn;
+		r->sum_sr += (uint32_t)last_sr * (i + 1);
+		r->sum_ccr += (uint32_t)ccr * (i + 1);
+		v->pending = 0;
+	}
+	r->n_aline = v->n_aline;
+	r->n_ipl0 = v->n_ipl0;
+	r->n_irq = v->n_irq;
+	r->n_priv = v->n_priv;
+	r->n_slow = v->n_slow;
+	r->handled = aline_count - a0;
+	r->irqs = irq_count - i0;
+	r->sigills = slow_atraps - s0;
+	slow_mode = sm;
+	v->n_aline = save.n_aline;
+	v->n_ipl0 = save.n_ipl0;
+	v->n_irq = save.n_irq;
+	v->n_priv = save.n_priv;
+	v->n_slow = save.n_slow;
+	v->sr = 0x2000;
+	v->pending = 0;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)v, base_flags);
+	return 0;
+}
+
+static void print_aline_run(const char *what, const struct aline_run *r)
+{
+	printf("  %s: aline=%u ipl0=%u irq=%u priv=%u slow=%u handled=%u irqs=%u "
+	       "sigill=%u frames=%u sr=%08x ccr=%08x\n", what, r->n_aline, r->n_ipl0,
+	       r->n_irq, r->n_priv, r->n_slow, r->handled, r->irqs, r->sigills,
+	       r->frames_at, r->sum_sr, r->sum_ccr);
+}
+
+/*
+ * Work pending on the way out of a fast A-line (mac_aline's .Lma_work, or
+ * ret_from_exception on the C path): ITIMER_PROF ticks while a tight
+ * A-line loop runs, so most ticks land in the kernel's A-line code and the
+ * signal is delivered on the way back to the guest.  The handler must see
+ * the loop's registers and, when it interrupts the vbr[10] handler's first
+ * instruction, the A-line's frame on the guest stack.
+ */
+static volatile uint32_t asig_n, asig_at_h, asig_bad;
+
+static void on_aline_sigprof(int sig, siginfo_t *si, void *uc_)
+{
+	static const uint32_t want[14] = {
+		0x10000001, 0x11000011, 0x12000012, 0x13000013, 0x14000014,
+		0x15000015, 0x16000016, 0, 0x20000002, 0x21000021, 0x22000022,
+		0x23000023, 0x24000024, 0x25000025 };
+	ucontext_t *uc = uc_;
+	greg_t *g = uc->uc_mcontext.gregs;
+	uint32_t pc = g[R_PC];
+
+	(void)sig; (void)si;
+	asig_n++;
+	if ((pc >= (uint32_t)aline_sigword && pc <= (uint32_t)aline_sigloop_out) ||
+	    (pc >= (uint32_t)aline_sig_h && pc < (uint32_t)aline_sig_h_end)) {
+		for (int i = 0; i < 14; i++)
+			if (i != 7 && (uint32_t)g[i] != want[i])	/* d0-d6, a0-a5 */
+				asig_bad |= 1;
+	}
+	if (pc == (uint32_t)aline_sig_h) {
+		const uint8_t *sp = (const uint8_t *)g[R_SP];
+		uint16_t sr, fv;
+		uint32_t fpc;
+
+		memcpy(&sr, sp, 2);
+		memcpy(&fpc, sp + 2, 4);
+		memcpy(&fv, sp + 6, 2);
+		asig_at_h++;
+		if ((sr & 0xff00) != (macos_vcpu.sr & 0xf700) ||
+		    fpc != (uint32_t)aline_sigword || fv != 0x0028)
+			asig_bad |= 2;
+	}
+}
+
+/*
+ * The workload above gives the same results on both paths by design, so it
+ * would also pass if every A-line declined from mac_aline to the C path.
+ * There is no counter that tells them apart (adding one would cost every
+ * trap), so compare speeds: how many A-lines run in 16 ticks of ITIMER_PROF
+ * (CPU time, counted by the timer tick, so neither the clocksource nor
+ * time spent in other tasks enters), with and without F_FASTASM,
+ * alternately, best of 5 (in QEMU a busy host takes time from a round).
+ * A decline costs the C path plus mac_aline's tests, so a broken assembly
+ * path would be slower than the C path, not faster.  In QEMU q800 the
+ * assembly path does 1.3-1.8 times as many; the check asks for 1.1.
+ */
+static long aline_rate(unsigned long flags)
+{
+	struct itimerval it = { { 0, 1000 }, { 0, 1000 } }, off;
+	long n = 0;
+	uint32_t t0;
+
+	memset(&off, 0, sizeof off);
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, flags) != 0)
+		return -1;
+	asig_n = 0;
+	setitimer(ITIMER_PROF, &it, NULL);
+	while (asig_n == 0)		/* start on a tick */
+		;
+	t0 = asig_n;
+	while (asig_n - t0 < 16) {
+		aline_sigloop(500);
+		n += 500;
+	}
+	setitimer(ITIMER_PROF, &off, NULL);
+	return n;
+}
+
+static void aline_asm_used(void)
+{
+	unsigned long fl = base_flags & ~(M68K_MACOS_F_STATS | M68K_MACOS_F_FASTASM);
+	struct sigaction sa, old;
+	long c = 0, a = 0;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_aline_sigprof;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigaction(SIGPROF, &sa, &old);
+	macos_vcpu.sr = 0x2000;
+	macos_vcpu.pending = 0;
+	vectors[10] = (uint32_t)aline_sig_h;
+	for (int r = 0; r < 5 && a >= 0; r++) {
+		long t = aline_rate(fl);
+
+		if (t > c)
+			c = t;
+		t = aline_rate(fl | M68K_MACOS_F_FASTASM);
+		a = t < 0 ? t : (t > a ? t : a);
+	}
+	sigaction(SIGPROF, &old, NULL);
+	vectors[10] = (uint32_t)aline_rts;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
+	if (a < 0) {
+		printf("  (F_FASTASM refused; kernel without 0070, skipped)\n");
+		return;
+	}
+	printf("  A-lines in 16 ticks of CPU time, best of 5: C path %ld, assembly %ld (x%.2f)\n",
+	       c, a, c ? (double)a / c : 0.0);
+	check(a * 10 > c * 11, "F_FASTASM A-lines take the assembly entry (10 % faster)");
+}
+
+static void aline_signal_tests(void)
+{
+	struct itimerval it = { { 0, 1000 }, { 0, 1000 } }, off;
+	struct sigaction sa, old;
+	double t0 = now();
+	long bad = 0, loops = 0;
+
+	memset(&off, 0, sizeof off);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_aline_sigprof;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigaction(SIGPROF, &sa, &old);
+	asig_n = asig_at_h = asig_bad = 0;
+	macos_vcpu.sr = 0x2000;
+	macos_vcpu.pending = 0;
+	vectors[10] = (uint32_t)aline_sig_h;
+	setitimer(ITIMER_PROF, &it, NULL);
+	while (asig_n < 20 && now() - t0 < 5) {
+		bad |= aline_sigloop(20000);
+		loops++;
+	}
+	setitimer(ITIMER_PROF, &off, NULL);
+	sigaction(SIGPROF, &old, NULL);
+	vectors[10] = (uint32_t)aline_rts;
+	printf("  SIGPROF during A-lines: %u in %ld x 20000, %u at the vbr[10] handler's entry\n",
+	       asig_n, loops, asig_at_h);
+	check(!bad, "A-line loop: registers intact across signals");
+	check(asig_n >= 5 && !(asig_bad & 1), "signal handler sees the loop's registers");
+	check(!(asig_bad & 2), "signal right after an A-line sees its frame on the guest stack");
+}
+
+/* CLONE_VM thread (process semantics): shares the address space, not the
+ * personality, until it registers its own block */
+static struct m68k_macos_vcpu thread_vcpu __attribute__((aligned(4)));
+static uint8_t thread_stack[16384] __attribute__((aligned(8)));
+
+static int clone_vm_thread(void *arg)
+{
+	unsigned long fl = *(unsigned long *)arg;
+	uint32_t a0 = aline_count, n0 = macos_vcpu.n_aline;
+	unsigned long s0 = slow_atraps;
+	int bad = 0;
+
+	if (macos_prctl(PR_M68K_MACOS_GET, 0, 0) != 0)
+		bad |= 1;
+	/* slow_mode is set by the parent: the SIGILL handler skips it */
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	if (slow_atraps != s0 + 1 || aline_count != a0)
+		bad |= 2;
+	memset(&thread_vcpu, 0, sizeof thread_vcpu);
+	thread_vcpu.sr = 0x2000;
+	thread_vcpu.vbr = (uint32_t)vectors;
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&thread_vcpu, fl) != 0)
+		return bad | 4;
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	if (aline_count != a0 + 1 || slow_atraps != s0 + 1 ||
+	    thread_vcpu.n_aline != 1 || thread_vcpu.n_ipl0 != 1 ||
+	    macos_vcpu.n_aline != n0)
+		bad |= 8;
+	return bad;
+}
+
+/* PTRACE_SINGLESTEP over an A-line: stop with SIGSTOP (a system call
+ * written out here, so that the stop is right before the A-line), then
+ * the tracer steps it. */
+void step_aline(void), step_after(void);
+
+static void __attribute__((noinline)) stop_then_aline(void)
+{
+	long pid = getpid();	/* no call once the registers are set */
+	register long d0 __asm__("d0") = SYS_kill;
+	register long d1 __asm__("d1") = pid;
+	register long d2 __asm__("d2") = SIGSTOP;
+
+	__asm__ volatile("trap #0\n"
+			 "	.globl step_aline\n"
+			 "step_aline:\n"
+			 "	.short 0xA9FF\n"
+			 "	.globl step_after\n"
+			 "step_after:\n"
+			 : "+d"(d0) : "d"(d1), "d"(d2) : "cc", "memory");
+}
+
+static void step_tests(void)
+{
+	long pc = 0, usp0 = 0, usp1 = 0;
+	int st = 0, steps = 0, sig = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		uint32_t n0 = macos_vcpu.n_aline, sl0 = macos_vcpu.n_slow;
+		int bad = 0;
+
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		vectors[10] = (uint32_t)aline_rts;
+		aline_count = 0;
+		slow_atraps = 0;
+		slow_mode = 1;
+		stop_then_aline();
+		/* traced: the C path, trap_c(), SIGILL; the tracer passed it on */
+		if (slow_atraps != 1)
+			bad |= 1;
+		if (aline_count != 0 || macos_vcpu.n_aline != n0)
+			bad |= 2;
+		if (macos_vcpu.n_slow != sl0)
+			bad |= 4;
+		slow_mode = 0;
+		__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+		if (aline_count != 1 || macos_vcpu.n_aline != n0 + 1)
+			bad |= 8;
+		_exit(bad);
+	}
+	waitpid(pid, &st, 0);
+	if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) {
+		pc = ptrace(PTRACE_PEEKUSER, pid, (void *)(18 * 4), 0);	/* PT_PC */
+		usp0 = ptrace(PTRACE_PEEKUSER, pid, (void *)(15 * 4), 0);	/* PT_USP */
+	}
+	check(pc == (long)step_aline, "PTRACE_SINGLESTEP: stopped before the A-line");
+	/* a step may first report the step of the stop itself (SIGTRAP) */
+	while (pc == (long)step_aline && steps < 4) {
+		steps++;
+		if (ptrace(PTRACE_SINGLESTEP, pid, 0, 0) != 0)
+			break;
+		waitpid(pid, &st, 0);
+		if (!WIFSTOPPED(st))
+			break;
+		sig = WSTOPSIG(st);
+		pc = ptrace(PTRACE_PEEKUSER, pid, (void *)(18 * 4), 0);
+		usp1 = ptrace(PTRACE_PEEKUSER, pid, (void *)(15 * 4), 0);
+		if (sig != SIGTRAP)
+			break;
+	}
+	printf("  single step: %d step(s), signal %d, PC %08lx (A-line %08lx), A7 %08lx -> %08lx\n",
+	       steps, sig, (unsigned long)pc, (unsigned long)step_aline,
+	       (unsigned long)usp0, (unsigned long)usp1);
+	check(sig == SIGILL && pc == (long)step_aline && usp1 == usp0,
+	      "PTRACE_SINGLESTEP over an A-line: SIGILL, no frame");
+	if (WIFSTOPPED(st))
+		ptrace(PTRACE_CONT, pid, 0, sig == SIGILL ? SIGILL : 0);
+	while (waitpid(pid, &st, 0) == pid && WIFSTOPPED(st)) {
+		printf("  single step: then stopped by signal %d\n", WSTOPSIG(st));
+		ptrace(PTRACE_CONT, pid, 0, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
+	}
+	if (!WIFEXITED(st) || WEXITSTATUS(st))
+		printf("  single step: child status %#x\n", st);
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+	      "after the step: handler ran, then the fast path again");
+}
+
 static void tests(void)
 {
 	struct m68k_macos_vcpu *v = &macos_vcpu;
@@ -2110,6 +2758,23 @@ static void tests(void)
 		      "RTE format 2 restores SR and advances A7 by 12");
 		v->sr = 0x2000;
 	}
+	{
+		struct aline_run c, as;
+		int rc = aline_workload(base_flags & ~M68K_MACOS_F_FASTASM, &c);
+		int ra = aline_workload(base_flags | M68K_MACOS_F_FASTASM, &as);
+
+		print_aline_run("C path  ", &c);
+		if (ra)
+			printf("  (F_FASTASM refused; kernel without 0070, skipped)\n");
+		else
+			print_aline_run("assembly", &as);
+		check(!rc && c.handled == 220 && c.sigills == 20 && c.n_slow == 20 &&
+		      c.frames_at >= 200, "A-line workload on the C path");
+		check(ra || !memcmp(&c, &as, sizeof c),
+		      "same frames, CCR, interrupts and counters on both paths");
+	}
+	aline_asm_used();
+	aline_signal_tests();
 
 	printf("virtual interrupts\n");
 	test_irq_masks();
@@ -2255,6 +2920,8 @@ static void tests(void)
 		}
 	}
 
+	fpuidle_tests(v);
+
 	printf("TRAP #n from the guest code range\n");
 	{
 		long d0;
@@ -2387,13 +3054,33 @@ static void tests(void)
 		check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child keeps the personality");
 	}
 	{
+		unsigned long fl = base_flags;
+		int st = -1;
+		pid_t pid;
+
+		vectors[10] = (uint32_t)aline_rts;
+		slow_mode = 1;
+		pid = clone(clone_vm_thread, thread_stack + sizeof thread_stack,
+			    CLONE_VM | SIGCHLD, &fl);
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		slow_mode = 0;
+		if (!WIFEXITED(st) || WEXITSTATUS(st))
+			printf("  CLONE_VM thread: status %#x\n", st);
+		check(pid > 0 && WIFEXITED(st) && (WEXITSTATUS(st) & 3) == 0,
+		      "CLONE_VM thread: no personality, A-line is SIGILL");
+		check(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		      "CLONE_VM thread: its own block, parent's untouched");
+	}
+	step_tests();
+	{
 		unsigned long p = 0;
 		long f = macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0);
 		check(f == (long)base_flags &&
 		      p == (unsigned long)&macos_vcpu, "PR_M68K_MACOS_GET");
 		check(macos_prctl(PR_M68K_MACOS_ENABLE, 2, M68K_MACOS_F_ALINE) == -1 &&
 		      errno == EINVAL, "ENABLE rejects a misaligned block");
-		check(macos_prctl(PR_M68K_MACOS_ENABLE, 0x100000, 0x80) == -1 &&
+		check(macos_prctl(PR_M68K_MACOS_ENABLE, 0x100000, 0x100) == -1 &&
 		      errno == EINVAL, "ENABLE rejects unknown flags");
 	}
 	{

@@ -251,6 +251,106 @@ mean that boot ended in a crash, a hang or a power cut. A `shutdown` line
 followed by a Mac that did not switch off or restart means the last,
 hardware, step failed.
 
+A `boot` line reads `boot`, the boot time in UTC, the card image's build ID
+(`/etc/copland/build`, empty on an image that is not a card's) and last a
+`kernel=` word: `uname -r`, then `uname -v` with its spaces as `_`, for
+example `kernel=6.18.68_#Q7e56c2ab_Tue_Dec_29_19:51:00_UTC_2026`. The
+`#` word is the kernel's build ID, the folder in `out/kernels/` that has
+its symbols. Lines written before this field existed simply end earlier.
+
+### Boot steps: rcS.log
+
+`/var/log/rcS.log` says where a boot spent its time and where it stopped.
+`rcS` writes one line when it starts, two for each `S` script it runs
+and one when it ends, and three lines that split its own work before
+the scripts: `rcS console font` and `rcS splash` once those are on the
+screen, and `rcS services` when the first script is about to start:
+
+```
+5.01 rcS start
+5.40 rcS console font
+5.71 rcS splash
+6.15 rcS services
+6.16 S04macrom start
+6.36 S04macrom done 0
+6.36 S05machine start
+6.82 S05machine done 0
+...
+7.37 S15bluescsi start
+7.52 S15bluescsi done 0
+7.53 S49desktop start
+7.70 S49desktop done 0
+7.70 S07swap start
+...
+8.40 S95overnight start
+8.43 S95overnight done 0
+8.56 rcS done
+```
+
+(QEMU q800, not a real Mac: the times on a IIcx are much longer.)
+
+The scripts run in their order, except that `S07swap`, `S46appletalk`,
+`S47macprint` and `S48volumes` wait until `S49desktop` has started the
+desktop (`rcs_late` in `rcS`). Nothing before the desktop needs them,
+and on a IIcx they took about 43 s before it (out/iicx-ux/measure,
+2026-12-30). None of them writes where the session's user can write,
+which the user's programs, started by the desktop, could race;
+`S10cards` and `S11report` write into the user's `~/Mac` with
+`cardreport` and stay before the desktop. The console login, and with
+it the Bluebox, still starts only after `rcS done`.
+
+On the "tiny" tier (up to 12 MB, the Duo), `S07swap` stays before the
+desktop: with about 2 MB available once the desktop is up, the session
+should not start without swap. rcS reads the tier from
+`/run/copland/macbox.env` once `S05machine` has written it.
+
+The window this opens: for about the 43 s the late scripts take on a
+IIcx, the Finder is up but there is no swap yet, no print service, no
+AppleTalk and no `/Volumes/SCSI`. An app Mac launched then may be
+refused for memory (`macbox-mem.sh` counts half of `SwapFree`, which is
+0 until `S07swap`), or come up without printing and without the SCSI
+volumes. When the late scripts are done rcS makes
+`/run/copland/late-done`; nothing waits for it yet.
+
+Each program a boot script starts costs about 0.4 s on a 16 MHz IIcx at
+boot (a fork and an exec of the static BusyBox, read over its polled
+SCSI), so the scripts read `/proc`, `/sys` and their own files with the
+shell's `read` and `case` (`/usr/share/copland/cmdline.sh` for the
+kernel command line). Results that do not change between boots are kept:
+`S10cards` keeps the card lines `nubus-report --boot` printed in
+`/var/lib/copland/cards.boot` with everything they follow from and runs
+it again only when that changes (the kernel, the cards, which drivers
+are bound, the screen, the kernel command line and the macfb/NuBus kernel
+lines); `S05machine` keeps the ROM's checksum in `rom.cksum` with the
+ROM's inode, size and times, and reads the SSH host key back only when
+its inode, size and times differ from `hostkey.stamp` (not by comparing
+file times, which a reset clock breaks). `/init` leaves out
+`e2fsck -p` when the root's superblock says it was unmounted cleanly
+(docs/disk-boot.md, "fsck").
+
+The first number is the uptime in seconds (`/proc/uptime`). `done` is
+followed by the script's exit status. A script's time is its `done`
+minus its `start`; the time before the first `start` is rcS's own work
+(console font, splash, the command-line check), split by its three
+lines. A log that ends with a
+`start` line is a boot that stopped, or was reset, in that script. No
+`rcS done` line and no `start` without its `done` means rcS itself was
+stopped between scripts. What a script starts in the background (the
+Wi-Fi daemon, DHCP) is not timed.
+
+The previous boot's log is `rcS.log.0`. `rcS` writes the lines with
+shell builtins only (a fork costs about 100 ms on a IIcx) and does not
+run `sync`, which is a separate program here. Instead, while `rcS`
+runs, the kernel writes dirty data back after 2 seconds instead of 30
+(`vm.dirty_expire_centisecs` 200, `vm.dirty_writeback_centisecs` 100;
+`rcS` reads the old values with one `cat` and puts them back at its
+end), so a line is on the disk
+about 3 seconds after it is written as long as the kernel and the SCSI
+bus still work. If the root is read-only and `/var/log` cannot be
+written, the log is `/run/rcS.log`, in RAM, for that boot only. A card's
+first boot clears `/var/log` in `S05machine` but keeps this boot's
+`rcS.log`.
+
 ### Diagnostic words that keep the boot trusted
 
 A disk made by `make-hda.sh` records its command line in

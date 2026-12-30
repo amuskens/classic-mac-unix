@@ -6,10 +6,8 @@ range.  Basilisk replaces that with EmulOp $7130 (A0 start, A1 length),
 and patch 0100 made the kernel push only that range (nothing at all
 for a zero length).  Code that Mac OS or an application made runnable
 through BlockMove's incidental whole-cache push, rather than through a
-flush of its own, can then run from stale instruction cache lines.  On
-a Quadra 610, Speedometer 4.02 quits in its third CPU test with an
-illegal instruction at a PC where the data side reads a legal
-MOVE.L A0,-(SP): the instruction side decoded something else there.
+flush of its own, can then run from stale instruction cache lines.  This is ROM fidelity, not the fix for the earlier Speedometer window
+loss: that was independently fixed by flushing generated audio glue.
 
 With F_KFLUSH, mactrap now does CPUSHA BC for $7130, as the ROM does,
 continues after the opcode and counts it as n_emulop.  The line and
@@ -20,8 +18,7 @@ offset in d4 (.Lmac_flush_count) so that both share it.
 New flag M68K_MACOS_F_BMRANGE (0x100, needs F_KFLUSH, EINVAL
 otherwise) keeps 0100's ranged push for $7130, so that the cost can be
 measured A/B on a real 68040 (macbox: MACBOX_BLOCKMOVE_FLUSH=range).
-It is 0x100, not 0x80, because patch 0238 on another branch takes
-0x80.
+It is 0x100; patch 0238 uses 0x80 for FPUIDLE, and F_ALL is 0x1ff.
 
 The C path has no $7130 case: there the EmulOp is a SIGILL and macbox
 does the flush, now of the whole cache too.  macos_flush_user_040()
@@ -34,27 +31,33 @@ refills.  Not yet measured.
 ---
 --- a/arch/m68k/include/uapi/asm/macos.h
 +++ b/arch/m68k/include/uapi/asm/macos.h
-@@ -190,8 +190,12 @@
+@@ -190,13 +190,17 @@
  					 * and line/page CINV/CPUSH pushed
  					 * by the kernel for just the lines
  					 * or pages named, no signal or
 -					 * cacheflush() call */
--#define M68K_MACOS_F_ALL	0x7f
 +					 * cacheflush() call; BlockMove's
 +					 * flush is CPUSHA BC (patch 0239) */
+ #define M68K_MACOS_F_FPUIDLE	0x80	/* FSAVE -(A7) pushes the idle frame
+ 					 * $41000000 and FRESTORE (A7)+ pops
+ 					 * an idle or null frame, without
+ 					 * touching the FPU and without a
+ 					 * signal, as macbox's SIGILL path */
+-#define M68K_MACOS_F_ALL	0xff
 +#define M68K_MACOS_F_BMRANGE	0x100	/* needs F_KFLUSH: BlockMove's flush
 +					 * pushes only A0/A1's range, as
 +					 * before patch 0239 (A/B tests) */
-+#define M68K_MACOS_F_ALL	0x17f
++#define M68K_MACOS_F_ALL	0x1ff
  
  /* virtual SR bits */
  #define M68K_MACOS_SR_T1	0x8000
 --- a/arch/m68k/kernel/asm-offsets.c
 +++ b/arch/m68k/kernel/asm-offsets.c
-@@ -62,6 +62,7 @@
+@@ -62,7 +62,8 @@
  	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
  	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
  	DEFINE(MACOS_F_KFLUSH_BIT, ilog2(M68K_MACOS_F_KFLUSH));
+ 	DEFINE(MACOS_F_FPUIDLE_BIT, ilog2(M68K_MACOS_F_FPUIDLE));
 +	DEFINE(MACOS_F_BMRANGE_BIT, ilog2(M68K_MACOS_F_BMRANGE));
  #endif
  	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));

@@ -439,6 +439,10 @@ static void enter_session(const char *target)
 			if (clients[i]) shutdown(clients[i]->fd, SHUT_RDWR);
 		unlink(sock_path);
 	}
+	/* The screen shows this desk, not rcS's splash: a session that
+	 * holds the startup picture for the Bluebox (server.c
+	 * bluebox_at_login) paints it afresh */
+	unsetenv("DESK_SPLASH_PAINTED");
 	if (*name)
 		execl("/usr/bin/desk", "desk", "-v", "-u", name, "-s", "/etc/desk/session", (char *)NULL);
 	else

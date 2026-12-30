@@ -1,8 +1,10 @@
 #!/bin/sh
 # The native desktop (docs/desktop.md): "desktop" on the kernel command line
 # starts it on the frame buffer instead of the full-screen Mac. With "macbox"
-# as well, the console login's macbox-start runs the Mac in a window of the
-# desktop.
+# as well, desk starts the Bluebox in a window of the desktop after login
+# and holds the startup picture until it is ready (docs/desktop.md, "The
+# Bluebox at login"); the console login's macbox-start only runs it when
+# the desktop did not start.
 #
 # desk itself runs as root (frame buffer, input devices). The programs it
 # starts run as the session's user, the one /etc/autologin names
@@ -91,8 +93,8 @@ fi
     HOME=/root /usr/bin/desk $splash -v -u "$user" -s "$session" > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
     # desk's quiet hint outlives a desk that crashed: the Finder and the
-    # Wi-Fi adapter would keep polling slowly
-    rm -f /run/desk/quiet
+    # Wi-Fi adapter would keep polling slowly (busy: its quiet ramp)
+    rm -f /run/desk/quiet /run/desk/busy
     # Recover the console on a normal exit or crash, never during shutdown
     # (then a marker stays: the console login waits until init stops it).
     [ ! -e /run/desk/shutdown ] || exit "$rc"

@@ -1,0 +1,179 @@
+Subject: [PATCH] m68k: Mac personality: FSAVE and FRESTORE of an idle FPU without a signal
+
+The 68040 ROM and System save and restore the FPU around interrupt
+and task code with FSAVE -(A7) and FRESTORE (A7)+.  Both are
+privileged, so in a macbox process every one of them is a privilege
+violation that the fast path declines: a SIGILL, a signal frame, the
+handler in macbox (which pushes the idle frame $41000000, or pops four
+bytes) and a sigreturn.  The Quadra 610's SIGILL counts put them at
+about 16 a second, each a whole SIGILL round trip.
+
+With the new flag M68K_MACOS_F_FPUIDLE (0x80), do in the kernel what
+macbox's handler does: FSAVE -(A7) pushes the 68040 idle frame
+$41000000 and FRESTORE (A7)+ pops an idle or a null frame.  The real
+FPU is not touched; its state is the process's own and Linux saves it
+at every switch.  The frame only has to agree with the matching
+FRESTORE, which the guest cannot tell from a real idle FPU.  Any other
+frame, an unreadable or unwritable guest stack, or the flag off: the
+trap is declined with the task state unchanged and goes to SIGILL as
+before.  Both the assembly path (F_FASTASM, entry.S) and the C
+reference (mac_priv() in macos.c) do it, with the same results, and
+both count the instruction in n_priv.
+
+The flag is opt-in: without it the results are as before.  What every
+caller pays is two compares on the assembly path ahead of the cache
+instructions (MOVEC, CINV, CPUSH), which now come after the FSAVE and
+FRESTORE tests.
+
+Only the privilege violation vector is handled.  On a 68LC040, or on
+a 68020/030 without a coprocessor, FSAVE is an F-line trap and the
+flag does nothing.
+
+---
+--- a/arch/m68k/include/uapi/asm/macos.h	2026-12-30 03:55:08
++++ b/arch/m68k/include/uapi/asm/macos.h	2026-12-30 03:56:37
+@@ -191,7 +191,12 @@
+ 					 * by the kernel for just the lines
+ 					 * or pages named, no signal or
+ 					 * cacheflush() call */
+-#define M68K_MACOS_F_ALL	0x7f
++#define M68K_MACOS_F_FPUIDLE	0x80	/* FSAVE -(A7) pushes the idle frame
++					 * $41000000 and FRESTORE (A7)+ pops
++					 * an idle or null frame, without
++					 * touching the FPU and without a
++					 * signal, as macbox's SIGILL path */
++#define M68K_MACOS_F_ALL	0xff
+ 
+ /* virtual SR bits */
+ #define M68K_MACOS_SR_T1	0x8000
+--- a/arch/m68k/kernel/asm-offsets.c	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/asm-offsets.c	2026-12-30 03:56:37
+@@ -62,6 +62,7 @@
+ 	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
+ 	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
+ 	DEFINE(MACOS_F_KFLUSH_BIT, ilog2(M68K_MACOS_F_KFLUSH));
++	DEFINE(MACOS_F_FPUIDLE_BIT, ilog2(M68K_MACOS_F_FPUIDLE));
+ #endif
+ 	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
+ 	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
+--- a/arch/m68k/kernel/entry.S	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/entry.S	2026-12-30 03:56:53
+@@ -133,12 +133,14 @@
+ 	| result.
+ 	|
+ 	| Assembly fast path (M68K_MACOS_F_FASTASM): MOVE SR,-(SP),
+-	| MOVE (SP)+,SR, ORI/ANDI #imm,SR and MOVE #imm,SR, taken in virtual
+-	| supervisor mode with no virtual interrupt to deliver, are handled
+-	| here with eight scratch registers and no C call.  Same semantics as
+-	| mac_fast() in macos.c.  Everything else, and any fault on a user
+-	| access before the commit point, goes on to the C path below with the
+-	| task state untouched (the exception table sends faults there).
++	| MOVE (SP)+,SR, ORI/ANDI #imm,SR and MOVE #imm,SR (and FSAVE -(SP)
++	| and FRESTORE (SP)+ of an idle or null frame, M68K_MACOS_F_FPUIDLE),
++	| taken in virtual supervisor mode with no virtual interrupt to
++	| deliver, are handled here with eight scratch registers and no C
++	| call.  Same semantics as mac_fast() in macos.c.  Everything else,
++	| and any fault on a user access before the commit point, goes on to
++	| the C path below with the task state untouched (the exception table
++	| sends faults there).
+ 	|
+ 	| Exception table: as in __put_user_asm, every MOVES store has two
+ 	| entries, one for itself and one for the instruction after it (.LmfNn):
+@@ -303,6 +305,10 @@
+ 	jra	.Lmac_setsr
+ 
+ .Lmac_cache:
++	cmpiw	#0xf327,%d0		| FSAVE -(A7)
++	jeq	.Lmac_fsave
++	cmpiw	#0xf35f,%d0		| FRESTORE (A7)+
++	jeq	.Lmac_frestore
+ 	btst	#MACOS_F_CACHE_BIT,%d1
+ 	jeq	.Lmac_c_restore
+ 	cmpiw	#0x4e7b,%d0		| MOVEC Rn,CACR
+@@ -381,6 +387,32 @@
+ 	addl	%d5,%sp@(MF_PC)
+ 	jra	.Lmac_count_priv
+ 
++	| FSAVE/FRESTORE (M68K_MACOS_F_FPUIDLE): the FPU is reported idle,
++	| as by macbox's SIGILL handler; the real FPU is not touched.  The
++	| saved frame only has to agree with the matching FRESTORE, which
++	| takes an idle or a null frame; any other frame: C path, SIGILL.
++	| a0 = guest A7, no SR change: no interrupt to check (as MOVE SR).
++.Lmac_fsave:
++	btst	#MACOS_F_FPUIDLE_BIT,%d1
++	jeq	.Lmac_c_restore
++	movel	#0x41000000,%d4		| 68040 idle frame, size 0
++.Lmfs1:	movesl	%d4,%a0@-
++.Lmfs1n: MF_SYNC
++	movel	%a0,%usp		| commit
++	addql	#2,%sp@(MF_PC)
++	jra	.Lmac_count_priv
++.Lmac_frestore:
++	btst	#MACOS_F_FPUIDLE_BIT,%d1
++	jeq	.Lmac_c_restore
++.Lmfs2:	movesl	%a0@+,%d4
++	tstl	%d4			| null frame
++	jeq	1f
++	cmpil	#0x41000000,%d4		| idle frame
++	jne	.Lmac_c_restore
++1:	movel	%a0,%usp		| commit
++	addql	#2,%sp@(MF_PC)
++	jra	.Lmac_count_priv
++
+ .Lmac_cacr_read:
+ 	swap	%d0
+ 	cmpiw	#0x0002,%d0
+@@ -469,6 +501,9 @@
+ 	.long	.Lmf18,.Lmac_c_restore
+ 	.long	.Lmf19,.Lmac_c_restore
+ 	.long	.Lmf20,.Lmac_c_restore
++	.long	.Lmfs1,.Lmac_c_restore
++	.long	.Lmfs1n,.Lmac_c_restore
++	.long	.Lmfs2,.Lmac_c_restore
+ 	.long	.Lmf15,.Lmac_c_restore
+ 	.long	.Lmf16,.Lmac_c_restore
+ 	.long	.Lmf17,.Lmac_c_restore
+--- a/arch/m68k/kernel/macos.c	2026-12-30 03:56:54
++++ b/arch/m68k/kernel/macos.c	2026-12-30 03:56:37
+@@ -19,6 +19,8 @@
+  *    virtual SR, then deliver a pending virtual interrupt if the IPL
+  *    dropped below it.  With M68K_MACOS_F_CACHE also the 68040 CINV/CPUSH
+  *    family and MOVEC Rn,CACR, as a cache flush, and MOVEC CACR,Rn.
++ *    With M68K_MACOS_F_FPUIDLE also FSAVE -(A7) and FRESTORE (A7)+ of
++ *    an idle or null frame, as macbox's SIGILL handler does them.
+  *  - TRAP #n from the guest code range set with PR_M68K_MACOS_TRAPS: the
+  *    virtual exception 32 + n, instead of a system call (TRAP #0, see
+  *    mac_syscall in entry.S) or SIGILL/SIGTRAP (TRAP #1..#15).
+@@ -458,6 +460,32 @@
+ 			mac_set_reg(c, imm >> 12, M68K_MACOS_CACR_VALUE);
+ 		else
+ 			c->flush = true;
++		return 0;
++	}
++
++	/*
++	 * FSAVE -(A7) / FRESTORE (A7)+ under M68K_MACOS_F_FPUIDLE: report
++	 * an idle FPU (68040 idle frame $41000000) and accept it or a null
++	 * frame back; the FPU itself is not touched.  The same results as
++	 * macbox's SIGILL handler, which stays the reference for any other
++	 * frame (declined here).
++	 */
++	if (op == 0xf327 || op == 0xf35f) {
++		u32 fr;
++
++		if (!(c->flags & M68K_MACOS_F_FPUIDLE))
++			return -EINVAL;
++		if (op == 0xf327) {
++			if (put_user(0x41000000U, (u32 __user *)(c->usp - 4)))
++				return -EFAULT;
++			c->usp -= 4;
++		} else {
++			if (get_user(fr, (u32 __user *)c->usp))
++				return -EFAULT;
++			if (fr && fr != 0x41000000U)
++				return -EINVAL;
++			c->usp += 4;
++		}
+ 		return 0;
+ 	}
+ 
