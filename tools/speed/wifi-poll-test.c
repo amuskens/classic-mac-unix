@@ -35,6 +35,57 @@ static int chatter(struct wifi_poll *p, int rate, int standby, int secs, int gra
 	return lost;
 }
 
+/* Silent reads after a frame for this Mac until the interval reaches
+ * `ms`, and when the last of them came (ms after that frame's read). */
+/* Reads in `ms` after a frame for this Mac, under the quiet hint, with
+ * the ramp at `pct` only while desk's busy hint is there. It comes 0.5 s
+ * after the Mac's last idle point (`from`, ms after the frame) and goes
+ * at the next one; `period` is the time between idle points (Speedometer
+ * draws its counter every 1 to 2 s), 0 for none. */
+static int busy_reads(struct wifi_poll *p, int pct, int ms, int from, int period)
+{
+	int n = 0;
+	wifi_poll_next(p, 1, 1, 64, 0);
+	for (int t = 0; t < ms; n++) {
+		p->ramp = t >= from && (!period || t % period >= 500) ? pct : 0;
+		t += 10 + wifi_poll_next(p, 0, 0, 0, 0);
+	}
+	p->ramp = 0;
+	return n;
+}
+
+static int reads_to(struct wifi_poll *p, int ms, int *elapsed)
+{
+	int n = 0, wait = wifi_poll_next(p, 1, 1, 64, 0);
+	*elapsed = 0;
+	while (p->idle_ms < ms && n < 1000) n++, *elapsed += 10 + wait, wait = wifi_poll_next(p, 0, 0, 0, 0);
+	return n;
+}
+
+/* Broadcast chatter at `rate` a second that starts `lead` ms after a
+ * frame for this Mac, for `secs` seconds: the frames lost, and the
+ * longest a frame waited in the ring (*worst, ms). */
+static int late_chatter(struct wifi_poll *p, int lead, int rate, int secs, int *worst)
+{
+	int lost = 0, held = 0, wait = wifi_poll_next(p, 1, 1, 64, 0), owed = 0, t = 0, first = -1;
+	*worst = 0;
+	while (t < lead + secs * 1000) {
+		int from = t;
+		t += wait + 10;
+		int start = from > lead ? from : lead;
+		if (t > lead) owed += (t - start) * rate;
+		for (; owed >= 1000; owed -= 1000) {
+			if (first < 0) first = start;
+			if (++held == 20) lost += 20, held = 0, first = -1;
+		}
+		if (held && first >= 0 && t - first > *worst) *worst = t - first;
+		first = -1;
+		wait = wifi_poll_next(p, 0, held, held * 64, 0);
+		held = 0;
+	}
+	return lost;
+}
+
 /* Two adapters on one board, as on the Quadra 610: bswifi0 (the primary)
  * and bswifi1 (a spare), with no eth0. Each joins the network from the
  * board's INI at `join` ms, loses it at `drop` ms (0: never) and joins
@@ -201,6 +252,136 @@ int main(void)
 	p = old;
 	wifi_poll_quiet(&p, 1, 1000, 250, 1000);
 	assert(p.idle_max == 250);
+
+	/* The quiet ramp (wifi_poll_ramp): under the hint, with the Mac
+	 * busy, the interval grows by half a read and reaches the 1 s
+	 * ceiling in 10 reads and about 2.3 s instead of 44 and about 20 s. */
+	struct wifi_poll ramped = normal;
+	wifi_poll_quiet(&ramped, 1, 1000, 250, 1000);
+	struct wifi_poll linear = ramped;
+	ramped.ramp = WIFI_QUIET_RAMP;
+	int ms, n;
+	p = linear;
+	n = reads_to(&p, 1000, &ms);
+	if (getenv("WIFI_POLL_TABLE")) printf("linear: %d reads, %d ms to 1 s\n", n, ms);
+	assert(n == 44 && ms > 19000 && ms < 21000);
+	p = ramped;
+	n = reads_to(&p, 1000, &ms);
+	if (getenv("WIFI_POLL_TABLE")) printf("ramp x1.5: %d reads, %d ms to 1 s\n", n, ms);
+	assert(n == 10 && ms > 2000 && ms < 2600);
+	p = ramped;
+	assert(wifi_poll_next(&p, 1, 1, 64, 0) == 1 && p.idle_ms == 20);
+	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 30);
+	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 45);
+	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 67);
+	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 100 - WIFI_POLL_SKEW);
+	assert(wifi_poll_next(&p, 0, 0, 0, 0) == 150);
+	/* Reads in the first 5 s after the Return of a Speedometer run: */
+	int lin5, ramp5;
+	p = linear;
+	wifi_poll_next(&p, 1, 1, 64, 0);
+	lin5 = quiet_reads(&p, 5000, 0);
+	p = ramped;
+	wifi_poll_next(&p, 1, 1, 64, 0);
+	ramp5 = quiet_reads(&p, 5000, 0);
+	if (getenv("WIFI_POLL_TABLE")) printf("reads in 5 s after a frame: linear %d, ramp %d\n", lin5, ramp5);
+	assert(lin5 == 23 && ramp5 == 12);
+	/* What a CPU test sees: the busy hint only from 0.5 s after the
+	 * Return, and gone at each idle point for 0.5 s. About 15 to 17
+	 * reads, so 6 to 8 saved, not 11. */
+	{
+		int always, late, every1, every15, every2, late2, every2x2, none, any2;
+		p = linear; none = busy_reads(&p, 0, 5000, 0, 0);
+		p = linear; always = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 0, 0);
+		assert(none == lin5 && always == ramp5);
+		p = linear; late = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 0);
+		p = linear; every1 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 1000);
+		p = linear; every15 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 1500);
+		p = linear; every2 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 2000);
+		p = linear; late2 = busy_reads(&p, 200, 5000, 500, 0);
+		p = linear; every2x2 = busy_reads(&p, 200, 5000, 500, 1500);
+		/* The A/B's upper arm, "200 any": the hint alone, from the Return. */
+		p = linear; any2 = busy_reads(&p, 200, 5000, 0, 0);
+		if (getenv("WIFI_POLL_TABLE"))
+			printf("reads in 5 s, busy hint from 0.5 s: x1.5 %d; idle points every 1 s %d, 1.5 s %d, 2 s %d; "
+			       "x2 %d, x2 with idle points every 1.5 s %d; x2 any %d (linear %d, busy throughout %d)\n",
+			       late, every1, every15, every2, late2, every2x2, any2, lin5, always);
+		assert(always < late && late <= every2 && every2 <= every1 && every1 < lin5);
+		assert(late >= 13 && late <= 16 && every1 <= 18 && every2x2 < every15 && any2 < always);
+	}
+	/* x2 (BLUESCSI_WIFI_QUIET_RAMP=200): 6 reads, about 1.3 s. */
+	p = ramped;
+	p.ramp = 200;
+	n = reads_to(&p, 1000, &ms);
+	if (getenv("WIFI_POLL_TABLE")) printf("ramp x2: %d reads, %d ms to 1 s\n", n, ms);
+	assert(n == 6 && ms < 1400);
+	/* 100 or less, 0 and the old policy keep the 10 and 25 ms steps. */
+	for (int r = 0; r <= 100; r += 50) {
+		p = ramped;
+		p.ramp = r;
+		assert(reads_to(&p, 1000, &ms) == 44);
+	}
+	p = old;
+	p.ramp = WIFI_QUIET_RAMP;
+	for (int i = 0; i < 30; i++) wifi_poll_next(&p, 0, 0, 0, 0);
+	assert(p.idle_ms == 100);
+	/* The ceiling still holds, and a standby spare reaches its 10 s. */
+	p = ramped;
+	quiet_reads(&p, 60000, 0);
+	assert(p.idle_ms == 1000 && quiet_reads(&p, 10000, 0) <= 11);
+	quiet_reads(&p, 120000, 1);
+	assert(p.idle_ms == WIFI_QUIET_STANDBY);
+	/* Everything that shortens the interval still does: a frame for
+	 * this Mac, one sent, a backlog, a full reply, and the rate rule. */
+	p = ramped;
+	p.idle_ms = 1000;
+	assert(wifi_poll_sent(&p) == 10 && p.idle_ms == 20);
+	p.idle_ms = 1000;
+	assert(wifi_poll_next(&p, 0, 4, 256, 0) <= 500 && p.idle_ms <= 500);
+	p.idle_ms = 1000;
+	assert(wifi_poll_next(&p, 0, 2, WIFI_REPLY_CAP, 0) == 1);
+	p.idle_ms = p.last_ms = 300;
+	assert(wifi_poll_next(&p, 0, 3, 192, 0) <= WIFI_POLL_SAFE * 310 / 3 - WIFI_POLL_READ);
+	for (int i = 0; i < 8; i++) assert(wifi_poll_next(&p, 0, 19, 19 * 64, 0) >= 20);
+	assert(p.idle_ms == 20);
+	/* Broadcast chatter with the ramp: none lost from fast polling, at
+	 * most 500 once from the ceiling, as without it. */
+	for (int rate = 1; rate <= 200; rate++) {
+		p = ramped;
+		assert(chatter(&p, rate, 0, 60, 0, &reads) == 0);
+		if (rate <= 2) assert(reads <= 22);
+		p = ramped;
+		p.idle_ms = p.last_ms = p.idle_max;
+		p.check_ms = WIFI_POLL_CHECK_EVERY;
+		assert(chatter(&p, rate, 0, 60, 0, &reads) <= 500);
+	}
+	/* Chatter that starts while the interval climbs, 0 to 25 s after a
+	 * frame for this Mac: the ramp gets there sooner, so it can lose
+	 * frames where the linear climb would not yet. Never more than 500,
+	 * the bound from the ceiling, and no frame waits past the ceiling
+	 * and one read. */
+	int worst_lin = 0, worst_ramp = 0, lost_lin = 0, lost_ramp = 0, cases_lin = 0, cases_ramp = 0, cases = 0;
+	for (int lead = 0; lead <= 25000; lead += 250)
+		for (int rate = 1; rate <= 200; rate += rate < 20 ? 1 : 10) {
+			int w, l;
+			cases++;
+			p = linear;
+			l = late_chatter(&p, lead, rate, 30, &w);
+			assert(l <= 500 && w <= 1000 + 2 * WIFI_POLL_READ);
+			if (l > lost_lin) lost_lin = l;
+			cases_lin += l > 0;
+			if (w > worst_lin) worst_lin = w;
+			p = ramped;
+			l = late_chatter(&p, lead, rate, 30, &w);
+			assert(l <= 500 && w <= 1000 + 2 * WIFI_POLL_READ);
+			if (l > lost_ramp) lost_ramp = l;
+			cases_ramp += l > 0;
+			if (w > worst_ramp) worst_ramp = w;
+		}
+	if (getenv("WIFI_POLL_TABLE"))
+		printf("chatter starting 0-25 s after a frame (%d cases): with losses linear %d, ramp %d; "
+		       "most lost linear %d, ramp %d; longest window linear %d ms, ramp %d ms\n",
+		       cases, cases_lin, cases_ramp, lost_lin, lost_ramp, worst_lin, worst_ramp);
 
 	/* A spare under the hint: its status every 10 s too; busy, the
 	 * carrier and no hint keep the 3 s or 0.4 s. */
