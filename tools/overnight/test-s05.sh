@@ -21,6 +21,7 @@ mk() { # dir model cpu fpu memMB bpp size fbname card (memMB is MemTotal, less 9
     echo "card=$9" > "$d/etc/copland/card"
     echo secret > "$d/etc/bluescsi-wifi/0-0-4-0"
     echo old > "$d/var/log/old.log"
+    echo old > "$d/var/log/rcS.log.0"; echo now > "$d/var/log/rcS.log"
 }
 v() { awk -F= -v k="$2" '$1 == k { print $2; exit }' "$1"; }
 
@@ -35,7 +36,8 @@ check "q610 several Macs at once" '[ -z "$(v /t/q/run/copland/macbox.env COPLAND
 check "q610 tier normal, no swap file, indexer not paused" '[ "$(v /t/q/run/copland/macbox.env COPLAND_MEM_TIER)" = normal ] && [ "$(v /t/q/run/copland/macbox.env COPLAND_SWAP_MB)" = 0 ] && [ "$(v /t/q/run/copland/macbox.env COPLAND_INDEX_PAUSE)" = 0 ]'
 check "q610 hostname" '[ "$(cat /t/q/etc/hostname)" = q610-a ]'
 check "first boot clears Wi-Fi profiles" '[ ! -e /t/q/etc/bluescsi-wifi/0-0-4-0 ]'
-check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ]'
+check "first boot clears logs" '[ ! -e /t/q/var/log/old.log ] && [ ! -e /t/q/var/log/rcS.log.0 ]'
+check "first boot keeps this boot's rcS.log" '[ -e /t/q/var/log/rcS.log ]'
 check "provisioned marker" '[ -s /t/q/var/lib/copland/provisioned ]'
 check "machine.txt on disk" 'grep -q "^CLASS=q610" /t/q/var/lib/copland/machine.txt'
 check "provisioned marker is complete" 'grep -q "^card=a class=q610" /t/q/var/lib/copland/provisioned && [ ! -e /t/q/var/lib/copland/provisioned.new ]'

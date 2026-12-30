@@ -58,7 +58,11 @@ run() {
                 [ -f "$file" ] && [ ! -L "$file" ] || exit 1
                 read -r key < "$file"
                 shareable=no;;
-            *) key=$(printf '%s' "$file" | sha256sum | cut -c1-16);;
+            *)
+                key=$(printf '%s' "$file" | sha256sum | cut -c1-16)
+                # Outside Mac it runs from a staged copy (app, below), as
+                # saved: the panel must not show this Mac's default.
+                case "$file" in "$HOME"/Mac/*) ;; *) shareable=staged;; esac;;
         esac
         case "$key" in *[!0-9a-f]*|'') exit 1;; esac
         [ "${#key}" = 16 ] || exit 1
