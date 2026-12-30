@@ -93,6 +93,10 @@ mac_oom_first() { echo "${1:-1000}" > /proc/self/oom_score_adj 2>/dev/null || :;
 # launch's first line: the log may still hold the last launch's lines),
 # that the Mac is idle or has ended, at the latest after 900 s. Only
 # processes named deskindex that belong to UID are stopped or continued.
+# The wait forks nothing while it waits, as a fork and exec costs 100-120
+# ms on a 68030: the shell's read follows the log on fd 5 as it grows, and
+# pauses 2 s at a time with a read with a timeout (BusyBox ash's read -t)
+# on fd 6, a FIFO nobody writes (sleep if that does not work).
 index_pause() { # UID
     [ "$(mem_env COPLAND_INDEX_PAUSE)" = 1 ] || return 0
     # (pidof: no fork per process, which costs seconds on a 68030)
@@ -115,12 +119,40 @@ index_resume_after() { # UID LOG MARK PIDS
         u=$1 log=$2 mark=$3; shift 3
         trap 'index_resume "$u" "$@"' EXIT
         trap 'exit 0' HUP INT TERM
-        i=0
-        while [ $i -lt 900 ]; do
-            awk -v m="$mark" 'index($0, m) { f = 1; next }
-                f && /idle [0-9.]+ s after start|restore: first idle|snapshot taken|ended after|could not start/ { ok = 1; exit }
-                END { exit !ok }' "$log" 2>/dev/null && break
-            sleep 2; i=$((i + 2))
+        fifo=/run/copland/.index-nap.$$.$u nap=
+        if mkfifo -m 600 "$fifo" 2>/dev/null; then
+            { command exec 6<> "$fifo"; } 2>/dev/null && nap=1
+            rm -f "$fifo"
+        fi
+        read -r t _ < /proc/uptime; end=$(( ${t%.*} + 900 ))
+        seen= open= part=
+        while :; do
+            # Until this launch's first line is in it, the log may still be
+            # the last launch's, about to be emptied by macbox-logcap: read
+            # it again from its start each time
+            if [ -z "$seen" ]; then
+                open= part=
+                [ -f "$log" ] && { command exec 5< "$log"; } 2>/dev/null && open=1
+            fi
+            while [ -n "$open" ]; do
+                IFS= read -r l <&5 || { part=$part$l; break; }
+                l=$part$l part=
+                case $l in *"$mark"*) seen=1; continue;; esac
+                [ -n "$seen" ] || continue
+                case $l in
+                *'restore: first idle'*|*'snapshot taken'*|*'ended after'*|*'could not start'*) exit 0;;
+                *'idle '[0-9.]*' s after start'*)
+                    n=${l#*idle }; n=${n%% s after start*}
+                    case $n in ''|*[!0-9.]*) ;; *) exit 0;; esac;;
+                esac
+            done
+            read -r t _ < /proc/uptime; [ "${t%.*}" -lt "$end" ] || exit 0
+            if [ -n "$nap" ]; then
+                read -r -t 2 _ <&6 2>/dev/null
+                [ $? -gt 128 ] || { nap=; sleep 2; }
+            else
+                sleep 2
+            fi
         done
     ) < /dev/null > /dev/null 2>&1 &
 }

@@ -104,6 +104,10 @@ int16 SerialOpen(uint32 pb, uint32 dce, int port)
 		WriteMacInt32(output_dt + serdtCode + 4, 0x207808fc);	// move.l	JIODone,a0
 		WriteMacInt16(output_dt + serdtCode + 8, 0x4ed0);		// jmp		(a0)
 
+		// macbox: both deferred tasks are run as code: push them out of a
+		// copyback data cache and drop stale instruction-cache lines.
+		FlushCodeCache(Mac2HostAddr(input_dt), SIZEOF_serdt * 2);
+
 		the_port->is_open = true;
 		return noErr;
 	}

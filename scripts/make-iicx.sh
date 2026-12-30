@@ -43,5 +43,8 @@ unset CMDLINE RECORDED_CMDLINE PHOTOSHOP_MB OTBASE
 export BOOTLINUX="$work/BootLinux.bin" MAC_MINIMAL=0 MAC_ON_DEMAND=1
 export APPSET=minimal APPBASE=${APPBASE:-${COPLAND_SYSTEM753:-out/system753}/minimal.dsk}
 export SCREEN=${SCREEN:-640x480} RAMSIZE=${RAMSIZE:-6} ROOT_MB=${ROOT_MB:-320}
+# The IIcx is on the small memory tier: its 16 MB swap file comes written
+# with the image, so its first boot only runs mkswap (S07swap)
+export SWAP_MB=${SWAP_MB:-16}
 scripts/make-hda.sh "$out"
 echo "IIcx disk prepared. A stock IIcx requires MODE32 7.5 and 32-bit addressing."

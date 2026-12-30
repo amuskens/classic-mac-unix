@@ -3006,7 +3006,8 @@ static void client_message(int slot)
 			box_open(sess_uid, &m.box, 0);
 		else {
 			int shared = m.box.shareable == BOX_ROUTE_BLUEBOX ? 1
-			           : m.box.shareable == BOX_ROUTE_PRIVATE ? 0 : box_shared(sess_uid, m.box.key);
+			           : m.box.shareable == BOX_ROUTE_PRIVATE ? 0
+			           : box_shared(sess_uid, m.box.key, m.box.shareable == BOX_ROUTE_SAVED_ONLY);
 			struct desk_hdr answer = {DESK_BOX_ROUTE, sizeof answer, shared};
 			if (shared) plat_command(CMD_MACOS);
 			else if (!strncmp(m.box.key, "p-", 2) && route_app_ok(m.box.key + 2) &&
@@ -3948,7 +3949,7 @@ static void preload_tick(uint32_t now)
 	char *app = preload.apps[preload.next++];
 	char key[DESK_APP_LEN+2];
 	snprintf(key, sizeof key, "p-%.15s", app);
-	if (box_shared(sess_uid, key)) { preload.retry = 0; return; }
+	if (box_shared(sess_uid, key, 0)) { preload.retry = 0; return; }
 	char *args[] = {"/usr/bin/desk", "snapshots", "--auto", app, NULL};
 	pid_t pid = spawn_argv(args);
 	if (pid > 0) preload.child = pid;

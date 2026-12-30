@@ -2311,7 +2311,9 @@ a read-only CD. See [Networking](networking.md) for a browser example.
   [App Macs](app-macs.md#private-macs-without-the-finder)).
 * Opening an installer (a name containing Install or Setup, or a .sea
   file) first asks where it installs. **Own MacBox**, the default (Return),
-  runs it as below. **Bluebox** runs it in the Bluebox, onto the Bluebox's
+  runs it as below; on a 68030 with more than 24 MB the default is
+  **Bluebox** instead ([Sharing the
+  Bluebox](control-panels.md#sharing-the-bluebox)). **Bluebox** runs it in the Bluebox, onto the Bluebox's
   disk, as on a real Mac: its extensions and control panels load for
   every application in the Bluebox, and an installer that asks to restart
   restarts the Bluebox and quits the applications in it. Copland watches
@@ -2359,7 +2361,17 @@ host archive checks and `make -C desktop test` for window management tests.
 that the Bluebox's window is called Bluebox, that `desk box-route` takes
 `bluebox` and `private` for one request, that SimpleText opens in its own
 MacBox or in the Bluebox as asked, and that an installer run in the Bluebox
-is opened by its Finder while desk-local watches its catalog. hfsutils
+is opened by its Finder while desk-local watches its catalog. Its last
+step rewrites `/run/copland/macbox.env` to describe a 68030 with more than
+24 MB (QEMU's q800 is a 68040) and checks the default of [Sharing the
+Bluebox](control-panels.md#sharing-the-bluebox): an application in Mac
+with nothing saved routes to the Bluebox (`main`), while `desk box-route
+KEY saved`, the word desk-local sends for a staged copy of an application
+from outside Mac, and the SimpleText profile route to their own MacBox
+(`private`); a saved `0 0 0` keeps the application in its own MacBox, and
+with the 13 to 24 MB tier it keeps its own MacBox too. `saved` means the
+saved setting only, without this Mac's default. The test restores the file
+afterwards. hfsutils
 needs a writable `HOME`; run `tools/appmacs/run-across-test.sh` first for
 its disks.
 
