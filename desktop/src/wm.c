@@ -2102,12 +2102,30 @@ static void update_cursor_visibility(void)
 	cursor_visibility(inside);
 }
 
+/* The label shows hours and minutes, so look again just after the next
+ * minute begins rather than every second: on a quiet desktop this was
+ * desk's only wakeup, about 1 a second. The next minute is the wall
+ * clock's, so a clock set by Date & Time calls wm_clock_set(). */
+unsigned wm_clock_wait_ms(const struct timespec *wall)
+{
+	unsigned into = (unsigned)(wall->tv_sec % 60) * 1000u + (unsigned)(wall->tv_nsec / 1000000);
+	if (into >= 60000) into = 59999;
+	return 60000 - into + 20;	/* 20 ms past the minute: the label has changed */
+}
+void wm_clock_set(void)
+{
+	clock_text[0] = 0;
+	clock_next = 0;
+}
 static int update_menu_clock(uint32_t now)
 {
-	time_t stamp = time(NULL);
+	struct timespec wall;
 	struct tm tm;
 	char label[6];
-	clock_next = now + 1000;
+	if (clock_gettime(CLOCK_REALTIME, &wall)) wall.tv_sec = time(NULL), wall.tv_nsec = 0;
+	time_t stamp = wall.tv_sec;
+	clock_next = now + wm_clock_wait_ms(&wall);
+	if (!clock_next) clock_next = 1;	/* 0 means "now" */
 	if (!localtime_r(&stamp, &tm)) return 0;
 	prefs_clock_label(&tm, label);
 	if (!strcmp(label, clock_text)) return 0;

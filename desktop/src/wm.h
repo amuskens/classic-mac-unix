@@ -259,6 +259,11 @@ int wm_switch_order(Win **out, int max, int *nmacs);
 void wm_switch(int dir);		/* Command-Tab: +1 next, -1 previous */
 int wm_timeout(uint32_t now);		/* ms until wm_tick() is due, -1 = never */
 int wm_energy_level(void);		/* 0 on, 1 dimmed, 2 off */
+/* The menu-bar clock wakes desk once a minute, WALL's ms to the next
+ * minute; wm_clock_set() after the clock was set reads it again now. */
+struct timespec;
+unsigned wm_clock_wait_ms(const struct timespec *wall);
+void wm_clock_set(void);
 void wm_tick(uint32_t now);
 
 /* A server-owned window showing wrapped text. */

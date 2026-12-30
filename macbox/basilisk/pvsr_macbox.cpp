@@ -60,6 +60,8 @@
 // macbox_vcpu (main_macbox.cpp, C linkage): the virtual SR is its first
 // word, the pending levels the second.
 extern "C" char macbox_vcpu[];
+extern "C" void EmulOpIrqEntry(void);	// asm_support.S
+extern "C" { uint32 macbox_irq_jsr; }	// 60 Hz EMUL_OPs taken by the JSR (SIGUSR2)
 
 #define PV_AREA_SIZE	0x10000
 #define ROM_AREA_SIZE	0x100000	// ROM_MAX_SIZE in main_macbox.cpp
@@ -369,6 +371,58 @@ static uint32 emit_window(uint32 start, const uint16 *code, int len)
 	return at;
 }
 
+/*
+ *  The 60 Hz handler's EMUL_OP. Basilisk's patch_rom_32 (rom_patches.cpp)
+ *  writes NOP; NOP; EMUL_OP_IRQ; TST.L D0; BEQ.S at ROM+a296. The first six
+ *  bytes become JSR stub.L, the stub (in the trampoline area, so that the
+ *  ROM holds no address of macbox's code and the area's CRC covers it, see
+ *  PvsrSnapshotIdent) is JMP EmulOpIrqEntry.L. The JSR pushes ROM+a29c, the
+ *  PC after the EMUL_OP, so EmulOp() sees the same registers and the TST.L
+ *  D0 after it runs as before: one kernel entry less per interrupt.
+ *  MACBOX_PVSR_IRQ=0 keeps the EMUL_OP.
+ */
+static const pv_site pv_irq_site = { 0xa296, 6, { 0x4e71, 0x4e71, 0x7129 }, "60 Hz EMUL_OP_IRQ" };
+
+static void pv_install_irq_call(int &skipped)
+{
+	const pv_site &s = pv_irq_site;
+	const char *e = getenv("MACBOX_PVSR_IRQ");
+	const char *why = e && strcmp(e, "0") == 0 ? "off (MACBOX_PVSR_IRQ=0)" : NULL;
+	uint16 *site = (uint16 *)(ROMBaseHost + s.start);
+	for (int k = 0; !why && k < s.len / 2; k++)
+		if (ntohs(site[k]) != s.bytes[k])
+			why = "different bytes (other ROM, or patched)";
+	for (int k = 2; !why && k < s.len; k += 2)
+		if (is_target(s.start + k))
+			why = "a branch lands inside";
+	if (!why && pv_nsites >= (int)(sizeof pv_done / sizeof pv_done[0]))
+		why = "table full";
+	if (!why && pv_used + 8 > PV_AREA_SIZE)
+		why = "no room";
+	if (why) {
+		skipped++;
+		printf("macbox: pvsr: site ROM+%x (%s) skipped: %s\n", s.start, s.what, why);
+		return;
+	}
+	uint16 *stub = (uint16 *)((uint8 *)pv_base + pv_used);
+	uint32 entry = (uint32)(uintptr_t)EmulOpIrqEntry, at = (uint32)(uintptr_t)stub;
+	stub[0] = 0x4ef9;			// jmp EmulOpIrqEntry.L
+	stub[1] = entry >> 16;
+	stub[2] = entry & 0xffff;
+	pv_used = (pv_used + 6 + 3) & ~3;
+	site[0] = htons(0x4eb9);		// jsr stub.L
+	site[1] = htons(at >> 16);
+	site[2] = htons(at & 0xffff);
+	FlushCodeCache(site, 6);
+	pv_patched &d = pv_done[pv_nsites++];
+	d.start = s.start;
+	d.len = s.len;
+	memcpy(d.bytes, s.bytes, sizeof d.bytes);
+	d.what = s.what;
+	if (getenv("MACBOX_PVSR_DEBUG"))
+		printf("macbox: pvsr: site ROM+%x (%s) -> %08x\n", s.start, s.what, at);
+}
+
 void PvsrInstall(void)
 {
 	const char *e = getenv("MACBOX_PVSR");
@@ -439,6 +493,7 @@ void PvsrInstall(void)
 		memcpy(d.bytes, s.bytes, sizeof d.bytes);
 		d.what = s.what;
 	}
+	pv_install_irq_call(skipped);
 	free(rom_targets);
 	FlushCodeCache(pv_base, PV_AREA_SIZE);
 	printf("macbox: paravirtual SR patches: %d ROM sites (%d skipped), %u bytes of trampolines at %08x\n",

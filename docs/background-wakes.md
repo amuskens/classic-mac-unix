@@ -48,6 +48,29 @@ wakes the poll at once and restores 100 ms, as before. What does get later:
   program copying by itself): up to 2 s instead of 0.5 s. A copy made with
   the keyboard or the mouse, and every focus change, still goes at once.
 
+**Shape scan of an app Mac that computes.** An app Mac with windows in
+front scans its window shapes every 35 ms. Once desk has been told it is
+busy (`DESK_BUSY`) and nothing has come from desk for 0.7 s, the scan
+used to slow to 100 ms; it now waits 500 ms (`MACBOX_SCAN_COMPUTING_MS`),
+under the quiet scan's rules: only while the Mac's ticks run (a stalled
+tick count gets its 100 ms checks for the tick watchdog), and never
+longer than `CrashQuietMs()` allows. The Window Manager calls the Mac
+makes still publish their shapes from the Mac thread (`DeskWmEnd`), at
+once. A wake pipe ends the wait early when the Mac reaches an idle point
+again (`DeskIdleAgain`: back to 35 ms at once) and when macbox stops
+(`DeskVideoExit`), so quitting is not delayed. What gets later while the
+Mac computes: a window that changes without a Window Manager call shows
+up to 500 ms late, the Mac's clipboard reaches desk up to 500 ms late,
+and the tick watchdog's first look at a stall up to 0.5 s later. The
+input thread logs the interval at start and, at the end, how many long
+waits it made and how many early wakes it had. A Mac stopped with a
+signal never logs that end line, so each busy stretch (`DESK_BUSY`) of a
+second or more also gets a line when it ends (`window shape scan: busy
+5.2 s, 12 scans, 9 computing, 9 long`): with 100 ms the long count is 0.
+`tools/desktop/scan-computing-test.py` checks in QEMU that the Bluebox and
+an app Mac's document window follow a drag and that the app Mac quits
+cleanly, with `--scan-ms` or `--switch-file` for the other settings.
+
 **slirp.** `slirp_select_fill()` returns -1 only when slirp has no timer to
 run: no TCP socket, no IP fragment and no UDP socket that expires. Every
 event then arrives through a descriptor (a frame from the Mac, the
@@ -70,6 +93,45 @@ inotify (on the descriptor of its search-index watch), so it learns when the
 hint is removed and runs the checks at once, instead of at its next event.
 With that the interval is 30 s. Without the watch (no inotify) it stays 6 s.
 
+## A quiet desktop
+
+With no Mac running and nobody at the keyboard, desk itself woke about once
+a second for the menu-bar clock, although the clock shows only hours and
+minutes. It now looks at the clock just after each minute begins
+(`wm_clock_wait_ms`, 20 ms past the minute). It reads the clock again at
+once when the time zone changes in Date & Time, and when anything sets the
+clock (Date & Time, `set-clock`'s NTP step after DHCP, `date -s`): desk
+keeps a wall-clock timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which the
+kernel cancels on every clock step.
+
+Signals (a child's exit, SIGTERM at shutdown, SIGUSR1) set a flag and also
+write a byte to a pipe in the poll set. Before, a signal that came while
+desk was busy outside `poll()` waited for the next wakeup, at most a second
+away; with sleeps of up to a minute it now ends the next poll at once. The Finder's preloading of snapshots, which
+used to ride on that wakeup, has its own deadline (`preload_timeout`).
+
+About This Computer was the larger cost. On the IIcx (16 MHz 68030,
+December 2026) it took a quarter of the machine while it stayed open,
+because every 2 s it drew the whole window again, the emblem as about 4,200
+one-pixel fills, and sent all 380 x 240 pixels to the screen. Now the fixed
+part is drawn once. Each line that can change keeps the text it showed, and
+only a line whose figures changed is drawn and sent. It refreshes every 2 s
+while it is in front, every 6 s behind another window, and not at all while
+the screen is off. Brought to the front, it refreshes at once.
+
+QEMU q800, 32 MB, `desktop` with no Mac, 120 s with no input
+(out/iicx-ux/idle-wakes; `idle-sample` reads `/proc`):
+
+| case | desk wakes/s before | after | desk CPU before | after |
+|---|---|---|---|---|
+| idle desktop, full speed | 1.01 | 0.02 | 0.08% | 0.00% |
+| About open, full speed | 1.47 | 0.53 | 7.83% | 0.02% |
+| About open, `-icount 8` (about 3.9 MIPS) | 1.71 | 0.60 | 11.75% | 1.74% |
+
+QEMU is not a 68030 and its frame buffer is not a NuBus card, so these are
+not the IIcx's figures. The Finder's idle checks (0.68 wakes/s) and the
+Wi-Fi adapter's reads are unchanged here.
+
 ## Switches
 
 | switch | default | effect |
@@ -81,6 +143,8 @@ With that the interval is 30 s. Without the watch (no inotify) it stays 6 s.
 | `DESK_FINDER_QUIET_MS=6000` | 30000 | the Finder's idle checks under the quiet hint (1500-60000) |
 | `/etc/desk/no-quiet-wakes` | absent | the Finder's 6 s |
 | `MACBOX_QUIET_SCAN=0`, `/etc/macbox/no-quiet-scan` | on | the input thread scans every 100 ms (#134) |
+| `MACBOX_SCAN_COMPUTING_MS=100` | 500 | an app Mac's shape scan while it computes (100-5000; 100 is the earlier behaviour) |
+| `/etc/macbox/no-computing-scan` | absent | the same as `MACBOX_SCAN_COMPUTING_MS=100`, read when the Mac starts |
 
 ## Measurements
 

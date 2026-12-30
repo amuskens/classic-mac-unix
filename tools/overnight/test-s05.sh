@@ -4,7 +4,14 @@
 #   tools/overnight/test-s05.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" \
+# The S05machine from before it read /proc and /sys with the shell's own
+# read (awk, sed, cat and tr), at a fixed commit, for the same-output
+# checks at the end. A checkout without that commit skips them.
+s05_before=8ea278a
+old=$(mktemp "${TMPDIR:-/tmp}/s05-old.XXXXXX")
+trap 'rm -f "$old"' EXIT
+git show "$s05_before:rootfs/etc/init.d/S05machine" > "$old" 2>/dev/null || : > "$old"
+docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" -v "$old:/S05old:ro" \
     -v "$PWD/rootfs/usr/sbin/copland-overnight:/overnight:ro" alpine sh -s <<'SH'
 set -u
 fails=0
@@ -187,6 +194,53 @@ check "noprovision: Wi-Fi profiles kept" '[ -e /t/o/etc/bluescsi-wifi/0-0-4-0 ]'
 mk /t/r "IIcx" 68030 68882 20 8 640x480 "Toby" g
 chmod 0555 /t/r/var/lib 2>/dev/null; mkdir -p /t/r/var/lib; chmod 0555 /t/r/var/lib
 check "never fails the boot" 'COPLAND_TEST_ROOT=/t/r sh /S05 > /dev/null 2>&1'
+# The ROM's checksum: summed once, then taken from rom.cksum while the
+# ROM's inode, size and times stay; a new ROM is summed again
+mk /t/rom "IIcx" 68030 68882 17 8 640x480 "Toby" 3
+mkdir -p /t/rom/etc/macbox; head -c 300000 /dev/urandom > /t/rom/etc/macbox/ROM
+COPLAND_TEST_ROOT=/t/rom sh /S05 > /dev/null 2>&1
+want=$(cksum < /t/rom/etc/macbox/ROM | awk '{print $1 "/" $2}')
+check "ROM checksum as cksum prints it" '[ "$(v /t/rom/var/lib/copland/machine.txt ROM_CKSUM)" = "$want" ]'
+check "ROM checksum kept with the ROM's identity" '[ "$(cut -d" " -f2 /t/rom/var/lib/copland/rom.cksum)" = "$want" ]'
+sed -i 's# [^ ]*$# 1/2#' /t/rom/var/lib/copland/rom.cksum
+COPLAND_TEST_ROOT=/t/rom sh /S05 > /dev/null 2>&1
+check "unchanged ROM: the kept checksum, not summed again" '[ "$(v /t/rom/var/lib/copland/machine.txt ROM_CKSUM)" = 1/2 ]'
+head -c 300001 /dev/urandom > /t/rom/etc/macbox/ROM.new && mv /t/rom/etc/macbox/ROM.new /t/rom/etc/macbox/ROM
+want=$(cksum < /t/rom/etc/macbox/ROM | awk '{print $1 "/" $2}')
+COPLAND_TEST_ROOT=/t/rom sh /S05 > /dev/null 2>&1
+check "new ROM: summed again" '[ "$(v /t/rom/var/lib/copland/machine.txt ROM_CKSUM)" = "$want" ]'
+rm /t/rom/etc/macbox/ROM
+COPLAND_TEST_ROOT=/t/rom sh /S05 > /dev/null 2>&1
+check "no ROM: empty checksum" 'grep -qx ROM_CKSUM= /t/rom/var/lib/copland/machine.txt'
+
+# The same files as the S05machine of commit 8ea278a (awk, sed, cat and tr) wrote,
+# for ordinary and odd /proc and /sys contents
+same() { # name mk-args...: run both on copies of one made-up Mac
+    n=$1; shift
+    mk /t/new-$n "$@"; mk /t/old-$n "$@"
+    [ -z "${same_hook:-}" ] || { eval "$same_hook /t/new-$n"; eval "$same_hook /t/old-$n"; }
+    COPLAND_TEST_ROOT=/t/new-$n sh /S05 > /t/new-$n.out 2>&1
+    COPLAND_TEST_ROOT=/t/old-$n sh /S05old > /t/old-$n.out 2>&1
+    for f in run/copland/machine run/copland/macbox.env run/copland/desk.env var/lib/copland/machine.txt etc/hostname; do
+        cmp -s /t/new-$n/$f /t/old-$n/$f || { echo "  $n: $f differs"; diff /t/old-$n/$f /t/new-$n/$f | head -5; return 1; }
+    done
+    cmp -s /t/new-$n.out /t/old-$n.out || { echo "  $n: console differs"; diff /t/old-$n.out /t/new-$n.out; return 1; }
+}
+if [ -s /S05old ]; then
+    check "same as before: Quadra 610" 'same q 610 "Quadra 610" 68040 68040 68 8 640x480 DAFB a'
+    check "same as before: IIcx 16 MB" 'same i "IIcx" 68030 68882 12 8 640x480 "Generic NuBus" b'
+    check "same as before: Duo, no FPU" 'same d "PowerBook Duo 230" 68030 none 9 4 640x400 GSC c'
+    check "same as before: odd names" 'same o "IIcx (MODE32) *? [x] ü" 68030 "68882	extra	tabs" 12 8 640x480 "Rops/2 x*" 9'
+    same_hook='odd() { printf "Model:   \t Apple Macintosh Q\nModel:\tsecond\n" > $1/proc/hardware; printf "CPU:68030\nFPU:68882\nMMU:\n" > $1/proc/cpuinfo; : > $1/sys/class/graphics/fb0/virtual_size; }; odd'
+    check "same as before: no tab after FPU:, two Model lines, empty screen size" 'same p "x" 68030 none 12 8 640x480 "x" e'
+    same_hook='nofb() { rm -rf $1/sys/class/graphics/fb0 $1/etc/copland/card; }; nofb'
+    check "same as before: no frame buffer, no card file" 'same n "IIcx" 68030 68882 12 8 640x480 "x" f'
+    same_hook='rom() { mkdir -p $1/etc/macbox; printf "rom bytes" > $1/etc/macbox/ROM; }; rom'
+    check "same as before: with a ROM" 'same r "IIcx" 68030 68882 12 8 640x480 "x" g'
+    same_hook=
+else
+    echo "(no S05machine of commit 8ea278a: the same-output checks are skipped)"
+fi
 echo "failures: $fails"
 exit $fails
 SH

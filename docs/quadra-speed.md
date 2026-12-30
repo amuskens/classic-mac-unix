@@ -701,9 +701,9 @@ Now (`BackgroundPace` in `macbox/basilisk/wait_pace.h`, host test
   `MACBOX_WAIT_PACE=0`. Read at the Mac's first background visit; the
   log then says `macbox: background wait pace on` or `off` once.
   `macbox-local` and `macbox-app` pass neither variable from the kernel
-  command line or `/run/macbox-switches` (they pass only `MACBOX_TT` and
-  `MACBOX_KFLUSH`), so on the Mac the switch is the file: create or
-  remove it, then start the Mac again.
+  command line or `/run/macbox-switches` (they pass only `MACBOX_TT`,
+  `MACBOX_KFLUSH` and `MACBOX_KFPU`), so on the Mac the switch is the
+  file: create or remove it, then start the Mac again.
 - **Counters.** At most every 10 s, and only when a count changed, the
   log gets `macbox: background pace: skipped busy N timing N, naps held
   N` (totals since the Mac started). "Naps held" counts visits whose
