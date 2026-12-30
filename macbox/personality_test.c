@@ -15,7 +15,9 @@
  *    fork inheritance, exec clearing, DISABLE.  Cache instructions
  *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
  *    the kernel's BlockMove flush and line/page pushes (M68K_MACOS_F_KFLUSH,
- *    68040, root), and the SIGILL fallbacks for an unusable vector table.
+ *    68040, root), FSAVE -(SP)/FRESTORE (SP)+ of an idle or null frame
+ *    (M68K_MACOS_F_FPUIDLE), and the SIGILL fallbacks for an unusable
+ *    vector table.
  * 4. Fast-path timings, printed in trapbench's format.
  *
  * Exit status: 0 all passed, 1 a check failed, 3 kernel lacks the prctl.
@@ -88,6 +90,7 @@ struct m68k_macos_vcpu {
 #define M68K_MACOS_F_FASTASM	0x10	/* patches/kernel/0070 */
 #define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
 #define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0100 */
+#define M68K_MACOS_F_FPUIDLE	0x80	/* patches/kernel/0238 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -123,6 +126,8 @@ void pop_sr_on(uint32_t sp), emulop_on(uint32_t sp), ori_sr_try(void), call_page
 void pop_sr_back(void), emulop_on_back(void), ori_sr_back(void), call_page_back(void);
 uint32_t rte_on(uint32_t sp);
 void rte_back(void);
+uint32_t fsave_on(uint32_t sp), frestore_on(uint32_t sp);
+void fsave_back(void), frestore_back(void);
 volatile uint32_t page_saved_sp;
 volatile uint32_t emulop_count, emulop_pc;
 long kflush_call(uint32_t start, uint32_t len), kflush_lines(uint32_t addr);
@@ -470,6 +475,29 @@ __asm__(
 "call_page_back:\n"
 "	movel	page_saved_sp,%sp\n"
 "	rts\n"
+/* FSAVE -(SP) / FRESTORE (SP)+ with A7 = the argument; returns A7 after
+ * it.  A SIGILL (declined) continues at the *_back label with A7 as the
+ * kernel left it. */
+"	.globl fsave_on\n"
+"fsave_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xf327\n"
+"	.globl fsave_back\n"
+"fsave_back:\n"
+"	movel	%sp,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
+"	.globl frestore_on\n"
+"frestore_on:\n"
+"	movel	%sp,%a1\n"
+"	movel	%sp@(4),%sp\n"
+"	.short	0xf35f\n"
+"	.globl frestore_back\n"
+"frestore_back:\n"
+"	movel	%sp,%d0\n"
+"	movel	%a1,%sp\n"
+"	rts\n"
 
 "	.globl aline_insn\n"
 "aline_insn:\n"
@@ -515,6 +543,7 @@ static unsigned long base_flags = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_
 static volatile uint32_t fault_resume;	/* SIGILL on a bad stack: continue here */
 static volatile unsigned long fault_sigills;
 static volatile uint32_t fault_sp;		/* A7 at the deliberate SIGILL */
+static volatile int fault_si_code;		/* and its si_code */
 static volatile uint32_t segv_resume;	/* SIGSEGV expected: continue here */
 static volatile unsigned long segv_count;
 static volatile uint32_t segv_pc, segv_sp, segv_addr;
@@ -527,10 +556,11 @@ static void on_sigill(int sig, siginfo_t *si, void *uc_)
 	uint16_t *pc = (uint16_t *)g[R_PC];
 	uint16_t op = pc[0];
 
-	(void)sig; (void)si;
+	(void)sig;
 	if (fault_resume) {		/* deliberate: the guest stack is unwritable */
 		fault_sigills++;
 		fault_sp = g[R_SP];
+		fault_si_code = si->si_code;
 		g[R_PC] = fault_resume;
 		fault_resume = 0;
 		return;
@@ -1689,6 +1719,8 @@ static struct m68k_macos_vcpu *vcpu_on(uint8_t *pg, int off, unsigned long flags
 	return t;
 }
 
+static int has_fpu(void);
+
 static void fault_tests(void)
 {
 	static uint8_t fstack[2048] __attribute__((aligned(4)));
@@ -1873,6 +1905,48 @@ static void fault_tests(void)
 	segv_resume = 0;
 	munmap(pg, 8192);
 
+	/* [.Lmf21] FSAVE -(SP) with A7 at the start of a writable page and
+	 * the page below read-only; [.Lmf22] FRESTORE (SP)+ from an
+	 * unreadable page, and of a frame that runs into an unmapped page */
+	if (!has_fpu()) {
+		printf("  (no FPU: FSAVE is an F-line trap, [mf21]/[mf22] skipped)\n");
+	} else if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			       fl | M68K_MACOS_F_FPUIDLE) != 0) {
+		printf("  (F_FPUIDLE refused; kernel without 0238, skipped)\n");
+	} else {
+		uint32_t sp;
+
+		fs = fault_sigills;
+		a0 = macos_vcpu.n_priv;
+		pg = map2(PROT_READ, -1);
+		fault_resume = (uint32_t)fsave_back;
+		sp = fsave_on((uint32_t)pg + 4096);
+		check(fault_sigills == fs + 1 && fault_sp == (uint32_t)pg + 4096 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mf21] FSAVE -(SP), the page below read-only: SIGILL, A7 kept");
+		expected_slow++;
+		munmap(pg, 8192);
+		pg = map2(PROT_NONE, -1);
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on((uint32_t)pg + 2048);
+		check(fault_sigills == fs + 2 && fault_sp == (uint32_t)pg + 2048 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mf22] FRESTORE (SP)+, stack unreadable: SIGILL, A7 kept");
+		expected_slow++;
+		munmap(pg, 8192);
+		pg = map2(-1, PROT_NONE);
+		*(uint16_t *)(pg + 4094) = 0x4100;	/* half an idle frame */
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on((uint32_t)pg + 4094);
+		check(fault_sigills == fs + 3 && fault_sp == (uint32_t)pg + 4094 &&
+		      sp == fault_sp && macos_vcpu.n_priv == a0,
+		      "[mf22] FRESTORE (SP)+ of a frame cut by the page end: SIGILL");
+		expected_slow++;
+		fault_resume = 0;
+		munmap(pg, 8192);
+		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
+	}
+
 	if (asm_mode) {			/* EMUL_OP (0071): the C path has none */
 		fs = fault_sigills;
 		pg = map2(-1, -1);
@@ -1904,6 +1978,129 @@ static void fault_tests(void)
 	}
 	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
 	check(macos_vcpu.sr == 0x2000, "vSR untouched by all of it");
+}
+
+/*
+ * FSAVE -(SP) / FRESTORE (SP)+ (M68K_MACOS_F_FPUIDLE, patch 0238): as
+ * macbox's SIGILL handler does them, FSAVE pushes the 68040 idle frame
+ * $41000000 and FRESTORE pops an idle or a null frame, with no signal and
+ * without touching the FPU.  Any other frame, and both instructions
+ * without the flag, are declined: SIGILL with A7 as it was.  They come
+ * through the privilege violation vector on a CPU with an FPU.  Without
+ * one (68LC040, "FPU: none" in /proc/cpuinfo) FSAVE is an F-line trap,
+ * the flag does nothing and only the SIGILL checks run.  The math
+ * emulator also reports such an F-line FSAVE with si_code ILL_PRVOPC
+ * (fpemu_unimplemented), so the si_code alone does not tell the two
+ * apart.  QEMU's FPU frames are not a real 68040's, but only the
+ * kernel's own constant is pushed here, so that does not matter.
+ */
+static int has_fpu(void)
+{
+	char line[128];
+	int fpu = 0;
+	FILE *f = fopen("/proc/cpuinfo", "r");
+
+	while (f && fgets(line, sizeof line, f))
+		if (!strncmp(line, "FPU:", 4)) {
+			char *n = line + 4;
+
+			while (*n == ' ' || *n == '\t')
+				n++;
+			fpu = strncmp(n, "none", 4) != 0;
+		}
+	if (f)
+		fclose(f);
+	return fpu;
+}
+
+static void fpuidle_tests(struct m68k_macos_vcpu *v)
+{
+	static uint32_t fstk[16] __attribute__((aligned(4)));
+	uint32_t top = (uint32_t)&fstk[8], sp, p0, s0;
+	unsigned long fs, u0 = unexpected_sigill;
+	unsigned bad = 0;
+	int fpu = has_fpu();
+
+	printf("FSAVE/FRESTORE of an idle FPU (M68K_MACOS_F_FPUIDLE)\n");
+	/* without the flag: declined, SIGILL as before */
+	fstk[7] = 0xdeadbeef;
+	fs = fault_sigills;
+	s0 = v->n_slow;
+	fault_si_code = 0;
+	fault_resume = (uint32_t)fsave_back;
+	sp = fsave_on(top);
+	check(fault_sigills == fs + 1 && fault_sp == top && sp == top &&
+	      fstk[7] == 0xdeadbeef && (!fpu || v->n_slow == s0 + 1),
+	      "FSAVE -(SP) without F_FPUIDLE: SIGILL, A7 kept");
+	if (fpu)
+		check(fault_si_code == ILL_PRVOPC, "FSAVE comes as a privilege violation (ILL_PRVOPC)");
+	printf("  (FSAVE: si_code %d, FPU %s)\n", fault_si_code, fpu ? "present" : "none");
+	if (fpu)
+		expected_slow++;	/* else F-line: not a fast-path decline */
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(fault_sigills == fs + 2 && fault_sp == top - 4 && sp == top - 4,
+	      "FRESTORE (SP)+ without F_FPUIDLE: SIGILL, A7 kept");
+	if (fpu)
+		expected_slow++;
+	fault_resume = 0;
+	if (!fpu) {
+		printf("  (no FPU: FSAVE is an F-line trap, F_FPUIDLE checks skipped)\n");
+		return;
+	}
+
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			base_flags | M68K_MACOS_F_FPUIDLE) != 0) {
+		printf("  (F_FPUIDLE refused: %s; kernel without 0238, skipped)\n", strerror(errno));
+		return;
+	}
+	{
+		unsigned long p = 0;
+
+		check(macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0) ==
+		      (long)(base_flags | M68K_MACOS_F_FPUIDLE), "PR_M68K_MACOS_GET has F_FPUIDLE");
+	}
+	fs = fault_sigills;
+	p0 = v->n_priv;
+	s0 = v->n_slow;
+	fstk[7] = 0xdeadbeef;
+	fstk[8] = 0x5a5a5a5a;
+	fault_resume = (uint32_t)fsave_back;	/* a SIGILL would end here */
+	sp = fsave_on(top);
+	check(sp == top - 4 && fstk[7] == 0x41000000 && fstk[8] == 0x5a5a5a5a &&
+	      v->n_priv == p0 + 1 && fault_sigills == fs && unexpected_sigill == u0,
+	      "FSAVE -(SP): idle frame $41000000, A7 - 4, no signal");
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(sp);
+	check(sp == top && v->n_priv == p0 + 2 && fault_sigills == fs,
+	      "FRESTORE (SP)+ of the idle frame: A7 + 4, no signal");
+	fstk[7] = 0;
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(sp == top && v->n_priv == p0 + 3 && fault_sigills == fs,
+	      "FRESTORE (SP)+ of a null frame: A7 + 4, no signal");
+	/* a 68881/2 idle frame, never one the kernel pushed: declined */
+	fstk[7] = 0x1f180000;
+	fault_resume = (uint32_t)frestore_back;
+	sp = frestore_on(top - 4);
+	check(fault_sigills == fs + 1 && fault_sp == top - 4 && sp == top - 4 &&
+	      v->n_priv == p0 + 3 && v->n_slow == s0 + 1,
+	      "FRESTORE (SP)+ of a $1F180000 frame: SIGILL, A7 kept");
+	expected_slow++;
+	/* the ROM's pair, many times: A7 ends where it started */
+	fault_resume = (uint32_t)fsave_back;
+	for (int i = 0; i < 1000; i++) {
+		sp = fsave_on(top);
+		if (sp != top - 4 || fstk[7] != 0x41000000)
+			bad++;
+		fstk[7] = i & 1 ? 0 : 0x41000000;
+		if (frestore_on(sp) != top)
+			bad++;
+	}
+	check(!bad && fault_sigills == fs + 1 && v->n_priv == p0 + 3 + 2000 &&
+	      unexpected_sigill == u0, "1000 FSAVE/FRESTORE pairs: no signal, counted");
+	fault_resume = 0;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, base_flags);
 }
 
 /* Patch 0085 takes D0..D5 from mactrap's MOVEM save area. D6/D7 use
@@ -2218,6 +2415,8 @@ static void tests(void)
 		}
 	}
 
+	fpuidle_tests(v);
+
 	printf("TRAP #n from the guest code range\n");
 	{
 		long d0;
@@ -2356,7 +2555,7 @@ static void tests(void)
 		      p == (unsigned long)&macos_vcpu, "PR_M68K_MACOS_GET");
 		check(macos_prctl(PR_M68K_MACOS_ENABLE, 2, M68K_MACOS_F_ALINE) == -1 &&
 		      errno == EINVAL, "ENABLE rejects a misaligned block");
-		check(macos_prctl(PR_M68K_MACOS_ENABLE, 0x100000, 0x80) == -1 &&
+		check(macos_prctl(PR_M68K_MACOS_ENABLE, 0x100000, 0x100) == -1 &&
 		      errno == EINVAL, "ENABLE rejects unknown flags");
 	}
 	{
