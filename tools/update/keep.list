@@ -16,6 +16,7 @@ state etc/autologin
 state etc/localtime
 state etc/adjtime
 state etc/hosts
+state etc/hostname
 state etc/resolv.conf
 state etc/remote/*
 state etc/bluescsi-wifi
