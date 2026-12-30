@@ -18,6 +18,16 @@
 # SNAP0=late takes the snapshot after Cmd-R, just before Return, as this
 # script did up to December 2026, for an A/B of the two orders.
 #
+# So with the default order the window from .0 to .1 also holds the
+# opening of the dialog (about 7 s: two clicks, Cmd-R and its drawing).
+# Rates over the window (timer/s, ESP/s, switch_mm/s) and mac_user then
+# include it: compare them only with runs of the same snap0= (the last
+# field of the score line). OUTDIR/TAG-N-MODE.marks has the build
+# machine's clock (seconds) when each snapshot's SSH exec starts and when
+# Return is sent ("snap0 T", "return T", "snap1 T"); the Quadra's uptime
+# at Return is about the .0 uptime plus (return - snap0), to within the
+# SSH exec's start-up, if a rate over the test alone is wanted.
+#
 # Each snapshot reads, in this order, so that rates over the window are
 # taken against the right clock:
 #   /proc/uptime, the cpu line of /proc/stat, the timer, ESP and ADB lines
@@ -105,27 +115,30 @@ valid() {
 			printf "mac_user=%s utime=%d hz=%d %s\n", mac, ut, rate, ok ? "ok" : "INVALID"
 		}' "$1" "$2"
 }
+mark() { python3 -c 'import sys, time; print(sys.argv[1], "%.3f" % time.time())' "$1" >>"$f.marks"; }
 opendialog() { rfb click 320 176 wait 2 click 300 133 wait 1.5 key cmd-r wait 3 move 600 400; }
 mkdir -p "$out"
 i=0
 for mode in "$@"; do
 	i=$((i + 1))
 	f=$out/$tag-$i-$mode
+	rm -f "$f.marks"
 	if [ "${SNAP0:-}" = late ]; then
 		opendialog
-		snap "${TS:-}" "${USR:-}" >"$f.0"
+		mark snap0; snap "${TS:-}" "${USR:-}" >"$f.0"
 	else
-		snap "${TS:-}" "${USR:-}" >"$f.0"
+		mark snap0; snap "${TS:-}" "${USR:-}" >"$f.0"
 		opendialog
 	fi
 	[ -z "${PRE:-}" ] || sleep "$PRE"
+	mark return
 	if [ "$mode" = minimised ]; then
 		rfb key return wait 0.3 key cmd-m wait 45
-		snap "" "${USR:-}" >"$f.1"
+		mark snap1; snap "" "${USR:-}" >"$f.1"
 		rfb move 320 479 wait 2 click "${DOCKX:-470}" "${DOCKY:-458}" wait 4 move 600 400 wait 1
 	else
 		rfb key return wait 45
-		snap "" "${USR:-}" >"$f.1"
+		mark snap1; snap "" "${USR:-}" >"$f.1"
 	fi
 	rfb shot "$f.png"
 	# tsamp writes its file when its TS seconds are up
