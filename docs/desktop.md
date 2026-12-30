@@ -1657,7 +1657,7 @@ these menus in a disposable QEMU overlay.
   resident size (like About This Macintosh), refreshed every 2 s. The
   Bluebox and the app Macs come right after the Desktop, so they are never
   cut off at the bottom, with a gray line under each: its Mac OS RAM size
-  (macbox's `--ramsize`) and how much of it is swapped out. A Mac's number
+  (macbox's `--ramsize`, else the `ramsize` of its `--config` file) and how much of it is swapped out. A Mac's number
   and bar are the macbox process's resident set (VmRSS), what it takes from
   Linux now: the Mac's RAM as far as Mac OS has touched it, the ROM pages,
   macbox itself and the window's pixels (which desk maps too, so they are
