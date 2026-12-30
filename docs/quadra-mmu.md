@@ -90,7 +90,11 @@ fast path handles BlockMove's EmulOp `$7130` (A0 start, A1 length) and
 Both call `macos_flush_user_040()` in `sys_m68k.c`, which is the C
 reference and the implementation: up to 8 lines `CPUSHL BC` each, up to 4
 pages `CPUSHP BC` each, otherwise `CPUSHA BC`. `PTESTR` finds each
-physical page, and pages that are not resident are skipped. Details are in
+physical page, and pages that are not resident are skipped. Since patch
+0239, BlockMove's `$7130` is `CPUSHA BC` instead, as the 68040 ROM does
+(`MACBOX_BLOCKMOVE_FLUSH=range` sets `F_BMRANGE` and keeps the ranged
+push), so `kflush_line` and `kflush_page` now count only the guest's own
+line and page instructions. Details are in
 [kernel-personality.md](kernel-personality.md) section 2.7.
 
 ### 4. Kernel TT window (0101)

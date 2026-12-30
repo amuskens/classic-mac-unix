@@ -323,12 +323,13 @@ for v in $(tr '\0' '\n' < /proc/1/environ | grep '^MACBOX_[A-Za-z0-9_]*=[^ ]*$')
 # set only from box-resolve's answer below, never from the command line
 unset MACBOX_TT_LOW
 unset MACBOX_APP_NAP MACBOX_PRELOAD MACBOX_DESKTOP MACBOX_DESKTOP_DEPTH MACBOX_DESKTOP_TITLE MACBOX_DESKTOP_CLOSE MACBOX_OPEN_DOC
-# /run/macbox-switches: MACBOX_TT, MACBOX_KFLUSH and MACBOX_KFPU without a reboot (docs/quadra-mmu.md)
+# /run/macbox-switches: MACBOX_TT, MACBOX_KFLUSH, MACBOX_KFPU and MACBOX_BLOCKMOVE_FLUSH
+# without a reboot (docs/quadra-mmu.md)
 if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
    [ "$(stat -c %u /run/macbox-switches)" = 0 ]; then
     case "$(stat -c %A /run/macbox-switches)" in
         ?????w????|????????w?) ;;
-        *) for v in $(grep -E '^MACBOX_(TT|KFLUSH|KFPU)=[01]$' /run/macbox-switches || :); do export "$v"; done;;
+        *) for v in $(grep -E '^MACBOX_(TT|KFLUSH|KFPU)=[01]$|^MACBOX_BLOCKMOVE_FLUSH=(all|range)$' /run/macbox-switches || :); do export "$v"; done;;
     esac
 fi
 desk= scanner=

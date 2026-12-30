@@ -617,6 +617,10 @@ int16 CDROMPrime(uint32 pb, uint32 dce)
 				return readErr;
 			}
 		}
+#ifdef MACBOX
+		extern bool MacboxFlushRead(void *buf, size_t len);
+		MacboxFlushRead(buffer, actual);	// code may run from it (main_macbox.cpp)
+#endif
 	} else {
 		return wPrErr;
 	}

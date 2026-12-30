@@ -1,0 +1,147 @@
+Subject: [PATCH] m68k: Mac personality: push the whole cache for BlockMove's flush
+
+The 68040 ROM's BlockMove ends with CPUSHA BC after every move, so it
+writes back the whole data cache and empties both caches, whatever the
+range.  Basilisk replaces that with EmulOp $7130 (A0 start, A1 length),
+and patch 0100 made the kernel push only that range (nothing at all
+for a zero length).  Code that Mac OS or an application made runnable
+through BlockMove's incidental whole-cache push, rather than through a
+flush of its own, can then run from stale instruction cache lines.  This is ROM fidelity, not the fix for the earlier Speedometer window
+loss: that was independently fixed by flushing generated audio glue.
+
+With F_KFLUSH, mactrap now does CPUSHA BC for $7130, as the ROM does,
+continues after the opcode and counts it as n_emulop.  The line and
+page CINV/CPUSH of the guest keep their precise pushes, and scope "all"
+and MOVEC to CACR keep CPUSHA BC.  .Lmac_flush takes the counter
+offset in d4 (.Lmac_flush_count) so that both share it.
+
+New flag M68K_MACOS_F_BMRANGE (0x100, needs F_KFLUSH, EINVAL
+otherwise) keeps 0100's ranged push for $7130, so that the cost can be
+measured A/B on a real 68040 (macbox: MACBOX_BLOCKMOVE_FLUSH=range).
+It is 0x100; patch 0238 uses 0x80 for FPUIDLE, and F_ALL is 0x1ff.
+
+The C path has no $7130 case: there the EmulOp is a SIGILL and macbox
+does the flush, now of the whole cache too.  macos_flush_user_040()
+stays the C reference and implementation of the ranged push.
+
+Expected cost: about 450 BlockMove flushes per 5 s Speedometer test
+on the Quadra 610; each CPUSHA BC is some tens of microseconds plus the
+refills.  Not yet measured.
+
+---
+--- a/arch/m68k/include/uapi/asm/macos.h
++++ b/arch/m68k/include/uapi/asm/macos.h
+@@ -190,13 +190,17 @@
+ 					 * and line/page CINV/CPUSH pushed
+ 					 * by the kernel for just the lines
+ 					 * or pages named, no signal or
+-					 * cacheflush() call */
++					 * cacheflush() call; BlockMove's
++					 * flush is CPUSHA BC (patch 0239) */
+ #define M68K_MACOS_F_FPUIDLE	0x80	/* FSAVE -(A7) pushes the idle frame
+ 					 * $41000000 and FRESTORE (A7)+ pops
+ 					 * an idle or null frame, without
+ 					 * touching the FPU and without a
+ 					 * signal, as macbox's SIGILL path */
+-#define M68K_MACOS_F_ALL	0xff
++#define M68K_MACOS_F_BMRANGE	0x100	/* needs F_KFLUSH: BlockMove's flush
++					 * pushes only A0/A1's range, as
++					 * before patch 0239 (A/B tests) */
++#define M68K_MACOS_F_ALL	0x1ff
+ 
+ /* virtual SR bits */
+ #define M68K_MACOS_SR_T1	0x8000
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -62,7 +62,8 @@
+ 	DEFINE(MACOS_CACR_VALUE, M68K_MACOS_CACR_VALUE);
+ 	DEFINE(MACOS_F_FASTASM_BIT, ilog2(M68K_MACOS_F_FASTASM));
+ 	DEFINE(MACOS_F_KFLUSH_BIT, ilog2(M68K_MACOS_F_KFLUSH));
+ 	DEFINE(MACOS_F_FPUIDLE_BIT, ilog2(M68K_MACOS_F_FPUIDLE));
++	DEFINE(MACOS_F_BMRANGE_BIT, ilog2(M68K_MACOS_F_BMRANGE));
+ #endif
+ 	DEFINE(THREAD_FPREG, offsetof(struct thread_struct, fp));
+ 	DEFINE(THREAD_FPCNTL, offsetof(struct thread_struct, fpcntl));
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -368,15 +368,21 @@
+ 	cmpiw	#2,%d0			| only CACR
+ 	jne	.Lmac_c_restore
+ .Lmac_flush:
+-	| Same as flush_icache(). Never install a guest CACR value.
++	moveq	#MACOS_VCPU_N_PRIV,%d4
++	| d4 counter offset, d5 PC delta.  Same as flush_icache().  Never
++	| install a guest CACR value.
++.Lmac_flush_count:
+ 	tstl	m68k_is040or060
+ 	jeq	1f
+ 	nop
+ 	.word	0xf4f8			| cpusha %bc, preserve assembler FPU mode
+-	jra	.Lmac_next
++	jra	2f
+ 1:	movec	%cacr,%d0
+ 	oriw	#8,%d0			| FLUSH_I
+ 	movec	%d0,%cacr
++2:	movel	%d4,%d0
++	addl	%d5,%sp@(MF_PC)
++	jra	.Lmac_count
+ .Lmac_next:
+ 	addl	%d5,%sp@(MF_PC)
+ 	jra	.Lmac_count_priv
+@@ -442,12 +448,21 @@
+ 	moveal	%d0,%a0
+ .Lmf15:	movesw	%a0@,%d3
+ 	cmpiw	#0x7130,%d3		| BlockMove's cache flush (A0 start,
+-	jne	1f			| A1 length): F_KFLUSH pushes just
+-	btst	#MACOS_F_KFLUSH_BIT,%d1	| those lines or pages here
++	jne	1f			| A1 length), with F_KFLUSH: here
++	btst	#MACOS_F_KFLUSH_BIT,%d1
+ 	jeq	1f
++	moveq	#2,%d5
++	btst	#MACOS_F_BMRANGE_BIT,%d1
++	jne	2f
++	| CPUSHA BC, as the 68040 ROM's own BlockMove does after every
++	| move: code that Mac OS or an application made runnable through
++	| that incidental push (not only the moved range) stays coherent.
++	| A0/A1 are not looked at, so an empty range flushes too.
++	moveq	#MACOS_VCPU_N_EMULOP,%d4
++	jra	.Lmac_flush_count
++2:	| F_BMRANGE: push just those lines or pages (patch 0100)
+ 	movel	%sp@(24),%d3		| guest A0
+ 	movel	%sp@(28),%d4		| guest A1
+-	moveq	#2,%d5
+ 	moveq	#MACOS_VCPU_N_EMULOP,%d0
+ 	jra	.Lmac_kflush
+ 1:	andiw	#0xff00,%d3
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -1141,6 +1141,9 @@
+ 		    (!CPU_IS_040 || !(arg4 & M68K_MACOS_F_CACHE) ||
+ 		     !(arg4 & M68K_MACOS_F_EMULOP)))
+ 			return -EINVAL;
++		/* the ranged BlockMove flush is a variant of F_KFLUSH */
++		if ((arg4 & M68K_MACOS_F_BMRANGE) && !(arg4 & M68K_MACOS_F_KFLUSH))
++			return -EINVAL;
+ 		if (!access_ok(uptr, sizeof(struct m68k_macos_vcpu)))
+ 			return -EFAULT;
+ 		/* the block must be readable and writable now */
+--- a/arch/m68k/kernel/sys_m68k.c
++++ b/arch/m68k/kernel/sys_m68k.c
+@@ -224,11 +224,13 @@
+ 
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ /*
+- * M68K_MACOS_F_KFLUSH (entry.S, mactrap): BlockMove's cache flush
+- * (EmulOp $7130, A0 = start, A1 = length) and a guest CINV/CPUSH with
+- * line or page scope come here straight from the trap, without a
++ * M68K_MACOS_F_KFLUSH (entry.S, mactrap): a guest CINV/CPUSH with
++ * line or page scope comes here straight from the trap, without a
+  * signal or a cacheflush() system call.  Only for the running Mac
+- * process on a 68040 (the flag is refused elsewhere).
++ * process on a 68040 (the flag is refused elsewhere).  BlockMove's
++ * cache flush (EmulOp $7130, A0 = start, A1 = length) comes here only
++ * with M68K_MACOS_F_BMRANGE; otherwise mactrap does CPUSHA BC for it,
++ * as the 68040 ROM's own BlockMove does after every move.
+  *
+  * This C function is both the reference and the implementation; the
+  * host test tools/speed/kflush-test.c holds a copy of the range logic

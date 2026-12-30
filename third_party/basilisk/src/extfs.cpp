@@ -2033,6 +2033,11 @@ static int16 fs_read(uint32 pb)
 	// Read
 	ssize_t actual = extfs_read(fd, Mac2HostAddr(ReadMacInt32(pb + ioBuffer)), ReadMacInt32(pb + ioReqCount));
 	int16 read_err = errno2oserr();
+#ifdef MACBOX
+	extern bool MacboxFlushRead(void *buf, size_t len);
+	if (actual > 0)		// code may run from it (main_macbox.cpp)
+		MacboxFlushRead(Mac2HostAddr(ReadMacInt32(pb + ioBuffer)), actual);
+#endif
 	D(bug("  actual %d\n", actual));
 	WriteMacInt32(pb + ioActCount, actual >= 0 ? actual : 0);
 	uint32 pos = (uint32) lseek(fd, 0, SEEK_CUR);

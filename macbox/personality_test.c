@@ -97,6 +97,7 @@ struct m68k_macos_vcpu {
 #define M68K_MACOS_F_EMULOP	0x20	/* patches/kernel/0071 */
 #define M68K_MACOS_F_KFLUSH	0x40	/* patches/kernel/0100 */
 #define M68K_MACOS_F_FPUIDLE	0x80	/* patches/kernel/0238 */
+#define M68K_MACOS_F_BMRANGE	0x100	/* patches/kernel/0239 */
 
 #define SR_S	0x2000
 #define SR_IPL	0x0700
@@ -391,8 +392,9 @@ __asm__(
 "after_emulop:\n"
 "	rts\n"
 /* BlockMove's tail as patched by Basilisk: A0 start, A1 length, $7130.
- * F_KFLUSH: the kernel pushes the range and continues after it; returns
- * 1 + 2 + 3 (D0 kept, A0 and A1 kept). */
+ * F_KFLUSH: the kernel pushes the whole cache (0239; with F_BMRANGE just
+ * the range) and continues after it; returns 1 + 5 (D0 kept, A0 and A1
+ * kept). */
 "	.globl kflush_call\n"
 "kflush_call:\n"
 "	movel	%sp@(4),%a0\n"
@@ -1661,11 +1663,34 @@ static int cpu_is_040(void)
 	return r;
 }
 
+/* code coherence: rewrite "moveq #k,d0; rts", flush with $7130, run */
+static int kflush_coherence(uint32_t len)
+{
+	uint16_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int bad = 0;
+
+	if (code == MAP_FAILED)
+		return -1;
+	for (int k = 0; k < 2000; k++) {
+		int at = (k * 6) % 2040;
+		code[at] = 0x7000 | (k & 0x7f);
+		code[at + 1] = 0x4e75;
+		kflush_call((uint32_t)&code[at], len);
+		if (((long (*)(void))(void *)&code[at])() != (k & 0x7f))
+			bad++;
+	}
+	munmap(code, 4096);
+	return bad;
+}
+
 /*
  * M68K_MACOS_F_KFLUSH (patch 0100): flag checks, BlockMove's $7130 and
  * line/page CINV/CPUSH pushed in the kernel, and a code-coherence loop
- * (patch code, push it with $7130, run it).  The coherence loop only
- * proves something on a real 68040; QEMU has no caches.
+ * (patch code, push it with $7130, run it).  Since 0239 $7130 is CPUSHA
+ * BC, so the loop also passes a length of 0; with F_BMRANGE it is the
+ * ranged push of 0100.  The coherence loop only proves something on a
+ * real 68040; QEMU has no caches.
  */
 static void kflush_tests(struct m68k_macos_vcpu *v)
 {
@@ -1673,8 +1698,7 @@ static void kflush_tests(struct m68k_macos_vcpu *v)
 	unsigned long u0 = unexpected_sigill;
 	uint32_t e0, p0;
 	long l0, r;
-	int bad = 0, is040 = cpu_is_040();
-	uint16_t *code;
+	int bad, is040 = cpu_is_040();
 
 	printf("kernel cache pushes (M68K_MACOS_F_KFLUSH)\n");
 	check(macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
@@ -1694,9 +1718,33 @@ static void kflush_tests(struct m68k_macos_vcpu *v)
 	check(macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
 			  (fl & ~M68K_MACOS_F_EMULOP) | M68K_MACOS_F_KFLUSH) == -1 && errno == EINVAL,
 	      "F_KFLUSH without F_EMULOP refused");
+	check(macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			  fl | M68K_MACOS_F_BMRANGE) == -1 && errno == EINVAL,
+	      "F_BMRANGE without F_KFLUSH refused");
 	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl | M68K_MACOS_F_KFLUSH);
 	v->emulop_entry = (uint32_t)emulop_entry;
 
+	/* 0239: the whole cache, whatever A0/A1 say */
+	e0 = v->n_emulop;
+	p0 = v->n_priv;
+	emulop_count = 0;
+	r = kflush_call((uint32_t)user_stack, 64);
+	r += kflush_call((uint32_t)user_stack, 0);
+	r += kflush_call(0xfffffff0u, 0x100);
+	check(r == 18 && emulop_count == 0 && v->n_emulop == e0 + 3 && v->n_priv == p0 &&
+	      unexpected_sigill == u0,
+	      "$7130: whole cache in the kernel, no emulop_entry, D0/A0/A1 kept, n_emulop");
+	bad = kflush_coherence(4);
+	bad += kflush_coherence(0);
+	if (bad >= 0)
+		check(!bad, "patched code runs after $7130 with its range and with length 0 (2 x 2000 rounds)");
+
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
+			fl | M68K_MACOS_F_KFLUSH | M68K_MACOS_F_BMRANGE) != 0) {
+		printf("  (F_BMRANGE refused: %s; kernel without 0239, ranged tests skipped)\n",
+		       strerror(errno));
+		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl | M68K_MACOS_F_KFLUSH);
+	}
 	e0 = v->n_emulop;
 	emulop_count = 0;
 	l0 = atc_counter("kflush_line");
@@ -1718,20 +1766,9 @@ static void kflush_tests(struct m68k_macos_vcpu *v)
 	check(r == 7 * ((long)(uint32_t)user_stack + 100) && v->n_priv == p0 + 12 &&
 	      unexpected_sigill == u0, "CPUSHL/CPUSHP/CINVL through A0-A7: emulated, registers kept");
 
-	/* code coherence: rewrite "moveq #k,d0; rts", push with $7130, run */
-	code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (code != MAP_FAILED) {
-		for (int k = 0; k < 2000; k++) {
-			int at = (k * 6) % 2040;
-			code[at] = 0x7000 | (k & 0x7f);
-			code[at + 1] = 0x4e75;
-			kflush_call((uint32_t)&code[at], 4);
-			if (((long (*)(void))(void *)&code[at])() != (k & 0x7f))
-				bad++;
-		}
+	bad = kflush_coherence(4);
+	if (bad >= 0)
 		check(!bad, "patched code runs after the $7130 push (2000 rounds)");
-		munmap(code, 4096);
-	}
 	unexpected_sigill = u0;
 }
 
@@ -3124,7 +3161,8 @@ int main(int argc, char **argv)
 	check(macos_vcpu.n_slow == expected_slow, "kernel counter n_slow = deliberate fallbacks only");
 	/* the IPL-0 subset of the fast-path traps; some tests run at IPL 7 */
 	check(macos_vcpu.n_ipl0 > 0 &&
-	      macos_vcpu.n_ipl0 < macos_vcpu.n_aline + macos_vcpu.n_priv + macos_vcpu.n_trap,
+	      macos_vcpu.n_ipl0 < macos_vcpu.n_aline + macos_vcpu.n_priv + macos_vcpu.n_trap +
+				  macos_vcpu.n_emulop,
 	      "kernel counter n_ipl0 counts only traps at IPL 0");
 
 	/* 4. fast path timings (stats off, as in production) */

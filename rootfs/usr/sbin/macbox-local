@@ -86,15 +86,16 @@ export MACBOX_DESKTOP=/run/desk/socket MACBOX_DESKTOP_CLOSE=shutdown MACBOX_DESK
 unset MACBOX_APP_NAP
 if tr '\0' '\n' </proc/1/environ | grep -qx 'MACBOX_BG_SLEEP=0'; then export MACBOX_APP_NAP=0; fi
 # Address translation switches (docs/quadra-mmu.md): MACBOX_TT and
-# MACBOX_KFLUSH (0 or 1), and MACBOX_KFPU (docs/kernel-personality.md),
-# from the kernel command line, then from /run/macbox-switches, which
-# root may write between runs without a reboot.
-for v in $(tr '\0' '\n' </proc/1/environ | grep -E '^MACBOX_(TT|KFLUSH|KFPU)=[01]$' || :); do export "$v"; done
+# MACBOX_KFLUSH and MACBOX_KFPU (0 or 1), and MACBOX_BLOCKMOVE_FLUSH (all or range,
+# docs/kernel-personality.md), from the kernel command line, then from
+# /run/macbox-switches, which root may write between runs without a reboot.
+sw='^MACBOX_(TT|KFLUSH|KFPU)=[01]$|^MACBOX_BLOCKMOVE_FLUSH=(all|range)$'
+for v in $(tr '\0' '\n' </proc/1/environ | grep -E "$sw" || :); do export "$v"; done
 if [ -f /run/macbox-switches ] && [ ! -L /run/macbox-switches ] &&
    [ "$(stat -c %u /run/macbox-switches)" = 0 ]; then
     case "$(stat -c %A /run/macbox-switches)" in
         ?????w????|????????w?) ;;
-        *) for v in $(grep -E '^MACBOX_(TT|KFLUSH|KFPU)=[01]$' /run/macbox-switches || :); do export "$v"; done;;
+        *) for v in $(grep -E "$sw" /run/macbox-switches || :); do export "$v"; done;;
     esac
 fi
 export MACBOX_DESKTOP_TITLE="${2:-Installer}"

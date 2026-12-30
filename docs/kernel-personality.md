@@ -326,20 +326,56 @@ With `F_KFLUSH` (which needs `F_CACHE` and `F_EMULOP`, and is refused with
 cases without a signal or a `cacheflush()` system call:
 
 - BlockMove's flush, EmulOp `$7130` (A0 = start, A1 = length): the kernel
-  pushes the range and continues after the opcode; it counts as `n_emulop`.
-  Before, the EmulOp went to macbox, which then made a `cacheflush()` call
-  (about 45 us for the call alone on the Quadra 610).
+  does `CPUSHA BC`, as the ROM's own BlockMove does, and continues after the
+  opcode; it counts as `n_emulop` (patch 0239; see below). Before 0100, the
+  EmulOp went to macbox, which then made a `cacheflush()` call (about 45 us
+  for the call alone on the Quadra 610).
 - `CINV`/`CPUSH` with line or page scope: the line or page that An names.
   A `CINV` is pushed too, never invalidated. Scope "all" and `MOVEC Rn,CACR`
   stay `CPUSHA BC`.
 
-Both call `macos_flush_user_040()` (`sys_m68k.c`): up to 8 lines, `CPUSHL BC`
-per line; up to 4 pages, `CPUSHP BC` per page; otherwise `CPUSHA BC`. `PTESTR`
-finds each physical page; pages that are not resident are skipped. A push
-never loses data, so it is safe even if a translation changes under it.
-macbox requests the flag unless `MACBOX_KFLUSH=0` and retries without it on
-`EINVAL`. Counters: `kflush_*` in `/proc/m68k_atc` ([quadra-mmu.md](quadra-mmu.md)).
-The range logic is tested on the host by `tools/speed/kflush-test.c`.
+The line and page pushes call `macos_flush_user_040()` (`sys_m68k.c`): up
+to 8 lines, `CPUSHL BC` per line; up to 4 pages, `CPUSHP BC` per page;
+otherwise `CPUSHA BC`. `PTESTR` finds each physical page; pages that are not
+resident are skipped. A push never loses data, so it is safe even if a
+translation changes under it. macbox requests the flag unless
+`MACBOX_KFLUSH=0` and retries without it on `EINVAL`. Counters: `kflush_*` in
+`/proc/m68k_atc` ([quadra-mmu.md](quadra-mmu.md)). The range logic is tested
+on the host by `tools/speed/kflush-test.c`.
+
+**BlockMove's flush is the whole cache (patch 0239).** Patch 0100 also
+pushed only BlockMove's range for `$7130`, and nothing for a length of 0.
+The 68040 ROM pushes the whole cache after every BlockMove, whatever the
+range, so Mac code that relied on that incidental push for code it wrote
+itself could run stale instruction cache lines under macbox. That is the
+leading explanation of a Speedometer 4.02 crash on the Quadra 610: in the
+third CPU test after a launch, macbox logged `opcode 2f08 at pc 003e8144 ->
+Mac exception vector 10`, an illegal instruction (vector offset $10) where
+the data side reads a legal `MOVE.L A0,-(SP)`. Since 0239, `$7130` under
+`F_KFLUSH` is `CPUSHA BC` in mactrap (`.Lmac_flush_count`, shared with scope
+"all"), and macbox's own handler of the EmulOp (when the kernel does not
+take it) flushes the whole cache too (one `cacheflush()` call of 16 pages,
+which the kernel promotes to `CPUSHA BC`). The guest's own line and page
+`CINV`/`CPUSH` keep their precise pushes. macbox also pushes the buffer of
+every read by the disk, floppy, CD-ROM and host-folder drivers, since
+`pread()` stores it through the data cache. Not yet confirmed on the
+Quadra: whether it cures the crash, and what it costs (about 450 BlockMove
+flushes per 5 s Speedometer CPU test; each `CPUSHA BC` writes back the
+whole data cache and empties both caches).
+
+The off switch for A/B timings is `MACBOX_BLOCKMOVE_FLUSH=range` (default
+`all`): macbox then asks for `M68K_MACOS_F_BMRANGE` (0x100, needs
+`F_KFLUSH`, `EINVAL` otherwise), which keeps 0100's ranged push for
+`$7130`, and stops pushing disk reads. A kernel without 0239 refuses the
+flag and pushes the range anyway; macbox then retries without it, and its
+log shows the flags (`17f` with the switch, `7f` without). macbox logs
+`BlockMove flush: whole cache ...` or `... the moved range only ...` at
+start. `macbox-local` and `macbox-app` take the switch from the kernel
+command line and from `/run/macbox-switches`:
+
+```sh
+echo MACBOX_BLOCKMOVE_FLUSH=range | doas tee /run/macbox-switches
+```
 
 **Code that macbox writes itself.** The kernel only pushes what the Mac
 asks for. When macbox's C code stores 68k instructions into Mac memory and
