@@ -70,6 +70,37 @@ inotify (on the descriptor of its search-index watch), so it learns when the
 hint is removed and runs the checks at once, instead of at its next event.
 With that the interval is 30 s. Without the watch (no inotify) it stays 6 s.
 
+## A quiet desktop
+
+With no Mac running and nobody at the keyboard, desk itself woke about once
+a second for the menu-bar clock, although the clock shows only hours and
+minutes. It now looks at the clock just after each minute begins
+(`wm_clock_wait_ms`, 20 ms past the minute); setting the clock in Date &
+Time reads it again at once. The Finder's preloading of snapshots, which
+used to ride on that wakeup, has its own deadline (`preload_timeout`).
+
+About This Computer was the larger cost. On the IIcx (16 MHz 68030,
+December 2026) it took a quarter of the machine while it stayed open,
+because every 2 s it drew the whole window again, the emblem as about 4,200
+one-pixel fills, and sent all 380 x 240 pixels to the screen. Now the fixed
+part is drawn once. Each line that can change keeps the text it showed, and
+only a line whose figures changed is drawn and sent. It refreshes every 2 s
+while it is in front, every 6 s behind another window, and not at all while
+the screen is off.
+
+QEMU q800, 32 MB, `desktop` with no Mac, 120 s with no input
+(out/iicx-ux/idle-wakes; `idle-sample` reads `/proc`):
+
+| case | desk wakes/s before | after | desk CPU before | after |
+|---|---|---|---|---|
+| idle desktop, full speed | 1.01 | 0.02 | 0.08% | 0.00% |
+| About open, full speed | 1.47 | 0.53 | 7.83% | 0.02% |
+| About open, `-icount 8` (about 3.9 MIPS) | 1.71 | 0.60 | 11.75% | 1.74% |
+
+QEMU is not a 68030 and its frame buffer is not a NuBus card, so these are
+not the IIcx's figures. The Finder's idle checks (0.68 wakes/s) and the
+Wi-Fi adapter's reads are unchanged here.
+
 ## Switches
 
 | switch | default | effect |

@@ -2870,6 +2870,15 @@ int main(int argc, char **argv)
 	wm_tick(t += 6000);
 	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
+	{	/* the menu-bar clock wakes the desktop once a minute, not every second */
+		struct timespec a = {120, 0}, b = {179, 999000000}, c = {150, 500000000}, now;
+		CHECK(wm_clock_wait_ms(&a) == 60020 && wm_clock_wait_ms(&b) == 21 && wm_clock_wait_ms(&c) == 29520,
+		      "the clock's next look is just past the next minute");
+		clock_gettime(CLOCK_REALTIME, &now);
+		int wait = wm_timeout(t), want = (int)wm_clock_wait_ms(&now);
+		CHECK(wait > 0 && wait <= 60020 && wait >= want - 100 && wait <= want + 100,
+		      "a quiet desktop sleeps until the clock's minute (%d ms, want %d)", wait, want);
+	}
 	/* The pointer as a watch: its hand moves with the clock, and the
 	 * arrow and what was under it come back */
 	{

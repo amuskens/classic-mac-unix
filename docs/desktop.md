@@ -1654,7 +1654,9 @@ these menus in a disposable QEMU overlay.
 * desktop pattern, overlapping windows with striped title bars, a close box,
   drop shadows, click-to-front, outline dragging;
 * About This Computer: kernel, CPU, memory, and one bar per program with its
-  resident size (like About This Macintosh), refreshed every 2 s;
+  resident size (like About This Macintosh), refreshed every 2 s while it
+  is in front and every 6 s behind another window, redrawing only the
+  lines whose figures changed (none while the screen is off);
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
   picture, document and PDF viewer ([Preview](preview.md), `deskpreview`), a
   web browser ([Expedition](expedition.md), `deskweb`), a polling benchmark
