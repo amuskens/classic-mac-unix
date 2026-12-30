@@ -12,7 +12,9 @@
  *    user mode with stack switching and a virtual privilege violation,
  *    virtual interrupt delivery from the kernel when the IPL drops, and
  *    delivery from a SIGALRM handler (the userspace half of the design),
- *    fork inheritance, exec clearing, DISABLE.  Cache instructions
+ *    fork inheritance, exec clearing, DISABLE, a CLONE_VM thread that has
+ *    not registered, PTRACE_SINGLESTEP over an A-line, and the same A-line
+ *    workload on the C and the assembly path with the same results.  Cache instructions
  *    (M68K_MACOS_F_CACHE), TRAP #n from the guest range (PR_M68K_MACOS_TRAPS),
  *    the kernel's BlockMove flush and line/page pushes (M68K_MACOS_F_KFLUSH,
  *    68040, root), and the SIGILL fallbacks for an unusable vector table.
@@ -23,6 +25,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +36,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -509,7 +513,7 @@ static volatile unsigned long trap_sigills;
 static unsigned expected_slow;		/* deliberate fallbacks (n_slow) */
 static volatile int expect_trap_sigill;
 static volatile uint16_t slow_virt_sr = 0x2000;
-static int slow_mode;
+static volatile int slow_mode;	/* read by on_sigill */
 static int asm_mode, emulop_bench;
 static unsigned long base_flags = M68K_MACOS_F_ALINE | M68K_MACOS_F_PRIV | M68K_MACOS_F_STATS;
 static volatile uint32_t fault_resume;	/* SIGILL on a bad stack: continue here */
@@ -1995,6 +1999,204 @@ static void test_irq_masks(void)
 	      "IRQ and entry IPL counters across all masks");
 }
 
+/*
+ * One A-line workload, run with the given flags: virtual IPL 0, 1, 3 and
+ * 7, a pending level 2 every fifth trap (taken at IPL 0 and 1, held at 3
+ * and 7), every CCR value, and two kinds of decline (unreadable vector
+ * table, odd handler), each answered by the SIGILL handler.  With and
+ * without M68K_MACOS_F_FASTASM the results must be the same: the
+ * assembly entry (mac_aline, patch 0237) and mac_fast() push the same
+ * frames, keep the same CCR, deliver the same interrupts, decline the
+ * same traps and count the same.  The block is macos_vcpu (irq2_handler
+ * acks it); its counters are put back afterwards.
+ */
+struct aline_run {
+	uint32_t n_aline, n_ipl0, n_irq, n_priv, n_slow;
+	uint32_t handled, irqs, sigills, frames_at, sum_sr, sum_ccr;
+};
+
+static int aline_workload(unsigned long flags, struct aline_run *r)
+{
+	static const uint16_t srs[4] = { 0x2000, 0x2300, 0x2700, 0x2100 };
+	struct m68k_macos_vcpu *v = &macos_vcpu, save = macos_vcpu;
+	uint32_t a0 = aline_count, i0 = irq_count;
+	unsigned long s0 = slow_atraps;
+	int sm = slow_mode;
+
+	memset(r, 0, sizeof *r);
+	v->n_aline = v->n_ipl0 = v->n_irq = v->n_priv = v->n_slow = 0;
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)v, flags) != 0)
+		return -1;
+	vectors[10] = (uint32_t)aline_rts;
+	vectors[26] = (uint32_t)irq2_handler;
+	slow_mode = 1;
+	for (int i = 0; i < 240; i++) {
+		uint16_t ccr;
+
+		v->sr = srs[i & 3];
+		v->pending = i % 5 == 0 ? 1 << 2 : 0;
+		if (i % 24 == 7)
+			v->vbr = 0x1000;			/* unmapped */
+		if (i % 24 == 13)
+			vectors[10] = (uint32_t)aline_rts + 1;	/* odd */
+		last_sr = 0;
+		last_pc = 0;
+		__asm__ volatile("move.w %1,%%ccr\n\tjsr aline_insn\n\tmove.w %%ccr,%0"
+				 : "=d"(ccr) : "d"((uint16_t)(i & 0x1f))
+				 : "cc", "memory", "a0", "a1", "d0", "d1");
+		v->vbr = (uint32_t)vectors;
+		vectors[10] = (uint32_t)aline_rts;
+		r->frames_at += last_pc == (uint32_t)aline_insn;
+		r->sum_sr += (uint32_t)last_sr * (i + 1);
+		r->sum_ccr += (uint32_t)ccr * (i + 1);
+		v->pending = 0;
+	}
+	r->n_aline = v->n_aline;
+	r->n_ipl0 = v->n_ipl0;
+	r->n_irq = v->n_irq;
+	r->n_priv = v->n_priv;
+	r->n_slow = v->n_slow;
+	r->handled = aline_count - a0;
+	r->irqs = irq_count - i0;
+	r->sigills = slow_atraps - s0;
+	slow_mode = sm;
+	v->n_aline = save.n_aline;
+	v->n_ipl0 = save.n_ipl0;
+	v->n_irq = save.n_irq;
+	v->n_priv = save.n_priv;
+	v->n_slow = save.n_slow;
+	v->sr = 0x2000;
+	v->pending = 0;
+	macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)v, base_flags);
+	return 0;
+}
+
+static void print_aline_run(const char *what, const struct aline_run *r)
+{
+	printf("  %s: aline=%u ipl0=%u irq=%u priv=%u slow=%u handled=%u irqs=%u "
+	       "sigill=%u frames=%u sr=%08x ccr=%08x\n", what, r->n_aline, r->n_ipl0,
+	       r->n_irq, r->n_priv, r->n_slow, r->handled, r->irqs, r->sigills,
+	       r->frames_at, r->sum_sr, r->sum_ccr);
+}
+
+/* CLONE_VM thread (process semantics): shares the address space, not the
+ * personality, until it registers its own block */
+static struct m68k_macos_vcpu thread_vcpu __attribute__((aligned(4)));
+static uint8_t thread_stack[16384] __attribute__((aligned(8)));
+
+static int clone_vm_thread(void *arg)
+{
+	unsigned long fl = *(unsigned long *)arg;
+	uint32_t a0 = aline_count, n0 = macos_vcpu.n_aline;
+	unsigned long s0 = slow_atraps;
+	int bad = 0;
+
+	if (macos_prctl(PR_M68K_MACOS_GET, 0, 0) != 0)
+		bad |= 1;
+	/* slow_mode is set by the parent: the SIGILL handler skips it */
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	if (slow_atraps != s0 + 1 || aline_count != a0)
+		bad |= 2;
+	memset(&thread_vcpu, 0, sizeof thread_vcpu);
+	thread_vcpu.sr = 0x2000;
+	thread_vcpu.vbr = (uint32_t)vectors;
+	if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&thread_vcpu, fl) != 0)
+		return bad | 4;
+	__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+	if (aline_count != a0 + 1 || slow_atraps != s0 + 1 ||
+	    thread_vcpu.n_aline != 1 || thread_vcpu.n_ipl0 != 1 ||
+	    macos_vcpu.n_aline != n0)
+		bad |= 8;
+	return bad;
+}
+
+/* PTRACE_SINGLESTEP over an A-line: stop with SIGSTOP (a system call
+ * written out here, so that the stop is right before the A-line), then
+ * the tracer steps it. */
+void step_aline(void), step_after(void);
+
+static void __attribute__((noinline)) stop_then_aline(void)
+{
+	long pid = getpid();	/* no call once the registers are set */
+	register long d0 __asm__("d0") = SYS_kill;
+	register long d1 __asm__("d1") = pid;
+	register long d2 __asm__("d2") = SIGSTOP;
+
+	__asm__ volatile("trap #0\n"
+			 "	.globl step_aline\n"
+			 "step_aline:\n"
+			 "	.short 0xA9FF\n"
+			 "	.globl step_after\n"
+			 "step_after:\n"
+			 : "+d"(d0) : "d"(d1), "d"(d2) : "cc", "memory");
+}
+
+static void step_tests(void)
+{
+	long pc = 0, usp0 = 0, usp1 = 0;
+	int st = 0, steps = 0, sig = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		uint32_t n0 = macos_vcpu.n_aline, sl0 = macos_vcpu.n_slow;
+		int bad = 0;
+
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		vectors[10] = (uint32_t)aline_rts;
+		aline_count = 0;
+		slow_atraps = 0;
+		slow_mode = 1;
+		stop_then_aline();
+		/* traced: the C path, trap_c(), SIGILL; the tracer passed it on */
+		if (slow_atraps != 1)
+			bad |= 1;
+		if (aline_count != 0 || macos_vcpu.n_aline != n0)
+			bad |= 2;
+		if (macos_vcpu.n_slow != sl0)
+			bad |= 4;
+		slow_mode = 0;
+		__asm__ volatile(".short 0xA9FF" ::: "cc", "memory");
+		if (aline_count != 1 || macos_vcpu.n_aline != n0 + 1)
+			bad |= 8;
+		_exit(bad);
+	}
+	waitpid(pid, &st, 0);
+	if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) {
+		pc = ptrace(PTRACE_PEEKUSER, pid, (void *)(18 * 4), 0);	/* PT_PC */
+		usp0 = ptrace(PTRACE_PEEKUSER, pid, (void *)(15 * 4), 0);	/* PT_USP */
+	}
+	check(pc == (long)step_aline, "PTRACE_SINGLESTEP: stopped before the A-line");
+	/* a step may first report the step of the stop itself (SIGTRAP) */
+	while (pc == (long)step_aline && steps < 4) {
+		steps++;
+		if (ptrace(PTRACE_SINGLESTEP, pid, 0, 0) != 0)
+			break;
+		waitpid(pid, &st, 0);
+		if (!WIFSTOPPED(st))
+			break;
+		sig = WSTOPSIG(st);
+		pc = ptrace(PTRACE_PEEKUSER, pid, (void *)(18 * 4), 0);
+		usp1 = ptrace(PTRACE_PEEKUSER, pid, (void *)(15 * 4), 0);
+		if (sig != SIGTRAP)
+			break;
+	}
+	printf("  single step: %d step(s), signal %d, PC %08lx (A-line %08lx), A7 %08lx -> %08lx\n",
+	       steps, sig, (unsigned long)pc, (unsigned long)step_aline,
+	       (unsigned long)usp0, (unsigned long)usp1);
+	check(sig == SIGILL && pc == (long)step_aline && usp1 == usp0,
+	      "PTRACE_SINGLESTEP over an A-line: SIGILL, no frame");
+	if (WIFSTOPPED(st))
+		ptrace(PTRACE_CONT, pid, 0, sig == SIGILL ? SIGILL : 0);
+	while (waitpid(pid, &st, 0) == pid && WIFSTOPPED(st)) {
+		printf("  single step: then stopped by signal %d\n", WSTOPSIG(st));
+		ptrace(PTRACE_CONT, pid, 0, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
+	}
+	if (!WIFEXITED(st) || WEXITSTATUS(st))
+		printf("  single step: child status %#x\n", st);
+	check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+	      "after the step: handler ran, then the fast path again");
+}
+
 static void tests(void)
 {
 	struct m68k_macos_vcpu *v = &macos_vcpu;
@@ -2072,6 +2274,21 @@ static void tests(void)
 		check(sp == (uint32_t)(frame + 6) && v->sr == 0x2300,
 		      "RTE format 2 restores SR and advances A7 by 12");
 		v->sr = 0x2000;
+	}
+	{
+		struct aline_run c, as;
+		int rc = aline_workload(base_flags & ~M68K_MACOS_F_FASTASM, &c);
+		int ra = aline_workload(base_flags | M68K_MACOS_F_FASTASM, &as);
+
+		print_aline_run("C path  ", &c);
+		if (ra)
+			printf("  (F_FASTASM refused; kernel without 0070, skipped)\n");
+		else
+			print_aline_run("assembly", &as);
+		check(!rc && c.handled == 220 && c.sigills == 20 && c.n_slow == 20 &&
+		      c.frames_at >= 200, "A-line workload on the C path");
+		check(ra || !memcmp(&c, &as, sizeof c),
+		      "same frames, CCR, interrupts and counters on both paths");
 	}
 
 	printf("virtual interrupts\n");
@@ -2349,6 +2566,26 @@ static void tests(void)
 		waitpid(pid, &st, 0);
 		check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child keeps the personality");
 	}
+	{
+		unsigned long fl = base_flags;
+		int st = -1;
+		pid_t pid;
+
+		vectors[10] = (uint32_t)aline_rts;
+		slow_mode = 1;
+		pid = clone(clone_vm_thread, thread_stack + sizeof thread_stack,
+			    CLONE_VM | SIGCHLD, &fl);
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		slow_mode = 0;
+		if (!WIFEXITED(st) || WEXITSTATUS(st))
+			printf("  CLONE_VM thread: status %#x\n", st);
+		check(pid > 0 && WIFEXITED(st) && (WEXITSTATUS(st) & 3) == 0,
+		      "CLONE_VM thread: no personality, A-line is SIGILL");
+		check(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		      "CLONE_VM thread: its own block, parent's untouched");
+	}
+	step_tests();
 	{
 		unsigned long p = 0;
 		long f = macos_prctl(PR_M68K_MACOS_GET, (unsigned long)&p, 0);

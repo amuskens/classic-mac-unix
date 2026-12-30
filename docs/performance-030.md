@@ -92,7 +92,8 @@ Two findings change the plan in docs/kernel-personality.md section 6:
 ### 3.1 Assembly fast path (kernel, F_FASTASM, patch 0070)
 
 `mactrap` (entry.S) now starts with a check for a user-mode trap of a task
-with `M68K_MACOS_F_FASTASM`. It saves eight registers (no `SAVE_ALL_INT`, no
+with `M68K_MACOS_F_FASTASM` (since patch 0237, Line-A enters at its own
+`mac_aline`: "A Line-A entry of its own" below). It saves eight registers (no `SAVE_ALL_INT`, no
 switch stack, no C call), reads the vcpu word (virtual SR : pending) with one
 `moves.l`, and handles:
 
@@ -1464,3 +1465,94 @@ The fast path on the IIcx costs about as much as `getpid` or less, and
 less than the 25 MHz SE/30 model in Snow. The exception is the
 three-instruction MOVE SR sequence, which costs twice its three traps.
 The slow path (SIGILL) took 2.8 to 5.7 ms per trap in the same run.
+
+## A Line-A entry of its own (patch 0237)
+
+Line-A is the most frequent trap of a macbox. The Quadra 610 takes about
+4,500 a second at 16-18 us each, so about 7 % of all CPU time. Before
+0237 it entered at `mactrap`, together with the privilege violation, the
+illegal instruction and TRAP #n. That meant eight scratch registers, the
+flags and vcpu pointer loaded through `thread_info->task`, a
+format/vector dispatch, and taken branches to `.Lmac_aline` at the far
+end of the routine and to the shared counter code. One A-line touched
+about 17 instruction cache lines.
+
+Patch 0237 points vector 10 at `mac_aline` (entry.S). It sits after
+`mactrap` and before `ret_from_fork` and starts on a 16-byte line. The
+common case is one straight run with five scratch registers, about
+11 lines. The vcpu pointer and flags come from two `thread_info` fields
+in the line that holds the TIF flags:
+
+- `macos_avcpu` is the vcpu block when `F_FASTASM` and `F_ALINE` are
+  both set, else 0;
+- `macos_aflags` is a copy of the flags.
+
+`macos_publish()` (macos.c) rewrites them wherever `thread.macos_vcpu`
+or `macos_flags` change:
+
+- ENABLE and DISABLE;
+- exec (`flush_thread()`);
+- a CLONE_VM thread or a kernel thread (`copy_thread()`).
+
+A forked child copies them with the rest of `thread_info`.
+
+The results are those of `mac_fast()` for `VEC_LINE10`, which stays the
+portable C reference. The asm path pushes the same frame at A7-8, sets
+PC = vbr[10] and leaves the virtual SR unchanged. It counts the same,
+and it leaves the same cases to the C path: real trace, virtual user
+mode or trace, an unmasked pending level, a zero or odd handler, and a
+fault before the commit.
+
+Estimated gain on a 68040: 50-110 cycles per A-line, about 1-2 % of CPU.
+This is an estimate from cache lines and instruction counts. It has not
+been measured on the Quadra.
+
+`tools/speed/check-mactrap-extable.py` now checks `[mactrap,
+ret_from_fork)`. This is the range of the MacBoxSamples "mactrap"
+bucket (via.c), which therefore counts both entries. The checker also
+requires `mac_aline` to start on a 16-byte line. The old range ended
+at the next global symbol, so it would have stopped at `mac_aline`
+(0x63c8-0x6760 on q0a78ebaa) and skipped the new table entries.
+
+`personality_test` has three new cases:
+
+- **Equivalence.** The same 240-trap A-line workload with and without
+  `F_FASTASM` must give identical counters, frames, CCR values,
+  interrupts and declines. The workload covers IPL 0/1/3/7, a pending
+  level 2, every CCR value, an unreadable table and an odd handler.
+- **CLONE_VM thread.** A thread that has not registered gets SIGILL for
+  an A-line. After it registers its own block, it gets the fast path
+  without touching the parent's counters.
+- **PTRACE_SINGLESTEP.** Stepping over an A-line stops with SIGILL at
+  the A-line, with A7 unchanged and no frame pushed (traced: the C path,
+  `trap_c`). The next untraced A-line is fast again.
+
+The checks behind those figures:
+
+| test | result | evidence (`out/kentry/aline/`) |
+|---|---|---|
+| System.map | `mac_aline` at 0x6760 (quadra q0a78ebaa) and 0x66b0 (portable p6849751a), both 0 mod 16, both between `mactrap` and `ret_from_fork` | `systemmap-placement.txt` |
+| extable checker, quadra | 15 loads, 9 stores, 33 entries (baseline 25), 0 missing | `extable-quadra.log`, `extable-baseline-quadra.log` |
+| extable checker `--sync`, portable | the same, and all 9 stores followed by a NOP | `extable-portable-sync.log` |
+| `personality_test 2000` on QEMU q800, quadra kernel, C and `--asm` | PASS both paths, 356 ok, 3 runs | `qemu-0237-quadra-pt-run*.log` |
+| the same, portable kernel | PASS both paths, 3 runs (and 1 of 4 earlier runs failed a tick test, below) | `qemu-0237-portable-pt-run*.log`, `old-n0/` |
+| the same test source on the kernel before 0237 (quadra) | PASS both paths, identical equivalence line and kernel counters | `qemu-baseline-quadra-pt.log` |
+| counters per path, before and after 0237 | `aline=68 slow=16` on both paths; `ipl0` 567 (C) and 2585 (asm) on both kernels | `counters-summary.txt` |
+
+The single tick-test failure was *A7 outside the limit: counted by the
+kernel, no frame* (patch 0151's test), on the C path of the portable
+kernel. A tick posted level 1 between the test clearing `pending` and
+the `MOVE #$2000,SR` that starts `spin_virq`, and the interrupt was taken
+at that MOVE (PC 0x800032fe). No A-line is involved. That privilege
+violation goes through `mactrap`'s unchanged SR path. It did not recur in
+the following 3 runs.
+
+Still to be checked on real hardware:
+
+- `personality_test --asm` with the fault cases on the IIcx (68030,
+  [mf14] and the other store faults with MF_SYNC). QEMU and Snow restart
+  a faulting store, so only the static checker covers the 68030 and
+  68040 reporting rules.
+- On the Quadra 610, Speedometer CPU against the kernel before 0237.
+  Alternate the two kernels, with at least 3 visible and 3 minimised runs
+  each. The MacBoxSamples "mactrap" share should fall from about 8 %.

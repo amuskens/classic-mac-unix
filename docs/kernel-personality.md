@@ -599,7 +599,9 @@ a little, at the cost of some hardening.
    done there: patches 0070/0071 and the macbox's ROM SR trampolines.)
 2. **Assembly fast path for Line-A** in `mactrap`, before `SAVE_ALL_INT`. It
    needs only USP, the vcpu pointer and three `moves`: about 40 instructions
-   instead of the ~215 measured now.
+   instead of the ~215 measured now. (Done in 0070. Since patch 0237,
+   Line-A has its own entry, `mac_aline`, with the vcpu pointer in
+   `thread_info`: docs/performance-030.md, "A Line-A entry of its own".)
 3. **EMUL_OPs** (Basilisk's `$71xx` illegal opcodes: disk, BlockMove, IRQ, ...)
    are still full SIGILLs, 50-300 per second on the desktop. A personality
    flag could reflect vector 4 for `$71xx` to a user-mode vector the same way.
