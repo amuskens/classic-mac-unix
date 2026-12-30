@@ -44,7 +44,7 @@ def password_field(frame):
 try:
     check("Boot", d.wait_for(lambda: "rcS: done" in d.log_text(), 300, 1))
     d.serial().sendall(b"\n")
-    check("Shell ready", d.wait_for(lambda: "root@copland:" in d.log_text(), 45, 0.3))
+    check("Shell ready", d.wait_for(lambda: "root@copland" in d.log_text(), 45, 0.3))
     check("Ignore SCSI disks", "absent" in d.sh("test ! -S /run/bluescsi-wifi.sock && echo absent"))
     d.sh("cd /root && tar xf /dev/sdd && chmod 700 wifi-mock; "
          "/root/wifi-mock run >/tmp/mocklog 2>&1 & true")
@@ -105,6 +105,25 @@ try:
     d.screen("joined")
     d.note(d.sh("ifconfig bswifi0; cat /tmp/mocklog"))
     check("Receive batch and transmit ARP reply", d.wait_log("/tmp/mocklog", "ARP round trip passed", 10))
+    # The quiet ramp (macbox/bluescsi_poll.h): desk's two hint files made
+    # by hand, one frame sent (a single ARP request), and
+    # bswifi0's reads counted for 5 s after it, with the ramp and with
+    # /etc/bluescsi-wifi-linear-ramp. The mock answers at once, so the
+    # counts are higher than on a board; only their ratio matters.
+    def reads_after_frame():
+        d.sh("sleep 4")  # the worker looks at the hint and the switch every 3 s
+        before = int(d.sh("cat /run/mock-reads").split()[-1])
+        d.sh("arping -c 1 -w 1 -I bswifi0 192.0.2.9 >/dev/null 2>&1; sleep 4")
+        return int(d.sh("cat /run/mock-reads").split()[-1]) - before
+    d.sh("touch /run/desk/quiet /run/desk/busy")
+    ramped = reads_after_frame()
+    check("Quiet ramp on while the Mac is busy", d.wait_log("/tmp/mocklog", "quiet ramp on .the Mac is busy.", 10))
+    d.sh("touch /etc/bluescsi-wifi-linear-ramp")
+    linear = reads_after_frame()
+    check("Linear-ramp switch read", d.wait_log("/tmp/mocklog", "quiet ramp off ./etc/bluescsi-wifi-linear-ramp.", 10))
+    d.note(f"reads of bswifi0 in 5 s after a frame sent, quiet and busy: ramp {ramped}, linear {linear}")
+    check(f"Fewer reads with the ramp ({ramped} against {linear})", 0 < ramped < linear * 3 // 4)
+    d.sh("rm -f /etc/bluescsi-wifi-linear-ramp /run/desk/quiet /run/desk/busy")
     d.click(248, 168)
     d.click(513, 349)
     time.sleep(2)

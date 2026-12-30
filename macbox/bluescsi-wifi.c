@@ -523,6 +523,20 @@ static int serve(const struct adapter *a)
 	 * is shorter than the 3 s between status reads. Each read is a SCSI
 	 * command that the CPU drives on an NCR 5380 Mac. */
 	int quiet = 0, input = 0, eased = 0;
+	/* The quiet ramp (bluescsi_poll.h, wifi_poll_ramp): while the hint
+	 * is shown and desk's /run/desk/busy says its Mac computes, the idle
+	 * interval grows by BLUESCSI_WIFI_QUIET_RAMP percent a read (101 to
+	 * 400, default 150; 0 keeps the 10 and 25 ms steps). With
+	 * BLUESCSI_WIFI_QUIET_RAMP_ANY=1 the hint alone is enough. For an
+	 * A/B without a restart, /etc/bluescsi-wifi-linear-ramp turns it off;
+	 * it is looked at with the hint, every 3 s. */
+	int ramp_pct = setting("BLUESCSI_WIFI_QUIET_RAMP", 0, 400, WIFI_QUIET_RAMP);
+	if (ramp_pct <= 100) ramp_pct = 0;
+	const int ramp_any = setting("BLUESCSI_WIFI_QUIET_RAMP_ANY", 0, 1, 0);
+	int ramp_off = 0, mac_busy = 0, busy_logged = 0;
+	if (quiet_ms && ramp_pct && !pace.old)
+		fprintf(stderr, "BlueSCSI: %s quiet ramp x%d.%02d%s\n", iface, ramp_pct / 100, ramp_pct % 100,
+		        ramp_any ? " under the quiet hint" : " under the quiet hint while its Mac is busy");
 	while (!stop) {
 		int status;
 		if (dhcp > 0 && waitpid(dhcp, &status, WNOHANG) == dhcp) {
@@ -540,6 +554,13 @@ static int serve(const struct adapter *a)
 			if (state.from_firmware && state.saved[0] && !link_up &&
 			    now() >= recall_after && state.state == WIFI_IDLE) recall();
 			int q = quiet_ms && access("/run/desk/quiet", F_OK) == 0;
+			if (ramp_pct && q) {
+				int off = access("/etc/bluescsi-wifi-linear-ramp", F_OK) == 0;
+				if (off != ramp_off)
+					fprintf(stderr, "BlueSCSI: %s quiet ramp %s\n", iface,
+					        off ? "off (/etc/bluescsi-wifi-linear-ramp)" : "on");
+				ramp_off = off;
+			}
 			if (q != quiet) {
 				quiet = q;
 				eased = quiet || input;
@@ -571,6 +592,17 @@ static int serve(const struct adapter *a)
 				eased = quiet || input;
 				wifi_poll_quiet(&pace, eased, quiet_ms, base_idle, base_standby);
 			}
+			/* Looked at before each read, like the input hint: a
+			 * Mac is busy 0.5 s after its last idle point. */
+			int ramp_on = ramp_pct && quiet && !ramp_off && pace.idle_max > base_idle;
+			int b = ramp_on && !ramp_any && access("/run/desk/busy", F_OK) == 0;
+			/* The first changes show in the log whether the ramp
+			 * took part in a run; after 40 it stays quiet. */
+			if (b != mac_busy && busy_logged < 40 && ++busy_logged)
+				fprintf(stderr, "BlueSCSI: %s quiet ramp %s (the Mac is %s)\n", iface,
+				        b ? "on" : "paused", b ? "busy" : "idle or the ramp is off");
+			mac_busy = b;
+			pace.ramp = ramp_on && (ramp_any || mac_busy) ? ramp_pct : 0;
 		}
 		if (now() >= rx) {
 			lease();

@@ -1953,6 +1953,13 @@ static void update_mac_priority(void)
  * first version: an active Mac only, cleared at once. */
 #include "quiet_hint.h"
 static char quiet_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+/* And "busy" beside it, /run/desk/busy, while the hint is shown and a Mac
+ * said it computes (DESK_BUSY: no idle point for 500 ms). bluescsi-wifi
+ * then lets its idle interval grow faster (macbox/bluescsi_poll.h, the
+ * quiet ramp). Only while the hint is shown, so only when no other
+ * application is in front. */
+static char busy_hint_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static int busy_hint_shown;
 static struct quiet_hint quiet_hint;
 static int quiet_hold_ms, quiet_background;
 static enum quiet_front quiet_front_kind(int *any_mac)
@@ -1968,11 +1975,21 @@ static enum quiet_front quiet_front_kind(int *any_mac)
 	if (!f || (f->flags & DESK_WF_DESKTOP)) return QF_NONE;
 	return (f->flags & DESK_WF_RAW) ? QF_MAC_IDLE : QF_OTHER;
 }
-static void write_quiet_hint(void)
+static void write_hint_file(const char *path)
 {
-	int fd = open(quiet_hint_path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
+	int fd = open(path, O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0644);
 	if (fd >= 0) close(fd);
-	else LOG("quiet hint %s: %s", quiet_hint_path, strerror(errno));
+	else LOG("quiet hint %s: %s", path, strerror(errno));
+}
+static void write_quiet_hint(void) { write_hint_file(quiet_hint_path); }
+static int any_mac_busy(void)
+{
+	for (int i = 0; i < wm_nwins; i++) {
+		Win *w = wm_wins[i];
+		if ((w->flags & DESK_WF_RAW) && w->mac_busy && w->phase != WM_PRELOADING && w->phase != WM_CLOSING)
+			return 1;
+	}
+	return 0;
 }
 static void update_quiet_hint(int quitting)
 {
@@ -1983,8 +2000,12 @@ static void update_quiet_hint(int quitting)
 		const char *slash = strrchr(sock_path, '/');
 		int len = slash ? (int)(slash - sock_path) : 0;
 		if (!slash || len + 7 > (int)sizeof quiet_hint_path) enabled = 0;
-		else snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
+		else {
+			snprintf(quiet_hint_path, sizeof quiet_hint_path, "%.*s/quiet", len, sock_path);
+			snprintf(busy_hint_path, sizeof busy_hint_path, "%.*s/busy", len, sock_path);
+		}
 		if (quiet_hint_path[0]) unlink(quiet_hint_path);
+		if (busy_hint_path[0]) unlink(busy_hint_path);
 		const char *s = getenv("DESK_QUIET_HOLD_MS");
 		long hold = s ? strtol(s, NULL, 10) : 3000;
 		quiet_hold_ms = hold >= 0 && hold <= 10000 ? (int)hold : 3000;
@@ -2015,6 +2036,13 @@ static void update_quiet_hint(int quitting)
 	} else if (quiet_hint_recheck(&quiet_hint, now) && access(quiet_hint_path, F_OK)) {
 		LOG("quiet hint: %s was removed, made again", quiet_hint_path);
 		write_quiet_hint();
+	}
+	int busy = on && any_mac_busy();
+	if (busy != busy_hint_shown && busy_hint_path[0]) {
+		busy_hint_shown = busy;
+		if (busy) write_hint_file(busy_hint_path);
+		else unlink(busy_hint_path);
+		VLOG("busy hint %s", busy ? "on" : "off");
 	}
 }
 

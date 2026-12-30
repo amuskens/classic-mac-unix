@@ -91,8 +91,8 @@ fi
     HOME=/root /usr/bin/desk $splash -v -u "$user" -s "$session" > /run/desk/desk.log 2>&1 < /dev/null
     rc=$?
     # desk's quiet hint outlives a desk that crashed: the Finder and the
-    # Wi-Fi adapter would keep polling slowly
-    rm -f /run/desk/quiet
+    # Wi-Fi adapter would keep polling slowly (busy: its quiet ramp)
+    rm -f /run/desk/quiet /run/desk/busy
     # Recover the console on a normal exit or crash, never during shutdown
     # (then a marker stays: the console login waits until init stops it).
     [ ! -e /run/desk/shutdown ] || exit "$rc"

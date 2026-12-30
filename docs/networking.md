@@ -605,6 +605,8 @@ when starting it by hand.
 | `BLUESCSI_WIFI_STANDBY_MS=N` | Interval for a spare adapter without an address, up to 10000 ms (default 1000); 0 treats it like any other |
 | `BLUESCSI_WIFI_QUIET_MS=N` | Longest idle interval while a Mac is the active window (desk's quiet hint, below), up to 5000 ms (default 1000); 0 ignores the hint |
 | `BLUESCSI_WIFI_QUIET_STANDBY_MS=N` | Interval for a spare on standby under the quiet hint, 1000 to 60000 ms (default 10000); above 5000 its status is read as seldom; 5000 gives the first version of the hint (status every 3 s) |
+| `BLUESCSI_WIFI_QUIET_RAMP=N` | Under the quiet hint while its Mac is busy, each read without news multiplies the idle interval by N percent, 101 to 400 (default 150); 0 keeps the 10 and 25 ms steps (the quiet ramp, below) |
+| `BLUESCSI_WIFI_QUIET_RAMP_ANY=1` | The quiet ramp under the hint alone, whether the Mac is busy or not |
 | `BLUESCSI_WIFI_FAST_POLL=1` | The earlier polling: 100 ms at most, every received frame restarts 20 ms reading and is followed by a second read, no standby |
 
 While a Mac is the active window, or runs with only the desktop in
@@ -624,6 +626,30 @@ Broadcast traffic of about 60 frames a second or more that starts in a
 quiet second can lose up to 500 broadcast frames, once, before the rate
 rule catches up (100 without the hint). When the Mac is no longer in
 front the normal ceiling applies at the next check.
+
+The quiet ramp. Every frame for this adapter or sent starts idle
+reading again at 20 ms, and without the ramp the interval climbs 10 ms a
+read to 100 ms and 25 ms a read after that: 44 reads and about 20 s
+before it reaches the quiet ceiling of 1 s. On the Quadra 610 the RFB
+connection that presses Return to start a Speedometer test is such a
+frame, and about 15 of those reads, each a SCSI command, fell inside the
+5 s test. desk keeps a second file, `/run/desk/busy`, while the quiet
+hint is shown and a Mac says it computes (DESK_BUSY: no idle point for
+500 ms). While both are there the interval grows by half a read
+instead: 30, 45, 67, 100, 150 ... 757 ms, 1 s after 10 reads and about
+2.3 s (in a simulated 5 s after a frame, 12 reads against 23). The driver
+looks for `/run/desk/busy` before each read, as for the input hint. A
+frame for this adapter, one sent, a backlog and the rate rule shorten
+the interval as before, and no window is longer than the ceiling. The
+cost is that a frame arriving 2 to 20 s after the last one can wait up
+to 1 s where it would have waited less, and broadcast chatter that
+starts then can lose a little more before the rate rule sees it (the
+host test's worst case over 3838 starts and rates: 460 frames once,
+against 400 with the linear climb and the 500 already allowed from the
+ceiling). `touch /etc/bluescsi-wifi-linear-ramp` turns the ramp off
+without a restart, at the next status read (3 s), for an A/B;
+`BLUESCSI_WIFI_QUIET_RAMP=0` turns it off for good. The log says
+`quiet ramp on (the Mac is busy)` and `paused` for the first 40 changes.
 
 desk's input hint, `/run/desk/input`, has the same effect on idle reads
 while someone types or moves the mouse, and for 2 s after

@@ -33,7 +33,39 @@ struct wifi_poll {
 	int check_ms;   /* time since the last short window */
 	int odd;        /* every other silent window is a little shorter */
 	int quiet_standby; /* a standby adapter's ceiling under the quiet hint, 0 for WIFI_QUIET_STANDBY */
+	int ramp;       /* percent each read without news multiplies the interval by, 0 to add 10 or 25 ms (wifi_poll_ramp) */
 };
+
+/* The quiet ramp. Without it the interval climbs by 10 ms a read to
+ * 100 ms and by 25 ms after that: from 20 ms to the quiet hint's 1 s
+ * ceiling takes 44 reads and about 20 s. Each of them is a SCSI command
+ * (two ESP interrupts or more) taken from a computing Mac, and every
+ * frame for this Mac or sent, a window opened over RFB or one key,
+ * starts the climb again. On the Quadra 610 that was about 15 reads in
+ * a 5 s Speedometer CPU test after the Return that started it.
+ *
+ * While desk's quiet hint is shown and the Mac it is for says it is busy
+ * (DESK_BUSY: no idle point for 500 ms, /run/desk/busy), the worker sets
+ * `ramp`, by default 150: the interval grows half again a read, 20, 30,
+ * 45, 67 ... 757 ms, and reaches 1 s in 10 reads and about 2.3 s. Only
+ * reads that bring nothing for this Mac grow it. The rules that shorten
+ * it apply as before and after the growth: a frame for this Mac or one
+ * sent (20 ms), a backlog (half), and WIFI_POLL_SAFE, so no window may
+ * collect more than 8 frames at the rate just seen. The short check
+ * window after a long one is unchanged. What it costs: a frame that
+ * comes 2 to 20 s after the last one waits up to 1 s instead of less
+ * (none waits longer than the ceiling), and broadcast chatter that
+ * starts in that time can lose more frames before the rate rule sees it
+ * (wifi-poll-test.c bounds both). */
+#define WIFI_QUIET_RAMP 150
+static inline int wifi_poll_ramp(const struct wifi_poll *p)
+{
+	if (p->ramp > 100 && !p->old) {
+		int next = p->idle_ms * p->ramp / 100;
+		return next > p->idle_ms + 10 ? next : p->idle_ms + 10;
+	}
+	return p->idle_ms + (p->idle_ms < 100 ? 10 : 25);
+}
 
 /* A read returned `frames` frames of `bytes` bytes in total. `unicast` is
  * set if one was addressed to this adapter alone. `standby` is set while
@@ -61,7 +93,7 @@ static inline int wifi_poll_next(struct wifi_poll *p, int unicast, int frames, i
 		 * rate, but the ring must not fill either. */
 		p->idle_ms /= 2;
 	} else {
-		p->idle_ms += p->idle_ms < 100 ? 10 : 25;
+		p->idle_ms = wifi_poll_ramp(p);
 	}
 	if (p->idle_ms > max) p->idle_ms = max;
 	/* Never wait so long that, at the rate just seen, the next window
