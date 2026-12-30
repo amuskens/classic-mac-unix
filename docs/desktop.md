@@ -42,6 +42,9 @@ When this Mac starts the Bluebox with the session, desk starts it itself
 right after login (`desk-macos`, which runs `macbox-start` through doas)
 and keeps the startup picture on the screen, with a panel under it, until
 the Bluebox is ready for applications. Then the desktop opens. This
+happens at every login: after the boot splash, after the first-password
+step, after Log In or Switch User in the login window and on a
+`nosplash` boot (there desk paints the picture itself). This
 replaces the console login's `macbox-start` (`/etc/profile`), which now
 only runs the Mac when the desktop did not start.
 
@@ -68,10 +71,18 @@ messages for that window (`deskproto.h`): the ROM is done, the extensions
 have loaded (the first process), the Finder is in front, the Finder is at
 its event loop with its menu bar, and **ready**: the Linux Toolbox agent in
 its Startup Items has registered, which is what an application in the
-Bluebox needs (`desk-main`). A disk without the agent counts as ready 8 of
-the Mac's seconds after the Finder runs (`bluebox_second`,
-`macbox/basilisk/appmac_macbox.cpp`; macbox.log: "Bluebox: the Finder is
-running", "Bluebox: ready for applications"). The bar is determinate, six
+Bluebox needs (`desk-main`). "Ready" goes as soon as the agent registers,
+whatever is in front. The Finder counts as running once it reached its
+event loop in front, or once another application with a menu bar is in
+front after it (a Startup Item that stays in front). macbox cannot tell
+whether the disk has the agent (`scripts/install-mac-apps.sh` puts it on
+make-hda's disks), so a disk without it counts as ready 20 of the Mac's
+seconds after the Finder runs on a 68040, 60 on a 68020 or 68030
+(`bluebox_second`, `macbox/basilisk/appmac_macbox.cpp`; macbox.log:
+"Bluebox: the Finder is running", "Bluebox: ready for applications").
+"Ready" is sent again each second until desk's socket takes it. Only the
+window of the supervisor desk started counts: desk checks that the
+window's client descends from it (`bluebox_descendant`, `server.c`). The bar is determinate, six
 steps, and creeps towards the next step so that a slow one still moves.
 Code: `desktop/src/bluebox_login.h` (state, text and drawing, host-tested
 by `test_bluebox_login`), `wm.c` (the panel on the startup picture),
@@ -85,9 +96,13 @@ desktop that says why, when:
 - the supervisor exits before "ready" (macbox-start refused, too little
   free memory, the sandbox refused, or the Mac crashed too often: two
   crashes on a real Mac, `MACBOX_MAX_CRASHES`); see `/var/log/macbox.log`;
-- no step comes for 4 minutes on a 68030 (`COPLAND_CPU=030`) or 2 minutes
-  on other Macs. A Mac that crashes while it starts is started again by its
-  supervisor; its new window continues the same wait, and stays hidden.
+- no step comes for 2 minutes on a 68040 (`COPLAND_CPU=040`) or 4 minutes
+  on any other Mac. The Bluebox goes on starting; once its window is up,
+  Bluebox in the Apple menu shows it.
+
+A Mac that crashes while it starts is started again by its supervisor; its
+new window continues the same wait, and stays hidden. Once the wait is
+over, a Bluebox that restarts comes back shown, as before.
 
 After Switch User or Log Out, the next session waits up to 30 s for the
 last session's Bluebox to shut down before it starts its own.

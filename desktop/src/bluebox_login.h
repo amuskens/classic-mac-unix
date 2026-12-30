@@ -50,7 +50,7 @@ enum {
 	BL_BAR_X = 12, BL_BAR_Y = 24, BL_BAR_H = 12, BL_BAR_W = BL_W - BL_BAR_X - 80,
 	BL_CREEP_MS = 500,	/* least time between two repaints of a creeping bar */
 	BL_CREEP_T = 20000,	/* a step's bar gets halfway to the next in this time */
-	BL_WHY = 128,
+	BL_WHY = 160,
 };
 
 typedef struct {
@@ -108,7 +108,8 @@ static inline void bl_step(BlueboxLogin *b, int step, uint32_t now)
 	b->t_step = now;
 }
 
-/* A Bluebox window (raw, no close box, not an app Mac) has connected. */
+/* The Bluebox desk started has opened its window (server.c checks that
+ * the window's client descends from that supervisor). */
 static inline int bl_window(BlueboxLogin *b, int win, uint32_t now)
 {
 	if (b->state != BL_STARTING || b->win) return 0;
@@ -192,7 +193,7 @@ static inline int bl_tick(BlueboxLogin *b, uint32_t now)
 	char why[BL_WHY];
 	snprintf(why, sizeof why, b->state == BL_WAIT_OLD ?
 	         "The last session's Bluebox did not shut down within %u seconds; this session has none." :
-	         "The Bluebox reported no progress for %u seconds. It may still start; choose Bluebox in the Apple menu.",
+	         "The Bluebox reported no progress for %u seconds. It goes on starting: once its window is up, Bluebox in the Apple menu shows it.",
 	         (unsigned)(b->stall_ms / 1000));
 	bl_fail(b, why);
 	return 1;

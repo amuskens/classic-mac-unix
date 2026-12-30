@@ -71,6 +71,7 @@
 #include "bluebox_pref.h"
 
 static pid_t spawn_argv(char *const argv[]);
+static int bluebox_descendant(pid_t pid);
 static int user_groups(gid_t *g, int max);
 static int user_file(const char *name, char *text, int size, int write);
 struct Client;
@@ -2335,7 +2336,15 @@ static void new_window(Client *c, struct desk_new_window *m)
 		close(fd);
 		return;
 	}
-	/* (a Bluebox that restarts while the login waits for it stays hidden too) */
+	/* The Bluebox desk started at login (not any other Mac window without
+	 * a close box): its steps count for the login's wait. A Bluebox that
+	 * restarts while the login waits for it stays hidden too; once the
+	 * wait is over, the main loop clears hide_boot_mac (wm_bluebox_ended). */
+	if ((flags & (DESK_WF_RAW | DESK_WF_NOCLOSE | DESK_WF_APP)) == (DESK_WF_RAW | DESK_WF_NOCLOSE) &&
+	    wm_bluebox_waiting()) {
+		if (bluebox_descendant(c->pid)) wm_bluebox_window(win);
+		else LOG("bluebox: window \"%s\" of pid %d is not the Bluebox started at login", m->title, (int)c->pid);
+	}
 	if ((flags & WM_BOOT_MAC) && !wm_bluebox_waiting())
 		hide_boot_mac = 0;
 	win->buf_size = size;
@@ -3283,16 +3292,40 @@ static int bluebox_supervisor_running(void)
 }
 
 /* How long the login waits for a step: a cold Bluebox boot on a 16 MHz
- * 68030 takes minutes (the IIcx: 106 s from the menu to its window) */
+ * 68030 takes minutes (the IIcx: 106 s from the menu to its window), and
+ * a 68020 is slower still. Only a 68040 (S05machine's COPLAND_CPU=040)
+ * gets the short limit; an unknown CPU gets the long one. */
 static uint32_t bluebox_stall_ms(void)
 {
 	FILE *f = fopen(MACBOX_ENV, "re");
 	char line[64];
-	int slow = 0;
+	int fast = 0;
 	while (f && fgets(line, sizeof line, f))
-		if (!strcmp(line, "COPLAND_CPU=030\n")) slow = 1;
+		if (!strcmp(line, "COPLAND_CPU=040\n")) fast = 1;
 	if (f) fclose(f);
-	return slow ? 240000 : 120000;
+	return fast ? 120000 : 240000;
+}
+
+/* Whether the client with this pid descends from the supervisor desk
+ * started at login (desk-macos, doas, macbox-start, macbox-supervise,
+ * macbox): only that Mac's window is the one the login waits for. */
+static int bluebox_descendant(pid_t pid)
+{
+	for (int depth = 0; bluebox_pid > 0 && pid > 1 && depth < 16; depth++) {
+		if (pid == bluebox_pid) return 1;
+		char path[64], buf[512];
+		snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return 0;
+		ssize_t n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0) return 0;
+		buf[n] = 0;
+		/* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+		char *p = strrchr(buf, ')');
+		if (!p || sscanf(p + 1, " %*c %d", &pid) != 1) return 0;
+	}
+	return 0;
 }
 
 static void bluebox_spawn(uint32_t now)
@@ -3307,21 +3340,30 @@ static void bluebox_spawn(uint32_t now)
 	wm_bluebox_spawned(now);
 }
 
-/* After the session's programs: start the Bluebox if this Mac does so at
- * login (bluebox_pref.h), and hold the startup picture until it is ready */
-static void bluebox_login(uint32_t now)
+/* Whether this session starts the Bluebox at login (bluebox_pref.h):
+ * asked before the screen is set up, so that a session without the boot
+ * splash (Log In and Switch User from the login window, a "nosplash"
+ * boot) gets the startup picture to hold too. */
+static int bluebox_at_login(void)
 {
 	const char *why = "";
 	if (!bluebox_login_wanted(&why)) {
 		LOG("bluebox: not started at login: %s", why);
-		return;
+		return 0;
 	}
 	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
 		LOG("bluebox: not started at login: %s", access("/usr/bin/macbox", X_OK) ?
 		    "macbox is not installed" : "no ROM in /etc/macbox/ROM");
-		return;
+		return 0;
 	}
 	LOG("bluebox: starting it at login (%s)", why);
+	return 1;
+}
+
+/* After the session's programs: start the Bluebox and hold the startup
+ * picture until it is ready */
+static void bluebox_login(uint32_t now)
+{
 	/* hidden unless the command line says showmac (S49desktop sets this
 	 * for "macbox"; also for /etc/desk/bluebox-login) */
 	{
@@ -4233,14 +4275,16 @@ int desk_server_main(int argc, char **argv)
 	int welcome = getenv("DESK_WELCOME") != NULL;
 	unsetenv("DESK_WELCOME");
 	if (welcome && !first) wm_welcome(sess_name);
-	if ((boot || welcome) && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	int bluebox_start = session && sess_uid && !first && !login && boot != 2 && bluebox_at_login();
+	if ((boot || welcome || bluebox_start) && !first)
+		wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
 	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", first ? "none (first password)" : sock_path, rss_kb(getpid()));
 	if (session && !first) {
 		run_session(session);
-		if (sess_uid && !login) bluebox_login(now_ms());
+		if (bluebox_start) bluebox_login(now_ms());
 	}
 
 	if (session && sess_uid && !first && access("/etc/macbox/ROM", R_OK) == 0) {
@@ -4364,6 +4408,11 @@ int desk_server_main(int argc, char **argv)
 		now = input_checkpoint(pf + 1, &input_checked);
 		users_tick(now);
 		bluebox_login_tick(now);
+		{	/* the login's wait is over: the Bluebox's next window
+			 * (a restart) is shown again, as before the wait */
+			int had;
+			if (wm_bluebox_ended(&had) && had) hide_boot_mac = 0;
+		}
 		preload_tick(now);
 		tcp_tick(now);
 		sound_tick(now);

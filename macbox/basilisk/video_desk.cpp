@@ -1718,21 +1718,22 @@ void DeskIdleAgain(void)
  *  the Mac thread: the driver install and the 1 Hz check) and the pages of
  *  a first launch's snapshot (DESK_LS_SNAPSHOT). A new milestone goes at
  *  once, page counts at most four times a second; nothing once the
- *  application runs. Only an integrated app Mac has the dialog; the
+ *  application runs. Returns false if desk did not take the message (its
+ *  socket full). Only an integrated app Mac has the dialog; the
  *  Bluebox's window sends its milestones and DESK_LS_READY for desk's login
  *  screen (appmac_macbox.cpp bluebox_second, desktop/src/bluebox_login.h).
  */
-void DeskLaunchProgress(int stage, uint32 done, uint32 total)
+bool DeskLaunchProgress(int stage, uint32 done, uint32 total)
 {
 	static int last_stage;
 	static uint32 last_done;
 	static struct timespec last;
-	if (desk_fd < 0 || !desk_win || !desk_window_mode) return;
-	if (stage == last_stage && done == last_done) return;
+	if (desk_fd < 0 || !desk_win || !desk_window_mode) return true;
+	if (stage == last_stage && done == last_done) return true;
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	long ms = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000;
-	if (stage == last_stage && stage != DESK_LS_BOOT && done != total && ms < 250) return;
+	if (stage == last_stage && stage != DESK_LS_BOOT && done != total && ms < 250) return true;
 	struct desk_launch m;
 	memset(&m, 0, sizeof m);
 	m.h.type = DESK_LAUNCH;
@@ -1751,8 +1752,11 @@ void DeskLaunchProgress(int stage, uint32 done, uint32 total)
 		last_stage = stage;
 		last_done = done;
 		last = now;
-	} else if (stage == DESK_LS_BOOT)
+		return true;
+	}
+	if (stage == DESK_LS_BOOT)
 		printf("macbox: launch progress: boot milestone %u not sent: %s\n", done, strerror(errno));
+	return false;
 }
 
 void DeskVideoExit(void)

@@ -161,6 +161,12 @@ void startup_art_rows(const Surface *s, int *top, int *bottom);
 void wm_bluebox_begin(uint32_t now, uint32_t stall_ms, int waiting_old);
 void wm_bluebox_spawned(uint32_t now);
 int wm_bluebox_waiting(void);
+/* Once after the wait has ended (ready, failed, skipped or cancelled):
+ * returns 1, and *had_window says whether the Bluebox's window was up then */
+int wm_bluebox_ended(int *had_window);
+/* The server found that W is the Bluebox it started (its client descends
+ * from the supervisor): its steps count for the wait */
+void wm_bluebox_window(Win *w);
 /* DESK_LAUNCH from a Mac's window W that is not an app Mac's */
 void wm_bluebox_launch(Win *w, const struct desk_launch *m);
 /* The supervisor the server started has exited (waitpid's status split up) */

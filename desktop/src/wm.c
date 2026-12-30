@@ -589,6 +589,8 @@ enum { WELCOME_MS = 100 };
  * the wait failed); note: the failure, said once the desktop is up. */
 static BlueboxLogin bluebox;
 static int bluebox_skip_down, startup_cut, bluebox_drawn;
+/* the wait has ended (wm_bluebox_ended); had: with a Bluebox window up */
+static int bluebox_over, bluebox_over_had;
 static char bluebox_note[BL_WHY];
 static int bluebox_shown(void) { return startup && bl_active(&bluebox); }
 static int screen_nest, cur_need_redraw;
@@ -1864,6 +1866,8 @@ static void bluebox_end_wait(int skipped)
 		bluebox_log("%s", bluebox.why);
 		snprintf(bluebox_note, sizeof bluebox_note, "%s", bluebox.why);
 	}
+	bluebox_over = 1;
+	bluebox_over_had = bluebox.win != 0;
 	if (bluebox.state != BL_READY) startup_cut = 1;
 	else bluebox_log("ready %u s after login", (unsigned)((plat_now_ms() - bluebox.t_begin) / 1000));
 	bluebox_skip_down = 0;
@@ -1922,6 +1926,19 @@ void wm_bluebox_spawned(uint32_t now)
 }
 
 int wm_bluebox_waiting(void) { return bl_active(&bluebox); }
+
+int wm_bluebox_ended(int *had_window)
+{
+	if (!bluebox_over) return 0;
+	bluebox_over = 0;
+	*had_window = bluebox_over_had;
+	return 1;
+}
+
+void wm_bluebox_window(Win *w)
+{
+	if (w && bl_window(&bluebox, w->id, plat_now_ms())) bluebox_changed();
+}
 
 void wm_bluebox_launch(Win *w, const struct desk_launch *m)
 {
@@ -2337,9 +2354,6 @@ Win *wm_create(int w, int h, int x, int y, const char *title, int flags,
 	clamp_origin(win, &x, &y);
 	if (flags & DESK_WF_DESKTOP) { x = 0; y = MENUBAR_H; }
 	win->content = rect_make(x, y, w, h);
-	if ((flags & (DESK_WF_RAW | DESK_WF_NOCLOSE | DESK_WF_APP)) == (DESK_WF_RAW | DESK_WF_NOCLOSE) &&
-	    bl_window(&bluebox, win->id, plat_now_ms()))
-		bluebox_changed();
 	if (flags & WM_BOOT_MAC) {
 		win->phase = WM_HIDDEN;
 		wm_wins[wm_nwins++] = win;

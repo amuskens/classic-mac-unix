@@ -3,7 +3,8 @@
 
   python3 tools/desktop/bluebox-login-test.py [--out out/bluebox-login-test]
       [--kernel out/vmlinux] [--initrd out/initramfs.cpio.gz]
-      [--disk images/system753.dsk] [--only ready,skip,fail,stall]
+      [--disk images/system753.dsk]
+      [--only ready,skip,fail,stall,nosplash,relogin]
 
 Boots `desktop macbox rootshell` (the Bluebox hidden, as on a Quadra) on a
 q800 with 128 MB at 640x480, four times:
@@ -19,6 +20,12 @@ q800 with 128 MB at 640x480, four times:
          the wait ends with a note that says the Bluebox did not start
   stall  sda is a blank disk: the Bluebox never gets past the ROM; after
          120 s without a step (a 68040) the wait ends with a note
+  nosplash  as ready, with "nosplash": no boot splash, the session's desk
+         paints the picture itself and holds it
+  relogin   as ready; then desk is stopped and a new session's desk is
+         started as Log In does (no -b, no DESK_WELCOME): it paints the
+         picture, waits for the last session's Bluebox to go, starts its
+         own and waits for its "ready" (desk2.log)
 
 Screenshots, desk.log and macbox.log of each go to OUT/NAME/, a summary
 to OUT/report.txt. QEMU's timing is not a real Mac's.
@@ -33,7 +40,7 @@ ap.add_argument("--kernel", default="out/vmlinux")
 ap.add_argument("--initrd", default="out/initramfs.cpio.gz")
 ap.add_argument("--disk", default="images/system753.dsk")
 ap.add_argument("--geometry", default="640x480x8")
-ap.add_argument("--only", default="ready,skip,fail,stall")
+ap.add_argument("--only", default="ready,skip,fail,stall,nosplash,relogin")
 a = ap.parse_args()
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 OUT = os.path.abspath(a.out)
@@ -48,9 +55,9 @@ def say(text):
     report.flush()
 
 
-def boot(name, disks):
+def boot(name, disks, extra=""):
     d = Desk(os.path.join(OUT, name), disks, geometry=a.geometry, ram=128, kernel=a.kernel,
-             initrd=a.initrd, append="desktop macbox rootshell")
+             initrd=a.initrd, append="desktop macbox rootshell" + extra)
     return d
 
 
@@ -63,6 +70,10 @@ def save_logs(d, name):
         f.write(desk_log(d))
     with open(os.path.join(OUT, name, "macbox.log"), "w") as f:
         f.write(d.sh("cat /var/log/macbox.log 2>/dev/null; echo ==; cat /var/log/macbox/supervise.log 2>/dev/null"))
+    log2 = d.sh("cat /run/desk/desk2.log 2>/dev/null")
+    if log2.strip():
+        with open(os.path.join(OUT, name, "desk2.log"), "w") as f:
+            f.write(log2)
 
 
 def check(d, name, what, ok, detail=""):
@@ -87,11 +98,11 @@ def shots_until(d, name, pattern, timeout, every=6):
     return False, n
 
 
-def run(name, disks, body):
+def run(name, disks, body, extra=""):
     if name not in a.only.split(","):
         return
     say(f"== {name}")
-    d = boot(name, disks)
+    d = boot(name, disks, extra)
     try:
         body(d)
     except Exception as e:
@@ -202,6 +213,39 @@ def stall(d):
     d.screen("desktop-with-note")
 
 
+def nosplash(d):
+    name = "nosplash"
+    seen, desktop = panel_shots(d)
+    check(d, name, "without the boot splash, the session's picture showed the panel, then the desktop",
+          seen and desktop, f"{seen} screenshots with the panel")
+    log = desk_log(d)
+    m = re.search(r"bluebox: ready (\d+) s after login", log)
+    check(d, name, "the wait ended with \"ready\"", m, m.group(0) if m else log[-400:])
+
+
+def relogin(d):
+    name = "relogin"
+    check(d, name, "the first session waited for its Bluebox",
+          d.wait_log("/run/desk/desk.log", r"bluebox: ready [0-9]+ s after login", 900, every=10))
+    time.sleep(3)
+    # Log Out / Log In as enter_session does it: a new desk without -b or
+    # DESK_WELCOME, the old session's Bluebox still shutting down
+    d.sh("kill $(pgrep -o -x desk); sleep 2; "
+         "(cd /; HOME=/root DESK_HIDE_BOOT_MAC=1 setsid /usr/bin/desk -v -u $(sed -n 1p /etc/autologin) "
+         "-s /etc/desk/session > /run/desk/desk2.log 2>&1 < /dev/null &)", timeout=60)
+    seen, desktop = panel_shots(d)
+    check(d, name, "the new session's desk painted the picture with the panel, then the desktop",
+          seen and desktop, f"{seen} screenshots with the panel")
+    log = d.sh("cat /run/desk/desk2.log")
+    m = re.search(r"bluebox: ready (\d+) s after login", log)
+    check(d, name, "the new session's wait ended with \"ready\"", m,
+          m.group(0) if m else log[-600:])
+    old = "last Bluebox's supervisor still runs" in log
+    say(f"   the last session's supervisor was {'still' if old else 'no longer'} running at the new login")
+    time.sleep(4)
+    d.screen("desktop-after-relogin")
+
+
 blank = os.path.join(OUT, "blank.dsk")
 if not os.path.exists(blank):
     with open(blank, "wb") as f:
@@ -211,6 +255,8 @@ run("ready", [a.disk], ready)
 run("skip", [a.disk], skip)
 run("fail", [], fail)
 run("stall", [blank], stall)
+run("nosplash", [a.disk], nosplash, " nosplash")
+run("relogin", [a.disk], relogin)
 
 bad = [n for n, ok in results if not ok]
 say(f"{len(results) - len(bad)} of {len(results)} checks passed")
