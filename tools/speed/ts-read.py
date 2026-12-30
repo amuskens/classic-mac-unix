@@ -6,13 +6,14 @@
 
 Each line of RUN.ts is "uptime idle|stat|stat|...". Prints one row per
 interval: seconds since the first sample and the share of the processor
-taken by idle and by each process (utime + stime, HZ 100), then the sums
+taken by idle and by each process (utime + stime, in USER_HZ, 100 on m68k
+whatever the kernel's HZ), then the sums
 over the busy part of the run (macbox above half the processor), or over
 FROM..TO seconds when given.
 """
 import sys
 
-HZ = 100
+HZ = 100  # USER_HZ: /proc/PID/stat counts in it at CONFIG_HZ 60 and 100 alike
 
 
 def parse(path):

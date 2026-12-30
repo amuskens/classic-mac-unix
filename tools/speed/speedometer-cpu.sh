@@ -27,6 +27,21 @@
 # bluescsi-wifi, polled fast by the SSH traffic, is back at its slow idle
 # rate when the test starts (it takes about 20 s, bluescsi_poll.h).
 #
+# Each run prints "TIME TAG N MODE cpu=SCORE mac_user=N utime=N hz=N
+# VERDICT" and appends it to OUTDIR/scores.txt. VERDICT is INVALID when
+# the Mac thread had fewer than 3 s of user samples between the snapshots
+# (the test never ran: the shot shows the previous result or another
+# application), LOST when it ran but score-read.py found no score in the
+# shot (the window is gone, as in the opcode 2f08 losses of December 2026,
+# or a minimised run's Dock click missed), and ok otherwise. The samples
+# (MacBoxSamples) come one a kernel tick, so 3 s is 3 x HZ: HZ=N gives
+# the kernel's tick rate, by default it is the timer interrupt's rate
+# between the two snapshots (60 or 100). A test takes 4 to 4.8 s of the
+# Mac thread (244-275 samples at 60 Hz, 446-477 at 100 Hz). Up to
+# December 2026 the check was 300 samples, right only at 100 Hz, and it
+# did not look at the score: at 60 Hz every real run read INVALID and a
+# lost window (1178 samples, the Mac kept running) read ok.
+#
 # Speedometer must be at its main window with a finished result showing
 # ("The tests are done!") and the Performance Rating dialog set to CPU
 # only. A minimised run sends Cmd-M right after Return and restores the
@@ -46,6 +61,32 @@ snap() {
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
 		rm -f /tmp/ts.out
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
+}
+# valid F0 F1 CPU: the verdict above, as "mac_user=N utime=N hz=N
+# ok|LOST|INVALID". Without MacBox lines (MACBOX_PERSONALITY=nostats)
+# mac_user is "-" and it uses the macbox process's user time from
+# /proc/PID/stat instead, in USER_HZ (100 on m68k at any HZ).
+valid() {
+	awk -v hz="${HZ:-}" -v cpu="$3" '
+		FNR == 1 { k++; if (NF == 2) up[k] = $1 }
+		$1 ~ /^[0-9]+:$/ && $NF == "timer" { tm[k] = $2 }
+		/MacBoxSamples:/ { s[k, n[k]++] = $3 }
+		$1 ~ /^[0-9]+$/ && $2 == "(macbox)" && !((k, "u") in s) { s[k, "u"] = $14 }
+		END {
+			rate = hz
+			if (rate == "" && up[2] > up[1] && tm[2] > tm[1])
+				rate = (tm[2] - tm[1]) / (up[2] - up[1])
+			if (rate == "") rate = 100
+			rate = int(rate + 0.5)
+			m = 0
+			for (i = 0; i < n[1] && i < n[2]; i++)
+				if (s[2, i] - s[1, i] > m) m = s[2, i] - s[1, i]
+			ut = ((1, "u") in s && (2, "u") in s) ? s[2, "u"] - s[1, "u"] : 0
+			if (n[1] && n[2]) { mac = m; ran = m >= 3 * rate }
+			else { mac = "-"; ran = ut >= 300 }
+			v = !ran ? "INVALID" : cpu == "" ? "LOST" : "ok"
+			printf "mac_user=%s utime=%d hz=%d %s\n", mac, ut, rate, v
+		}' "$1" "$2"
 }
 mkdir -p "$out"
 i=0
@@ -68,9 +109,5 @@ for mode in "$@"; do
 	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra "i=0; while [ ! -s /tmp/ts.out ] && [ \$i -lt $((TS / 2 + 5)) ]; do sleep 2; i=\$((i + 1)); done; cat /tmp/ts.out" >"$f.ts"
 	[ -z "${USR:-}" ] || ssh -S "$ctl" quadra 'doas -n sh -c "tail -n 80 \$(ls -t /var/log/macbox-box*.log | head -1)"' >"$f.usr"
 	cpu=$(python3 "$here/score-read.py" "$f.png" | awk '{print $2}')
-	# The test takes about 5 s of the Mac thread: fewer than 300 user
-	# samples means it never ran and the shot shows the previous result.
-	mac=$(cat "$f.0" "$f.1" | awk '/MacBoxSamples/ { u[n++] = $3 } END { m = 0; for (k = 0; k < n/2; k++) { d = u[k + n/2] - u[k]; if (d > m) m = d }; print m }')
-	ok=ok; [ "$mac" -ge 300 ] || ok=INVALID
-	printf '%s %s %s %s cpu=%s mac_user=%s %s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$mac" "$ok" | tee -a "$out/scores.txt"
+	printf '%s %s %s %s cpu=%s %s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$(valid "$f.0" "$f.1" "$cpu")" | tee -a "$out/scores.txt"
 done

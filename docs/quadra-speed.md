@@ -3,8 +3,11 @@
 Use `M68K_PROFILE=quadra scripts/build.sh` for the 68040 kernel and
 userland in `out/quadra-speed`. The desktop and MacBox use `-m68040 -O3`,
 the native MacBox tools use `-m68040 -O2`, and the kernel uses its
-performance configuration with 030 support disabled. The kernel retains
-software floating point for the LC040. Keep the default portable profile
+performance configuration with 030 support disabled and, like the
+portable kernel, a 60 Hz tick ([A 60 Hz tick on the
+Quadra](#a-60-hz-tick-on-the-quadra-30-december-2026); `M68K_HZ=100` builds
+the 100 Hz kernel of before). The kernel retains software floating point
+for the LC040. Keep the default portable profile
 for 68030 machines, including the IIcx. The profiles use separate desktop
 and MacBox object directories.
 
@@ -84,7 +87,7 @@ it finds a sample it did not ask for, and when the log has reached the
 
 It prints Mac Ticks and the tick thread's heartbeat per second, each
 against the nominal 60.15, and the kernel's timer interrupt rate against
-its tick rate (100, or 60 for the portable kernel). Ticks are credited only from periods the tick thread has counted
+its tick rate (60, or 100 for a kernel built with `M68K_HZ=100`). Ticks are credited only from periods the tick thread has counted
 (with the [tick signal](#the-tick-signal), the periods its handler has
 counted), so Ticks can lag the heartbeat by a few counts and can never
 pass it.
@@ -1074,6 +1077,67 @@ of 10 to 20 ms each per 10 s), and Wi-Fi +4 to 6% (from about 5 to
 about 1.2 commands a second at about 0.9 points each). Together about
 +6 to 9%: MacBox CPU from 0.54 to about 0.57 to 0.59, 72 to 74% of the
 Centris 610.
+
+### A 60 Hz tick on the Quadra (30 December 2026)
+
+`M68K_PROFILE=quadra` used to set `CONFIG_HZ=100`. It now keeps the
+fragment's 60, as the portable kernel does ([A 60 Hz kernel
+tick](performance-030.md#a-60-hz-kernel-tick) has the 030 figures and the
+audit of every use of `HZ`). `M68K_HZ=100 M68K_PROFILE=quadra
+scripts/build.sh` builds the 100 Hz kernel again.
+
+Measured on the Quadra 610 with main 54213d3 built with `M68K_HZ=60`
+(kernel qa8d8fe3e), against the same main at 100 Hz (q7e56c2ab):
+
+| | 100 Hz | 60 Hz |
+|---|---|---|
+| timer interrupts a second | 100 | 60.01 |
+| `clock-probe.sh`, Mac idle: Mac Ticks | 60.14 | 60.14 (100.0%, verdict agree) |
+| `quadra_pcm` `lead_samples` (patch 0161) | 768 | 960 |
+| Speedometer 4.02 CPU, visible | 0.769 (median 0.771, n=7) | 0.7785 (median 0.779, n=6) |
+| minimised | 0.768 (n=4) | 0.780 (n=4) |
+| first test after a launch | about 0.775 | 0.787 (n=9) |
+
+After 20 sound starts at 60 Hz the driver counted no padded samples, no
+empty FIFO, no late ticks and no lost jiffies. The CPU figures are about
+1.2% higher at 60 Hz, but the comparison is not clean: the 100 Hz runs
+were long series of tests after one launch and the 60 Hz runs one counted
+test per launch, and the tick rate also changes how every timeout rounds
+(a 35 ms wait of the input thread becomes 50 ms, desk's 25-40 ms polls
+33 or 50 ms). So the gain is not all the tick's own cost. The Graphics tests
+have not been run at 60 Hz.
+
+At 60 Hz Speedometer lost its window in the third CPU test after every
+launch ("opcode 2f08 at pc 003e8144 -> Mac exception vector 10"). The
+cause was not the tick: Basilisk's audio component (`audio.cpp`) writes
+its 68k glue into a fresh block on every Open and ran it without a cache
+push, so the copyback 68040 could fetch stale lines. The tick rate only
+moves the timing: 100 Hz lost a window once too, though its log was not
+kept to show the same fault. With the push
+after the glue stores (branch `macbox/audio-glue-flush`) 24 tests in four
+launches at 60 Hz ran clean, mean 0.7814. The 60 Hz default must not ship
+without that change.
+
+What else counts ticks on the Quadra:
+
+- `MacBoxSamples` comes one a tick, so a test's sample count is 0.6 of
+  the 100 Hz count (244 to 275 for the CPU test instead of about 460).
+  `speedometer-cpu.sh` now asks for 3 s of samples at the measured timer
+  rate, and calls a run LOST when the shot has no score. Before, 300
+  samples was the bound, so every 60 Hz run read INVALID and a lost
+  window, where the Mac thread kept running (1178 samples), read ok.
+- `/proc/PID/stat`, `/proc/stat` and `times()` count in `USER_HZ`, 100 at
+  any `HZ`: `ts-read.py`, `tsamp` and the utime fallbacks are unchanged.
+- `clock-probe.sh` compares the timer with 60 or 100, whichever is near.
+- macbox's tick signal, its wait deadlines and `quadra_pcm` take the
+  jiffy from the kernel (`clock_getres`, `HZ`), and desk's sound clock
+  tolerates 50 ms of lateness. All of them already ran at 60 Hz on a
+  Quadra under the portable kernel.
+- Sleeps, `poll()` timeouts and time slices round to 16.7 ms instead of
+  10 ms: the NuBus stuck-line poll, the network receive thread's short
+  sleeps and desk's animation frames. Input itself wakes on its
+  interrupt, not on the tick. Input latency has not been measured at
+  60 Hz.
 
 ### Measuring idle load
 

@@ -176,8 +176,8 @@ Patch 0051 therefore:
   handler, a disabled slot, a handler that did not quiet its card), and
   whenever a slot is masked or unmasked, at boot, and when the
   passthrough mask is set, it starts a timer. The timer reads the slot
-  lines once per jiffy (10 ms at HZ=100 in the quadra profile, 16.7 ms at
-  HZ=60 in the portable kernel), dispatches the slots that can
+  lines once per jiffy (16.7 ms at HZ=60, the default of both profiles,
+  10 ms with `M68K_HZ=100`), dispatches the slots that can
   be served, and re-arms itself while any line is low or any slot is
   disabled. Once all lines are high, the next assertion is a CA1 edge
   again, so stopping is safe;
@@ -193,16 +193,16 @@ while any slot is disabled with `disable_irq()`, the other slots are
 polled instead of waiting for CA1 to be unmasked.
 
 Cost: while a line is held, the other slots' interrupts are taken by the
-poll, i.e. **up to 10 ms latency** at HZ=100 (the quadra profile) and
-16.7 ms at HZ=60 (the portable kernel), and a handler whose card keeps
+poll, i.e. **up to 16.7 ms latency** at HZ=60 (both profiles) and
+10 ms at HZ=100, and a handler whose card keeps
 re-asserting is called at most HZ times a second. For a NuBus
 Ethernet card (mac8390) that means much lower throughput and more
 receive-ring overruns for as long as the passthrough card holds its line:
 while macbox is stopped (SIGSTOP, Ctrl-Z), while Mac OS runs with
 interrupts off, or while a card's VBL is left on with no macbox. In normal
 operation macbox serves the card within about a millisecond and the
-others get their CA1 edges as usual. A 100 Hz timer runs while a line is
-stuck. Normal Linux drivers keep upstream behaviour otherwise. RBV
+others get their CA1 edges as usual. The per-jiffy timer runs only while
+a line is stuck. Normal Linux drivers keep upstream behaviour otherwise. RBV
 machines (IIci, IIsi) and the LC family's V8 mask per slot in hardware
 and do not use this; the IIfx (OSS) masks per slot in
 the OSS.

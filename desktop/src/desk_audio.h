@@ -540,8 +540,9 @@ static void sound_tick(uint32_t now)
 		fraction += 1000 * DESK_FRAMES;
 		sound.next += fraction / 22050;
 		fraction %= 22050;
-		/* A 100 Hz kernel can wake late. Keep the sample clock through
-		 * short delays instead of losing a whole block on each late poll. */
+		/* The kernel wakes up to a jiffy late (10 ms at 100 Hz, 16.7 ms
+		 * at 60). Keep the sample clock through short delays instead of
+		 * losing a whole block on each late poll. */
 		if ((int)(now - sound.next) >= (quadra_pcm >= 0 ? 50 : 0)) {
 			if (quadra_pcm >= 0) sound.st.resync++;
 			sound.next = now + 16;

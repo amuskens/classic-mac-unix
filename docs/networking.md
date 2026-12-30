@@ -114,7 +114,8 @@ unmodified from macemu d93287b5 (commit `ae1277c`), then changed (all marked
   (`macbox_mac_irqs()`, `macbox_mac_progress()` in `main_macbox.cpp`) only
   move when the Mac thread executes, so a CPU hog or the slirp thread does
   not open the gate. The receive thread polls with `sched_yield()` (any sleep
-  lasts 10-20 ms with HZ=100 and no high-resolution timers), then 1 ms
+  lasts one to two jiffies with no high-resolution timers: 16.7-33 ms at
+HZ=60, 10-20 ms at HZ=100), then 1 ms
   sleeps; frames that arrive long after the last transmit pass at once; 1 s
   is a counted last resort. The sampler line shows `rx gate: waited N, gave
   up M`. Environment overrides: `MACBOX_NET_TICKS` (interrupts, default 2),

@@ -207,7 +207,7 @@ the result is the same (section 2.9).
 **The kernel tick and the Mac's 60.15 Hz.** m68k has no high-resolution
 timers, so the macbox's 60.15 Hz timer (the tick signal's POSIX timer, or
 the tick thread's absolute sleep) fires at the first kernel tick after its
-deadline. At HZ=100 that is 0 to 10 ms late. The portable kernel ticks at
+deadline. At HZ=100 that is 0 to 10 ms late. Both kernel profiles tick at
 60 Hz (patch 0160, [performance-030.md](performance-030.md#a-60-hz-kernel-tick)),
 and there the Mac's interrupt comes once per kernel tick, up to 16.7 ms
 late. Linux also raises a periodic timer's interval to the clock's

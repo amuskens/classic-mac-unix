@@ -451,7 +451,7 @@ m68k:68030`), and they run in every macbox test above.
 | `MACBOX_TICK_VIRQ=0` / `/etc/macbox/no-tick-virq` / `nomactickvirq` | on | a POSIX timer times the Mac's 60 Hz interrupt, as before patch 0151 |
 | `MACBOX_TIMER_BOUND=0` / `/etc/macbox/no-timer-bound` / `nomactimerbound` | on | the Time Manager's 60 Hz handler reads the clock on every interrupt with an active task again (see "The Time Manager's clock read" below) |
 | `MACBOX_QUIET_SCAN=0` / `/etc/macbox/no-quiet-scan` | on | a whole Mac's input thread scans every 100 ms even when nothing has come from desk for a second (see "The input thread of a quiet Mac") |
-| `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
+| `M68K_HZ=100 scripts/build.sh` (build) | 60 (both profiles) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 | `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
 | `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
 | `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
@@ -781,12 +781,15 @@ round to 16.7 ms instead of 10 ms.
 | switch | effect |
 |---|---|
 | `M68K_HZ=100 scripts/build.sh` | the portable kernel at 100 Hz again (any rate from 50 to 1000) |
-| `M68K_PROFILE=quadra` | 100 Hz unless `M68K_HZ` says otherwise |
+| `M68K_PROFILE=quadra` | 60 Hz too, unless `M68K_HZ` says otherwise (100 Hz up to December 2026) |
 
-The Quadra profile stays at 100 Hz: on the 68040 the tick is about 6 times
-cheaper and the audit below found 60 Hz costs there (sound lead, input
-latency) that the 030 figures do not pay for yet. A portable kernel on a
-Quadra runs at 60 Hz, which is why patch 0161 is needed.
+The Quadra profile stayed at 100 Hz at first: on the 68040 the tick is
+about 6 times cheaper and the audit below found 60 Hz costs there (sound
+lead, input latency) that the 030 figures did not pay for. Patch 0161
+answers the sound lead, and on a Quadra 610 the 60 Hz kernel scored about
+1.2% higher on Speedometer's CPU test with no sound underrun, so the
+Quadra profile now ticks at 60 Hz as well; [quadra-speed.md](quadra-speed.md#a-60-hz-tick-on-the-quadra-30-december-2026)
+has the figures and what they do not settle.
 
 ### Snow figures
 

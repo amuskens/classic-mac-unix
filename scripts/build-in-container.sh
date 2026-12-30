@@ -82,16 +82,18 @@ if [ "${SKIP_KERNEL:-0}" != 1 ]; then
     if [ "$profile" = quadra ]; then
         # With only M68040 configured, arch/m68k selects -m68040 and
         # compiles out 030 MMU paths. Keep LC040 software FP support.
+        # The tick stays at the fragment's 60 Hz, as on the portable
+        # kernel (docs/quadra-speed.md, "A 60 Hz tick on the Quadra");
+        # M68K_HZ=100 gives the 100 Hz kernel of up to December 2026.
         sed -e 's/^CONFIG_M68030=y$/CONFIG_M68030=n/' \
-            -e 's/^CONFIG_HZ=.*$/CONFIG_HZ=100/' \
             -e 's/^CONFIG_CC_OPTIMIZE_FOR_SIZE=y$/CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y/' \
             -e '/^CONFIG_CC_OPTIMIZE_SCHED_TIME_FOR_PERFORMANCE=/d' \
             -e 's/^CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=n$/CONFIG_CGROUP_BASE_CPUTIME_DEFAULT_ON=y/' \
             "$KFRAG" > "$WORK/kernel.fragment.quadra"
         KFRAG=$WORK/kernel.fragment.quadra
     fi
-    # M68K_HZ=N: the kernel's tick rate instead of the profile's (portable
-    # 60, quadra 100; docs/performance-030.md "A 60 Hz kernel tick").
+    # M68K_HZ=N: the kernel's tick rate instead of the profile's (60 on
+    # both; docs/performance-030.md "A 60 Hz kernel tick").
     if [ -n "${M68K_HZ:-}" ]; then
         case "$M68K_HZ" in *[!0-9]*) echo "M68K_HZ must be a number" >&2; exit 2 ;; esac
         sed -e '/^CONFIG_HZ=/d' "$KFRAG" > "$WORK/kernel.fragment.hz"
