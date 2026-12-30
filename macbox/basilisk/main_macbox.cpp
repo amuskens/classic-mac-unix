@@ -220,6 +220,7 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc);
 static void sigirq_handler(int sig, siginfo_t *si, void *uc);
 extern "C" void EmulOpTrampoline(void);
 extern "C" void EmulOpEntry(void);
+extern "C" uint32 macbox_irq_jsr;	// pvsr_macbox.cpp: 60 Hz EMUL_OP_IRQs by JSR
 extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 
 // Called from asm_support.S (C linkage, no C++ mangling in asm)
@@ -2026,6 +2027,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	{
+		// The 60 Hz handler's EMUL_OP_IRQ taken by the JSR into the
+		// PVSR area (pvsr_macbox.cpp) instead of a kernel entry: one per
+		// level-1 interrupt when the site is patched (up to 60 a second),
+		// 0 with MACBOX_PVSR_IRQ=0.
+		static uint32 last_j;
+		uint32 j = macbox_irq_jsr;
+		n = dt > 0 ? snprintf(buf, sizeof buf, "  60 Hz EMUL_OP_IRQ by JSR: %u   per second: %.0f\n", j, (j - last_j) / dt)
+		           : snprintf(buf, sizeof buf, "  60 Hz EMUL_OP_IRQ by JSR: %u\n", j);
+		write(2, buf, n);
+		last_j = j;
+	}
 	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
 	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
 	write(2, buf, n);

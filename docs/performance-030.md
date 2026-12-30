@@ -260,6 +260,31 @@ section 7.
 
 Effect on the SR traps: 174,216 -> 65,560 per TrapLoad run (-62%).
 
+**The 60 Hz handler's EMUL_OP, by JSR.** One more window, outside
+`pvsr_sites.h`: Basilisk's `patch_rom_32` writes `NOP; NOP; EMUL_OP_IRQ`
+($7129) at ROM+a296, so every 60 Hz interrupt took a kernel entry (the
+personality's EMUL_OP path, `M68K_MACOS_F_EMULOP`) only to come back to
+`EmulOpEntry` in user mode. `pv_install_irq_call()` replaces those six
+bytes with `JSR stub.L`; the stub, in the trampoline area (so the ROM holds
+no address of macbox's code and the snapshot's PVSR CRC covers it), is
+`JMP EmulOpIrqEntry.L` (`asm_support.S`). The JSR pushes ROM+a29c, the PC
+after the EMUL_OP, and `EmulOpIrqEntry` builds the same register block as
+`EmulOpEntry` (same saved A7, same saved virtual SR below it), so `EmulOp()`
+and the `TST.L D0; BEQ.S` after it see what they saw before. The same
+checks apply (exact bytes, no branch into the window, the after-startup
+pointer scan, which puts the original bytes back). `macbox_irq_jsr` counts
+the calls; the SIGUSR2 sample prints it with its rate ("60 Hz EMUL_OP_IRQ
+by JSR"), one per level-1 interrupt the Mac takes, so it follows the
+kernel's `irq` count rather than Ticks: one interrupt can carry several
+elapsed periods. The kernel's `emulop` counter drops by the same amount.
+In QEMU (q800, quadra build, Bluebox idle at the Finder, 30 s between two
+samples): with the JSR, Ticks 60.16/s, JSR 54.5/s, kernel irq 54/s,
+kernel emulop 68/s; with `MACBOX_PVSR_IRQ=0`, Ticks 60.11/s, kernel irq
+58/s, kernel emulop 127/s. `MACBOX_PVSR_IRQ=0` keeps the EMUL_OP;
+`MACBOX_PVSR=0` turns it off with the rest. Estimated gain on the Quadra
+610: one kernel entry and exit per interrupt, about 380 cycles, 0.08-0.1%
+of the CPU; not measured on a real Mac.
+
 ## 4. Results: TrapLoad, boot to Finder + application launch
 
 All with `out/vmlinux` = 0001 + 0002 + 0070 + 0071 except "base" (main's kernel,
