@@ -53,7 +53,9 @@ echo SECRETDOC > $d/home/mac/Documents/letter
 export SECRET_TOKEN=SECRETENV
 # copland-report as root writes the user's copy through su: the user must exist
 echo 'mac:x:501:20:Mac:/home/mac:/bin/sh' >> /etc/passwd
-printf 'boot     2026-12-23 20:00:00 UTC\nshutdown 2026-12-23 21:00:00 UTC\nboot     2026-12-24 09:30:05 UTC\n' > $d/var/log/boots.log
+printf 'boot     2026-12-23 20:00:00 UTC\nshutdown 2026-12-23 21:00:00 UTC\nboot     2026-12-24 09:30:05 UTC  abc1234 kernel=6.18.68_#Q7e56c2ab_Tue_Dec_29_19:51:00_UTC_2026\n' > $d/var/log/boots.log
+printf '3.10 rcS start\n5.20 S04macrom start\n5.90 S04macrom done 0\n' > $d/var/log/rcS.log.0
+printf '3.20 rcS start\n5.30 S04macrom start\n6.00 S04macrom done 0\n7.00 S15bluescsi start\n' > $d/var/log/rcS.log
 cat > $d/var/log/dmesg.boot <<'EOF'
 [    0.000000] Linux version 6.18.68 (test)
 [    0.000000] Ignoring memory chunk at 0x0:0x400000 before the first chunk
@@ -100,6 +102,9 @@ check "Mac clock decoded" 'has $r "Mac clock at Penguin: 2026-12-24 09:30:00"'
 check "boot minus Mac clock" 'has $r "minus the Mac clock at Penguin: 5 s"'
 check "GMT bias" 'has $r "Mac time zone (GMT bias): -18000 s east of GMT (-5 h)"'
 check "boots log" 'has $r "shutdown 2026-12-23 21:00:00 UTC"'
+check "boots log kernel field" 'has $r "kernel=6.18.68_#Q7e56c2ab_"'
+check "boot steps, last boot" 'has $r "rcS.log.0:" && has $r "5.90 S04macrom done 0"'
+check "boot steps, this boot" 'has $r "7.00 S15bluescsi start"'
 check "boot log not wrapped" '! has $r "had already wrapped"'
 check "boot log included" 'has $r "Fix your bootloader"'
 check "current log included" 'has $r "later line"'
@@ -145,6 +150,7 @@ check "model ID missing" 'has $r "Gestalt model ID: not in the kernel log"'
 check "no palette" 'has $r "Palette: none."'
 check "no fb" 'has $r "No frame buffer"'
 check "no boots log" 'has $r "(no record yet)"'
+check "no boot steps" '! has $r "rcS.log.0:"'
 check "no Penguin clock" 'has $r "Penguin passed no Mac clock reading"'
 check "not a disk boot" 'has $r "(none: not a disk boot)"'
 check "no ADB backend" 'has $r "Backend: none found"'

@@ -20,7 +20,10 @@ one and two Macs cost, and why. The steps by MemTotal are in
 The new keys are `COPLAND_MEM_TIER`, `COPLAND_MEM_RESERVE` (KB),
 `COPLAND_INDEX_PAUSE` and `COPLAND_SWAP_MB`. `COPLAND_MACS_MAX` is now 2
 on the small tier, where it used to be 1. A 2 MB SimpleText Mac (System
-7.5.3, minimal set) is the size the IIcx image already used.
+7.5.3, minimal set) is the size the IIcx image already used. `COPLAND_MEM_MB` is the MemTotal the tier was chosen from, in MB, and
+empty when it could not be read (the tier is then `normal`); MacBox
+Settings' Bluebox default on a 68030 needs it over 24
+([Sharing the Bluebox](control-panels.md#sharing-the-bluebox)).
 
 ## Admission
 
@@ -81,11 +84,61 @@ pick anything but them.
 ## Swap
 
 `S07swap` makes `/var/lib/copland/swapfile` (16 MB, root's, 0600) on the
-tiny and small tiers, once, in the background at nice 19, when the root
-has the file's size plus 48 MB free; later boots only run `swapon`. The
-shutdown script runs `swapoff` before it remounts the root read-only.
-`/etc/copland/no-swap` turns it off and removes the file;
-`/etc/copland/swap-mb` holds another size (4 to 64).
+tiny and small tiers, once; later boots only run `swapon`. The file is
+built as `swapfile.new`, checked (root's, the right size, no holes),
+`mkswap`'d and renamed into place. `/etc/copland/no-swap` turns it off
+and removes both files; `/etc/copland/swap-mb` holds another size (4 to
+64), and a file of another size is cut or grown to it.
+
+- **Written with the image.** `scripts/make-iicx.sh` and
+  `scripts/make-universal.sh` set `SWAP_MB=16` for `scripts/make-hda.sh`,
+  which puts a written `swapfile.new` on the root. The first boot of a
+  IIcx or a Duo then only runs `mkswap`, and the swap is on before the
+  desktop starts. The file is filled with 0xFF, not zeros: `mke2fs -d`
+  leaves all-zero blocks out, and `swapon` refuses a file with holes (a
+  zero-filled 16 MB file came out with no blocks at all). The Quadra 610,
+  on the normal tier, removes it at its first boot. It takes 16 MB of the
+  card's root partition (384 MB on the universal image, 320 on the IIcx).
+- **Written on the Mac**, for other images or after a size change:
+  `S07swap` writes it in 1 MB pieces at normal priority for at most 15 s
+  before the desktop starts, then the rest with one `dd` in the
+  background, also at normal priority. It writes with `O_DIRECT`
+  (`oflag=direct`, falling back to the page cache), so 16 MB do not push
+  out the page cache a 16 MB machine runs from. The root needs the rest of
+  the file plus 48 MB free.
+- **A boot that stops part-way keeps what was written.** The next boot
+  goes on from the last whole 64 KB block of `swapfile.new` (`dd seek=`
+  cuts off a part block). The new file's name is synced before its
+  blocks, and each 1 MB piece in the foreground ends with `fsync`, so a
+  power cut keeps that progress (without the first, e2fsck found only a
+  nameless inode in QEMU and the next boot began from zero). The
+  background `dd` reaches the disk with the kernel's writeback; after a
+  cut, e2fsck sets the file's size to the blocks it has, and the next
+  boot goes on from there. The shutdown script stops a writer that is
+  still running (its `dd` first, so no `mkswap` runs on a short file),
+  then runs `swapoff` before it remounts the root read-only. A file that
+  fails the check, `mkswap` or `swapon` is removed and made again at the
+  next boot.
+
+Before, the file was written once in the background at nice 19, and a
+boot without a finished file deleted the part one. On the IIcx under load
+(the overnight harness) such a `dd` gets a fraction of a percent of the
+CPU (CFS weight 15 against 1024 for each nice-0 task): `/proc/swaps` was
+still empty after 45 minutes (`out/iicx/2026-12-29/snow-load/`), and a
+reboot before it finished started the 16 MB again from zero.
+
+The trade-off of writing on the Mac: up to 15 s more on the first boot
+without a written file, and the background `dd` then takes its share at
+nice 0. With `O_DIRECT` it mostly waits for the disk, but the polled
+5380's transfers cost CPU whoever asks for them. Write speed and the boot
+time on a real IIcx were not measured; a 16 MB file in the image avoids
+both.
+
+Tests: `tools/overnight/test-s07swap.sh` (host, BusyBox ash, stand-ins
+for `mkswap` and `swapon`) and `tools/appmacs/swap-file-test.py` (QEMU
+q800 at `-m 20`, three boots of one disk: a power cut in the foreground
+part or in the background `dd`, or a clean poweroff while it runs, then
+going on, then reuse; `--staged` for a file from the image).
 
 Without swap, every anonymous page stays in RAM: the idle parts of desk,
 the Finder, the indexer and both Macs. With it, the kernel moves those

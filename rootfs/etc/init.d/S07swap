@@ -11,16 +11,27 @@
 #
 # The file is /var/lib/copland/swapfile, root's, mode 0600. It holds pages
 # of whatever ran (Mac documents too), like any swap; it stays on this
-# card. It is written once, in the background at nice 19, only while the
-# root has the file's size plus 48 MB free, then mkswap'd and renamed into
-# place; every later boot only runs swapon. /etc/init.d/shutdown runs
-# swapoff before it remounts the root read-only.
+# card. It is built as swapfile.new, then checked, mkswap'd and renamed
+# into place; every later boot only runs swapon. The IIcx and universal
+# images bring swapfile.new already written (scripts/make-hda.sh,
+# SWAP_MB), so that boot only runs mkswap. Otherwise this script writes
+# it, in 1 MB pieces with O_DIRECT (16 MB through the page cache would
+# push out what a 16 MB machine runs from), at normal priority, for at
+# most $fg seconds before the desktop starts; the rest goes on in the
+# background, still at normal priority (at nice 19 it starved for hours
+# under load on the IIcx). A boot that stops before the file is finished
+# keeps what was written: the next one goes on from its last whole 64 KB
+# block. /etc/init.d/shutdown stops the writer and runs swapoff before it
+# remounts the root read-only.
 #   /etc/copland/no-swap      no swap file (an existing one is removed)
 #   /etc/copland/swap-mb      another size in MB, 4 to 64
 # No zram: CONFIG_ZRAM would need zsmalloc and the crypto API in every
 # kernel, Quadra included, and a 16 MHz 68030 compresses slowly
 # (docs/low-ram.md, "Why not zram").
 f=/var/lib/copland/swapfile
+# (COPLAND_SWAP_FG: other seconds in the foreground, for tests)
+fg=${COPLAND_SWAP_FG:-15}
+case $fg in ''|*[!0-9]*) fg=15;; esac
 mb=$(awk -F= '$1 == "COPLAND_SWAP_MB" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
 if [ -s /etc/copland/swap-mb ]; then
     own=$(head -c 8 /etc/copland/swap-mb | tr -cd 0-9)
@@ -34,33 +45,106 @@ if [ -e /etc/copland/no-swap ] || [ "$mb" = 0 ]; then
     fi
     exit 0
 fi
+[ -e /proc/swaps ] || exit 0
 command -v swapon > /dev/null 2>&1 && command -v mkswap > /dev/null 2>&1 || exit 0
 grep -q "^$f " /proc/swaps 2>/dev/null && exit 0
-# The right size and root's: swap on, else make it again
-if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u:%s "$f" 2>/dev/null)" = "0:$((mb * 1048576))" ]; then
+umask 077
+want=$((mb * 1048576)) nb=$((mb * 16))
+# uid:size:blocks of a plain file (not a link), else nothing
+info() { [ -f "$1" ] && [ ! -L "$1" ] && stat -c %u:%s:%b "$1" 2>/dev/null; }
+i=$(info "$f")
+# The right size and root's: swap on
+if [ "${i%:*}" = "0:$want" ]; then
     chmod 0600 "$f"
     if swapon "$f" 2>/dev/null; then
         echo "  swap: $mb MB ($f)"
+        [ ! -e "$f.new" ] || rm -f "$f.new" 2>/dev/null
         exit 0
     fi
 fi
 touch /var/lib/copland/.rw 2>/dev/null || exit 0
 rm -f /var/lib/copland/.rw
-rm -f "$f" "$f.new"
+# A finished file of root's that did not go on (another size, a bad
+# header): its blocks are the start of a new one
+if [ -n "$i" ] && [ "${i%%:*}" = 0 ] && [ ! -e "$f.new" ] && [ ! -L "$f.new" ]; then
+    mv -f "$f" "$f.new"
+else
+    rm -f "$f"
+fi
+n=$(info "$f.new")
+case $n in 0:*) ;; *) rm -f "$f.new"; n=;; esac
+have=0
+if [ -n "$n" ]; then
+    have=${n#*:}; have=${have%%:*}
+    chmod 0600 "$f.new"
+    [ "$have" -le "$want" ] || { truncate -s "$want" "$f.new" && have=$want; }
+fi
+# Whole 64 KB blocks written so far: dd's seek cuts off a part block
+k=$((have / 65536))
 free=$(df -Pk /var/lib/copland 2>/dev/null | awk 'END { print $4 }')
 case $free in ''|*[!0-9]*) free=0;; esac
-if [ "$free" -lt $(( (mb + 48) * 1024 )) ]; then
-    echo "  swap: none (${free} KB free on the root; a $mb MB swap file needs $(( (mb + 48) * 1024 )) KB)"
+need=$(( (nb - k) * 64 + 48 * 1024 ))
+if [ "$free" -lt "$need" ]; then
+    echo "  swap: none (${free} KB free on the root; the rest of a $mb MB swap file needs $need KB)"
     exit 0
 fi
+[ "$k" = 0 ] || [ "$k" -ge "$nb" ] || echo "  swap: going on with the swap file at $((k / 16)) of $mb MB"
+# dd writes every block: swapon refuses a file with holes. O_DIRECT where
+# the kernel takes it, else through the page cache. Each 1 MB piece ends
+# with fsync, so the file's new size and blocks are on the disk: what a
+# power cut keeps is what the next boot goes on from.
+dflag=oflag=direct
+put() {
+    dd if=/dev/zero of="$f.new" bs=65536 seek="$1" count="$2" conv=fsync $dflag 2>/dev/null && return 0
+    [ -n "$dflag" ] || return 1
+    dflag=
+    dd if=/dev/zero of="$f.new" bs=65536 seek="$1" count="$2" conv=fsync 2>/dev/null
+}
+# Check what was written, then mkswap, rename and swapon; a file that
+# fails is removed, and the next boot starts again
+finish() {
+    s=$(info "$f.new")
+    b=${s##*:}
+    case $s in "0:$want:"*) ;; *) b=0;; esac
+    if [ "$((b * 512))" -ge "$want" ] && mkswap "$f.new" > /dev/null 2>&1 && sync &&
+        mv -f "$f.new" "$f" && swapon "$f" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$f.new" "$f"
+    sync
+    return 1
+}
+# The file's name on the disk before its blocks: fsync of the file does
+# not write the folder, and after a power cut e2fsck would have only a
+# nameless inode
+if [ "$k" -lt "$nb" ]; then
+    [ -e "$f.new" ] || : > "$f.new"
+    sync
+fi
+read -r up _ < /proc/uptime
+end=$((${up%.*} + fg))
+while [ "$k" -lt "$nb" ]; do
+    c=16; [ $((k + c)) -le "$nb" ] || c=$((nb - k))
+    put "$k" "$c" || { echo "  swap: could not write the swap file"; exit 0; }
+    k=$((k + c))
+    read -r up _ < /proc/uptime
+    [ "${up%.*}" -lt "$end" ] || break
+done
+if [ "$k" -ge "$nb" ]; then
+    if finish; then
+        echo "  swap: $mb MB ($f, made)"
+    else
+        echo "  swap: none (the swap file did not go on; it is made again at the next boot)"
+    fi
+    exit 0
+fi
+# (one dd, no second try: shutdown stops this dd with pkill -P. Its
+# progress reaches the disk with the kernel's writeback, every 30 s or so)
 (
-    umask 077
-    # dd writes every block: swapon refuses a file with holes
-    nice -n 19 dd if=/dev/zero of="$f.new" bs=65536 count=$((mb * 16)) 2>/dev/null &&
-        nice -n 19 mkswap "$f.new" > /dev/null 2>&1 && sync && mv -f "$f.new" "$f" &&
-        swapon "$f" 2>/dev/null &&
-        echo "<5>copland: swap file of $mb MB made and on" > /dev/kmsg 2>/dev/null ||
-        rm -f "$f.new"
+    dd if=/dev/zero of="$f.new" bs=65536 seek="$k" count=$((nb - k)) $dflag 2>/dev/null && finish &&
+        echo "<5>copland: swap file of $mb MB made and on" > /dev/kmsg 2>/dev/null
+    rm -f /run/copland/swap.pid
 ) < /dev/null > /dev/null 2>&1 &
-echo "  swap: making a $mb MB swap file in the background"
+echo $! > /run/copland/swap.pid
+echo "  swap: $((k / 16)) of $mb MB written, the rest in the background"
 exit 0

@@ -6,6 +6,9 @@
 # dmesg.boot.0. Readable by everyone, as dmesg itself is.
 # Also one "boot" line in /var/log/boots.log; the shutdown script adds a
 # "shutdown" line, so two boots in a row show a boot that never shut down.
+# The boot line ends with the kernel that booted, as one word:
+# "kernel=" uname -r, then uname -v ("#" and the build ID, then the build
+# time) with its spaces as "_" (docs/cards-runbook.md).
 # It runs after S05machine: a card's first boot clears /var/log there (logs
 # from wherever the image was made), and that is the boot a tester's first
 # report is about. Nothing before it adds kernel messages.
@@ -14,7 +17,8 @@ umask 022
 [ ! -f /var/log/dmesg.boot ] || mv -f /var/log/dmesg.boot /var/log/dmesg.boot.0
 dmesg > /var/log/dmesg.boot 2>/dev/null
 bt=$(sed -n 's/^btime //p' /proc/stat)
-echo "boot     $(date -u -d "@$bt" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) UTC  $(cat /etc/copland/build 2>/dev/null)" >> /var/log/boots.log
+kernel="$(uname -r)_$(uname -v | tr ' ' _)"
+echo "boot     $(date -u -d "@$bt" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) UTC  $(cat /etc/copland/build 2>/dev/null) kernel=$kernel" >> /var/log/boots.log
 # Keep it short
 if [ "$(wc -l < /var/log/boots.log)" -gt 60 ]; then
     tail -40 /var/log/boots.log > /var/log/boots.log.new && mv -f /var/log/boots.log.new /var/log/boots.log
