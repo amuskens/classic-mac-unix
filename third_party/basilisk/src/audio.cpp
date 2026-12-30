@@ -392,6 +392,13 @@ int32 AudioDispatch(uint32 params, uint32 globals)
 				WriteMacInt16(p, M68K_RTS); p += 2;	// rts
 				if (p - audio_data != adatData)
 					goto adat_error;
+
+				// The glue above was written with data stores, and the
+				// Mixer runs it (Execute68k) without any other flush. On a
+				// copyback 68040 the instruction cache does not see those
+				// stores: NewPtrClear tends to return the same block on
+				// every Open, and the CPU then runs stale lines of it.
+				FlushCodeCache(Mac2HostAddr(audio_data), adatData);
 			}
 			AudioAvailable = true;
 			if (open_count == 0)

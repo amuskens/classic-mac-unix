@@ -106,6 +106,7 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_MACS_MAX=$macs_max"
     echo "COPLAND_MAC_SERVICES=$mac_services"
     echo "COPLAND_MEM_TIER=$tier"
+    echo "COPLAND_MEM_MB=$mem"
     echo "COPLAND_MEM_RESERVE=$mem_reserve"
     echo "COPLAND_INDEX_PAUSE=$index_pause"
     echo "COPLAND_SWAP_MB=$swap_mb"
@@ -183,7 +184,9 @@ if [ ! -e "$var/provisioned" ]; then
     # Saved Wi-Fi networks and logs from wherever the image was made
     # (/etc/copland/keep-wifi: the owner put profiles there on purpose)
     [ -e $T/etc/copland/keep-wifi ] || rm -f $T/etc/bluescsi-wifi/* 2>/dev/null
-    find $T/var/log -maxdepth 1 -type f -exec rm -f {} + 2>/dev/null
+    # (but this boot's rcS.log: rcS has already moved the image's to
+    # rcS.log.0, and it is logging the boot that is clearing them)
+    find $T/var/log -maxdepth 1 -type f ! -name rcS.log -exec rm -f {} + 2>/dev/null
     # A host key copied with the image would be shared by every card
     if [ -e $T/etc/remote/hostkey ] && [ "$(cat $T/etc/remote/hostkey.card 2>/dev/null)" != "$card" ]; then
         rm -f $T/etc/remote/hostkey $T/etc/remote/hostkey.pub && note "removed a host key not made on this card"

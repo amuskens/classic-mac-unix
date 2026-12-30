@@ -607,6 +607,17 @@ when starting it by hand.
 | `BLUESCSI_WIFI_QUIET_STANDBY_MS=N` | Interval for a spare on standby under the quiet hint, 1000 to 60000 ms (default 10000); above 5000 its status is read as seldom; 5000 gives the first version of the hint (status every 3 s) |
 | `BLUESCSI_WIFI_FAST_POLL=1` | The earlier polling: 100 ms at most, every received frame restarts 20 ms reading and is followed by a second read, no standby |
 
+On a IIcx (`COPLAND_CLASS=iicx` in `/run/copland/macbox.env`, written by
+`S05machine`) `S15bluescsi` sets `BLUESCSI_WIFI_IDLE_MS=1000` unless the
+variable is already set. The 16 MHz 68030 drives every byte of a SCSI
+command on the NCR 5380 itself, so each idle read costs it more than it
+costs a Quadra. At 1000 ms an idle adapter is read about once a second
+instead of four times, and the first packet after a silence waits up to
+one second. Traffic for the adapter still brings the 20 ms reading back
+at once, and the 8-frame rule above still shortens the wait under
+broadcast traffic. The driver accepts 20 to 2000; any other value, or
+one that is not a number, means the default of 250.
+
 While a Mac is the active window, or runs with only the desktop in
 front, desk keeps the file `/run/desk/quiet` (docs/quadra-speed.md,
 "Quiet host"). The driver looks for it every 3 seconds. While it is
