@@ -180,9 +180,16 @@ static bool tick_virq_on;		// the kernel's tick is the 60 Hz timer
 #define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
 #define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
 #define M68K_MACOS_F_KFLUSH		0x40	// patches/kernel/0100 (68040)
+#define M68K_MACOS_F_BMRANGE	0x100	// patches/kernel/0239: BlockMove's flush ranged
 static int personality_flags;		// 0: SIGILL path for everything
 static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
+// MACBOX_BLOCKMOVE_FLUSH=range: BlockMove's flush pushes only the moved
+// range (with F_KFLUSH: F_BMRANGE), and disk reads are not flushed; the
+// behaviour before patch 0239, for A/B timings. Default "all": the whole
+// cache, as the 68040 ROM does. Set once in main(), before the ROM runs.
+static bool blockmove_flush_range;
+static void FlushWholeCache(void);
 
 char *vde_sock = NULL;
 
@@ -340,8 +347,16 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 		desk_busy_check();
 	// BlockMove is common even for small QuickDraw transfers. Avoid
 	// setting up the general EmulOp frame for this one leaf operation.
+	// The 68040 ROM's BlockMove pushes the whole cache (CPUSHA BC) after
+	// every move, whatever the range, and Mac code may rely on that
+	// push for code it did not flush itself; so does this one, unless
+	// MACBOX_BLOCKMOVE_FLUSH=range. With F_KFLUSH the kernel does the
+	// same in the trap (patches/kernel/0239) and this is not reached.
 	if (opcode == M68K_EMUL_OP_BLOCK_MOVE) {
-		FlushCodeCache(Mac2HostAddr(r->a[0]), r->a[1]);
+		if (blockmove_flush_range)
+			FlushCodeCache(Mac2HostAddr(r->a[0]), r->a[1]);
+		else
+			FlushWholeCache();
 		snapshot_emulop_depth--;
 		return;
 	}
@@ -444,6 +459,34 @@ static bool flush_range(unsigned long addr, unsigned long size)
 	register unsigned long d4 asm("d4") = size;
 	asm volatile("trap #0" : "+d"(d0) : "d"(d1), "d"(d2), "d"(d3), "d"(d4) : "cc", "memory");
 	return d0 == 0;
+}
+
+// The whole cache in one cacheflush() call: page scope over 10 pages or
+// more is CPUSHA BC on a 68040 (sys_cacheflush promotes it, and needs no
+// CAP_SYS_ADMIN for that), and a page scope is the whole instruction
+// cache on a 68020/030 at any length. 16 pages at Mac address 0 lie in
+// the first Mac RAM mapping unless the TT window starts inside them.
+static void FlushWholeCache(void)
+{
+	const unsigned long len = 16 * 4096;
+	if (RAMSize >= len && !(macbox_tt_size && macbox_tt_base && macbox_tt_base < len) &&
+	    flush_range(0, len))
+		return;
+	FlushCodeCache(NULL, 0);	// RAM and ROM, range by range
+}
+
+// A Mac disk driver's read on a real Mac stores the data through the
+// CPU (and the copyback data cache), and Mac OS then makes loaded code
+// runnable with its own flush or BlockMove's push. Here pread() stores
+// it, so push the buffer too: the instruction cache then never holds
+// what was in it before. Called after every read by the disk, floppy,
+// CD-ROM and host-folder drivers; off with MACBOX_BLOCKMOVE_FLUSH=range.
+bool MacboxFlushRead(void *buf, size_t len)
+{
+	if (blockmove_flush_range || !len)
+		return false;
+	FlushCodeCache(buf, len);
+	return true;
 }
 
 // FLUSH_SCOPE_ALL requires CAP_SYS_ADMIN, which we drop before entering
@@ -2324,6 +2367,11 @@ int main(int argc, char **argv)
 		bus_errors_to_mac = strcmp(b, "0") != 0;
 	if (getenv("MACBOX_PROFILE"))
 		prof_tab = (prof_ent *)calloc(PROF_SIZE, sizeof(prof_ent));
+	if (const char *b = getenv("MACBOX_BLOCKMOVE_FLUSH"))
+		blockmove_flush_range = strcmp(b, "range") == 0;
+	printf("macbox: BlockMove flush: %s\n", blockmove_flush_range ?
+	       "the moved range only, disk reads not pushed (MACBOX_BLOCKMOVE_FLUSH=range)" :
+	       "whole cache, as the 68040 ROM; disk reads pushed");
 
 	const int64 init_begin = mono_ns();
 	PrefsInit(NULL, argc, argv);
@@ -2582,21 +2630,32 @@ int main(int argc, char **argv)
 			// F_KFLUSH (patches/kernel/0100, 68040, needs F_EMULOP and
 			// F_CACHE): BlockMove's flush and line/page CINV/CPUSH pushed
 			// in the trap, without a cacheflush() call. MACBOX_KFLUSH=0
-			// keeps the EmulOp and the system call.
+			// keeps the EmulOp and the system call. Since 0239 the
+			// kernel's BlockMove flush is CPUSHA BC; F_BMRANGE
+			// (MACBOX_BLOCKMOVE_FLUSH=range) keeps 0100's ranged push.
+			// A kernel without 0239 refuses F_BMRANGE and pushes the
+			// range anyway, so macbox then retries without it.
 			const char *ka = getenv("MACBOX_KASM"), *ke = getenv("MACBOX_KEMULOP");
 			const char *kf = getenv("MACBOX_KFLUSH");
 			if (!ka || strcmp(ka, "0") != 0) {
 				fl |= M68K_MACOS_F_FASTASM;
 				if (!ke || strcmp(ke, "0") != 0) {
 					fl |= M68K_MACOS_F_EMULOP;
-					if (!kf || strcmp(kf, "0") != 0)
+					if (!kf || strcmp(kf, "0") != 0) {
 						fl |= M68K_MACOS_F_KFLUSH;
+						if (blockmove_flush_range)
+							fl |= M68K_MACOS_F_BMRANGE;
+					}
 				}
 			}
 			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
 			macbox_vcpu.alt_sp = 0;
 			macbox_vcpu.emulop_entry = (uint32)EmulOpEntry;
 			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_BMRANGE)) {
+				fl &= ~M68K_MACOS_F_BMRANGE;	// kernel without 0239: ranged already
+				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			}
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_KFLUSH)) {
 				fl &= ~M68K_MACOS_F_KFLUSH;	// kernel without 0100, or not a 68040
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
@@ -2610,7 +2669,7 @@ int main(int argc, char **argv)
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			}
 			if (r < 0 && errno == EPERM) {
-				fl &= ~(M68K_MACOS_F_CACHE | M68K_MACOS_F_KFLUSH);
+				fl &= ~(M68K_MACOS_F_CACHE | M68K_MACOS_F_KFLUSH | M68K_MACOS_F_BMRANGE);
 				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
 			}
 			if (r == 0) {

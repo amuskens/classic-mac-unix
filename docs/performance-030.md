@@ -458,6 +458,7 @@ m68k:68030`), and they run in every macbox test above.
 | `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
 | `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
 | `MACBOX_LEAN_IRQ=0` / `/etc/macbox/no-lean-irq` / `nomacleanirq` | on | the level-1 EMUL_OP calls every interrupt routine and tests every flag again; see "The lean tick" below |
+| `MACBOX_BLOCKMOVE_FLUSH=range` | `all` | BlockMove's flush pushes only the moved range (kernel flag `F_BMRANGE`), and disk reads are not pushed, as before patch 0239; see "Returning from traps and flushing caches" below |
 
 - A kernel without 0070/0071 rejects the new flags with EINVAL; macbox retries
   without them (logged as "flags f" instead of "flags 3f"), so a new macbox
@@ -525,6 +526,19 @@ Both emulators passed the assembly tests, including faulting frame
 loads, format 2 returns and an interrupt pending on return. QEMU also
 passed the C tests. These are isolated instruction costs. Measure app
 startup and display latency separately on the physical machines.
+
+On a 68040, patch 0100 (`F_KFLUSH`) took BlockMove's flush (EmulOp
+`$7130`) and the guest's line and page `CINV`/`CPUSH` into the trap, as
+precise pushes of the range they name. Patch 0239 makes BlockMove's flush
+`CPUSHA BC` again, as the 68040 ROM's own BlockMove does after every move,
+because Mac code may rely on that incidental push for code it did not
+flush itself (the Speedometer crash on the Quadra 610 in
+[kernel-personality.md](kernel-personality.md#27-cache-instructions-m68k_macos_f_cache)).
+It is still one trap with no signal or system call; the price is the
+emptied caches. The line and page instructions keep their precise
+pushes. `MACBOX_BLOCKMOVE_FLUSH=range` gives the 0100 behaviour for an A/B
+timing on the Quadra, which has not been done yet. On a 68020/030 nothing
+changes: the cache flush there was already the whole instruction cache.
 
 ## Timing an application launch on a Quadra
 

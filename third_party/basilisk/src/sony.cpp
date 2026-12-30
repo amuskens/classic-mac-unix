@@ -353,6 +353,10 @@ int16 SonyPrime(uint32 pb, uint32 dce)
 		actual = Sys_read(info->fh, buffer, position, length);
 		if (actual != length)
 			return set_dsk_err(readErr);
+#ifdef MACBOX
+		extern bool MacboxFlushRead(void *buf, size_t len);
+		MacboxFlushRead(buffer, length);	// code may run from it (main_macbox.cpp)
+#endif
 
 		// Clear TagBuf
 		WriteMacInt32(0x2fc, 0);
