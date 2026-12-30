@@ -2820,6 +2820,68 @@ static int about_window(uint8_t *pix, const AboutRow *rows, int n)
 	return about_rows_draw(&s, rows, n, 15864, 100, AW, AH - 8);
 }
 
+/* A fake /proc for about_bluebox_mac: pid, ppid, command line */
+static struct { pid_t pid, ppid; const char *cmd; size_t len; int reads; } fake_proc[8];
+static int fake_n, fake_reads;
+#define FAKE(p, pp, c) (fake_proc[fake_n++] = (typeof(fake_proc[0])){ p, pp, c, sizeof c - 1, 0 })
+static int fake_read(pid_t pid, const char *what, char *buf, size_t len)
+{
+	fake_reads++;
+	for (int i = 0; i < fake_n; i++) {
+		if (fake_proc[i].pid != pid)
+			continue;
+		if (!strcmp(what, "stat"))
+			return snprintf(buf, len, "%d (x) S %d 1 1 0", (int)pid, (int)fake_proc[i].ppid);
+		size_t n = fake_proc[i].len < len - 1 ? fake_proc[i].len : len - 1;
+		memcpy(buf, fake_proc[i].cmd, n);
+		buf[n] = 0;
+		return (int)n;
+	}
+	return -1;
+}
+
+static void about_test_bluebox(void)
+{
+	static const char mac[] = "/usr/bin/macbox\0--config\0/etc/macbox/prefs\0--ramsize\0004\0";
+	static const char ns[] = "macbox-ns\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char init[] = "macbox-init\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char pty[] = "macbox-pty\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+	static const char other[] = "/bin/sh\0-c\0true\0";
+	pid_t m = 0;
+	/* with namespaces, as on the IIcx: the outer is renamed; a shell and
+	 * the Mac's pty helper got pids in between */
+	fake_n = 0;
+	FAKE(300, 290, ns);
+	FAKE(301, 1, other);
+	FAKE(303, 300, init);
+	FAKE(305, 1, mac);	/* a macbox, not under this init (an app Mac) */
+	FAKE(306, 303, mac);
+	FAKE(307, 306, pty);
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 306,
+	      "the Bluebox's Mac is found under macbox-ns and macbox-init (%d)", (int)m);
+	fake_reads = 0;
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 306 && fake_reads <= 6,
+	      "a found Mac is kept (%d reads)", fake_reads);
+	/* the Mac not forked yet: the Bluebox runs, its Mac is unknown */
+	fake_n = 0;
+	FAKE(300, 290, ns);
+	FAKE(303, 300, init);
+	FAKE(304, 303, pty);
+	m = 0;
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 1 && m == 0,
+	      "no Mac yet: running, but no process (not the pty helper's)");
+	/* without namespaces the outer is the Mac, its pty helper is not */
+	fake_n = 0;
+	FAKE(400, 290, mac);
+	FAKE(401, 400, pty);
+	CHECK(about_bluebox_mac(400, fake_read, &m) == 1 && m == 400, "without namespaces the outer is the Mac");
+	/* a stale pid file: the pid is another program now */
+	fake_n = 0;
+	FAKE(300, 1, other);
+	CHECK(about_bluebox_mac(300, fake_read, &m) == 0 && m == 0, "a stale macbox.pid is no Bluebox");
+	CHECK(about_bluebox_mac(999, fake_read, &m) == 0, "a gone macbox.pid is no Bluebox");
+}
+
 static void test_about_memory(const char *dir)
 {
 	/* /proc/PID/status, as Linux 6 writes it */
@@ -2863,6 +2925,10 @@ static void test_about_memory(const char *dir)
 	static const char lm[] = "/usr/bin/macboxer\0";
 	CHECK(!about_is_macbox(sh, sizeof sh - 1) && !about_is_macbox(lm, sizeof lm - 1) &&
 	      !about_is_macbox("macbox", 6), "other programs are not macbox");
+	static const char ns[] = "macbox-ns\0\0\0\0\0\0\0\0";
+	CHECK(!about_is_macbox(ns, sizeof ns - 1) && about_cmdline_is(ns, sizeof ns - 1, "macbox-ns"),
+	      "the renamed outer macbox is macbox-ns, not the Mac");
+	about_test_bluebox();
 	CHECK(about_stat_ppid("412 (macbox) S 411 412 300 0") == 411, "ppid from stat");
 	CHECK(about_stat_ppid("412 (a) (b) R 7 1 1") == 7, "ppid after a comm with ')'");
 	CHECK(about_stat_ppid("412 (macbox") == 0, "a cut stat line has no ppid");

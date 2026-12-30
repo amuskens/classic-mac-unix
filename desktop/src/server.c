@@ -3379,44 +3379,49 @@ static int client_is_bluebox(const Client *c)
 	return 0;
 }
 
-/* The Bluebox runs under macbox-supervise but has no window yet (it is
- * booting, or the supervisor restarts it after a crash): fills R from
- * the Mac's process. macbox.pid is the outer macbox (root's file); the Mac
- * itself is its child or grandchild (sandbox_macbox.cpp: the namespace's
- * init, then the Mac), forked right after it, so the next few pids are
- * enough to find it without reading all of /proc. */
+/* The Bluebox's Mac process under macbox-supervise, connected or not:
+ * macbox.pid (root's file) is the outer macbox, and about_bluebox_mac
+ * walks down to the Mac (through "macbox-ns" and "macbox-init" when it
+ * has namespaces). Returns 0 when no Bluebox runs; *MAC is 0 while its Mac
+ * process is not found yet. The pid found is kept between refreshes. */
 #define BLUEBOX_PID_FILE "/run/macbox/macbox.pid"
-static int bluebox_starting(AboutRow *r)
+static int bluebox_proc(pid_t *mac)
 {
-	char buf[2048];
+	static pid_t kept_outer, kept_mac;
 	FILE *f = fopen(BLUEBOX_PID_FILE, "re");
+	long outer = 0;
+	*mac = 0;
 	if (!f)
 		return 0;
-	long outer = 0;
-	if (fscanf(f, "%ld", &outer) != 1)
+	if (fscanf(f, "%ld", &outer) != 1 || outer <= 1 || outer > INT_MAX - ABOUT_CHILD_PIDS - 1)
 		outer = 0;
 	fclose(f);
-	int len;
-	if (outer <= 1 || outer > INT_MAX - 16 || (len = read_proc(outer, "cmdline", buf, sizeof buf)) <= 0 ||
-	    !about_is_macbox(buf, len))
+	if (outer != kept_outer)
+		kept_mac = 0;
+	kept_outer = (pid_t)outer;
+	if (!outer || !about_bluebox_mac(kept_outer, read_proc, &kept_mac))
 		return 0;
+	*mac = kept_mac;
+	return 1;
+}
+
+/* The Bluebox before it has a window (a 68030 boots it for a minute or
+ * more, and macbox-supervise restarts it after a crash): its Mac's memory
+ * and RAM size, or "starting" with no figure while the Mac process is not
+ * found. */
+static void bluebox_starting(AboutRow *r, pid_t mac)
+{
 	memset(r, 0, sizeof *r);
 	snprintf(r->name, sizeof r->name, "Bluebox");
 	r->mac = ABOUT_BLUEBOX;
 	r->starting = 1;
-	r->mac_mb = mac_ram_mb(buf, len);
-	pid_t mac = outer;
-	for (int depth = 0; depth < 2; depth++) {
-		pid_t child = 0;
-		for (pid_t p = mac + 1; p <= mac + 8 && !child; p++)
-			if (read_proc(p, "stat", buf, sizeof buf) > 0 && about_stat_ppid(buf) == mac)
-				child = p;
-		if (!child)
-			break;
-		mac = child;
-	}
+	r->kb = r->swap_kb = -1;
+	if (!mac)
+		return;
+	char buf[2048];
+	int len = read_proc(mac, "cmdline", buf, sizeof buf);
+	r->mac_mb = len > 0 ? mac_ram_mb(buf, len) : 0;
 	about_proc_mem(mac, r);
-	return 1;
 }
 
 #define ABOUT_W 380
@@ -3443,10 +3448,12 @@ static void about_draw(void)
 	gfx_text(&s, 90, 72, line, C_BLACK, 0);
 	gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
 	/* one row per program, as "About This Macintosh" lists applications:
-	 * the desktop, then the Macs (never cut off at the bottom), then the
-	 * rest (about_mem.h says what a Mac's row counts) */
+	 * the desktop, then the Macs (so the bottom cuts off other programs
+	 * first; four Macs fit), then the rest (about_mem.h says what a Mac's row counts) */
 	AboutRow rows[MAX_CLIENTS + 2];
 	int n = 0, bluebox = 0;
+	pid_t bb_mac;
+	int bb_runs = bluebox_proc(&bb_mac);
 	memset(rows, 0, sizeof rows);
 	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
 	about_proc_mem(getpid(), &rows[n++]);
@@ -3461,9 +3468,13 @@ static void about_draw(void)
 			about_proc_mem(c->pid, r);
 			if (!mac)
 				continue;
-			r->mac = client_is_bluebox(c) ? ABOUT_BLUEBOX : ABOUT_APP_MAC;
+			/* the Bluebox: by its window, or (connected, no window
+			 * yet) by its process */
+			int win = client_is_bluebox(c);
+			r->mac = win || (bb_mac && c->pid == bb_mac) ? ABOUT_BLUEBOX : ABOUT_APP_MAC;
 			if (r->mac == ABOUT_BLUEBOX) {
 				snprintf(r->name, sizeof r->name, "Bluebox");
+				r->starting = !win;
 				bluebox = 1;
 			}
 			if (!c->ram_mb) {
@@ -3478,7 +3489,8 @@ static void about_draw(void)
 	/* the Bluebox before it connects: macbox-supervise's Mac, which on a
 	 * 68030 boots for a minute or more before its window opens */
 	AboutRow boot;
-	if (!bluebox && bluebox_starting(&boot)) {
+	if (!bluebox && bb_runs) {
+		bluebox_starting(&boot, bb_mac);
 		/* after the desktop, with the other Macs */
 		memmove(&rows[2], &rows[1], (n - 1) * sizeof rows[0]);
 		rows[1] = boot;

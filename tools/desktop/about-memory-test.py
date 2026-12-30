@@ -228,21 +228,32 @@ try:
     step("About shows a bar for the Desktop and one for the Bluebox", len(rows) >= 2, str(rows))
     # the Bluebox crashes (its Mac process killed): macbox-supervise starts
     # it again, and until it connects About lists it as starting. On QEMU
-    # that takes a second or two, so the new macbox and the next few pids
-    # (its namespace's init and the Mac) are stopped as soon as the
-    # supervisor writes the new pid, About is shown, and they go on.
+    # that takes a second or two, so as soon as the new Mac process exists
+    # (macbox under macbox-init under the outer macbox, which by then has
+    # renamed itself macbox-ns, as during a real 68030 boot) the three are
+    # stopped, About is shown, and they go on.
     pids = sh("ps -o pid,comm | awk '$2 == \"macbox\" { print $1 }'").split()
     note("== killing the Bluebox's Mac process " + (pids[-1] if pids else "?"))
     out = sh("OLD=$(cat /run/macbox/macbox.pid); kill -KILL " + (pids[-1] if pids else "0") + "; "
              "while P=$(cat /run/macbox/macbox.pid 2>/dev/null); [ -z \"$P\" ] || [ \"$P\" = \"$OLD\" ]; do :; done; "
-             "for q in $(seq $P $((P + 8))); do kill -STOP $q 2>/dev/null; done; echo stopped $P", 120)
+             "M=; while [ -z \"$M\" ]; do for q in $(seq $((P + 1)) $((P + 32))); do "
+             "[ \"$(cat /proc/$q/comm 2>/dev/null)\" = macbox ] || continue; "
+             "I=$(awk '{ print $4 }' /proc/$q/stat 2>/dev/null); "
+             "[ -n \"$I\" ] && [ \"$(cat /proc/$I/comm 2>/dev/null)\" = macbox-init ] && M=$q && break; done; done; "
+             "kill -STOP $M $I $P; echo stopped $P $I $M; echo $M $I $P > /tmp/about-stopped; "
+             "printf 'outer: '; tr '\\0' ' ' < /proc/$P/cmdline; echo", 120)
     note("== " + out.strip())
+    step("the outer macbox has renamed itself macbox-ns", "outer: macbox-ns" in out, out.strip().splitlines()[-1] if out.strip() else "")
     time.sleep(5)
     img, (ax, ay) = about("03-about-bluebox-starting")
     note("== macbox while stopped: " + mac_mem().replace("\n", " | "))
     rows = blue_rows(img, ax, ay)
     step("About lists the Bluebox while it starts (Desktop, Bluebox, Finder bars)", len(rows) >= 3, str(rows))
-    sh("P=$(cat /run/macbox/macbox.pid); for q in $(seq $P $((P + 8))); do kill -CONT $q 2>/dev/null; done")
+    # its gray note ("Starting: Mac OS with N MB RAM") under the second row
+    gray = sum(1 for y in range(ay + 120, ay + 131) for x in range(ax + 24, ax + 300)
+               if 60 < sum(img[2][(y * img[0] + x) * 3:(y * img[0] + x) * 3 + 3]) < 600)
+    step("the Bluebox row has its note under it", gray > 50, f"{gray} gray pixels")
+    sh("kill -CONT $(cat /tmp/about-stopped)")
     ok = wait_for(lambda: len(re.findall(r'Mac window \d+ "Bluebox"', desk_log())) >= 2, 600, 5)
     step("the Bluebox comes back after the crash", ok)
     time.sleep(30)

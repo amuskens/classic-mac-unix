@@ -56,9 +56,33 @@ int about_config_ok(const char *path);
 /* The parent pid in the text of /proc/PID/stat, 0 when it cannot be read. */
 pid_t about_stat_ppid(const char *stat);
 
-/* Whether the command line (as above) is macbox's: argv[0] ends in
- * "/macbox" or is "macbox". */
+/* Whether the command line (as above) is NAME's: argv[0] ends in
+ * "/NAME" or is "NAME". */
+int about_cmdline_is(const char *cmdline, size_t len, const char *name);
+
+/* Whether the command line is macbox's: about_cmdline_is(.., "macbox"). */
 int about_is_macbox(const char *cmdline, size_t len);
+
+/* Reads /proc/PID/WHAT into BUF (NUL-terminated, at most LEN - 1 bytes);
+ * the length read, -1 on failure (server.c's read_proc; the host test
+ * passes a fake /proc). */
+typedef int (*about_read_fn)(pid_t pid, const char *what, char *buf, size_t len);
+
+/* The Bluebox's processes from OUTER, the pid in macbox-supervise's
+ * /run/macbox/macbox.pid (sandbox_macbox.cpp):
+ *  - with namespaces, OUTER renames itself "macbox-ns" as soon as they
+ *    are set up, its child is "macbox-init" (PID 1 inside), and the Mac
+ *    is that one's child, which keeps macbox's own command line;
+ *  - without, OUTER is the Mac itself ("macbox").
+ * The Mac's other children ("macbox-pty", the Terminal's shells) are not
+ * the Mac. Children are looked for in the next ABOUT_CHILD_PIDS pids, as
+ * they are forked right after their parent.
+ * Returns 0 when OUTER is not a macbox (no Bluebox runs, or the pid is
+ * stale), else 1, with *MAC the Mac's pid or 0 when it is not found yet.
+ * A *MAC that is still the Mac under OUTER is checked and kept, so a
+ * found Mac costs a few reads per refresh. */
+#define ABOUT_CHILD_PIDS 32
+int about_bluebox_mac(pid_t outer, about_read_fn rd, pid_t *mac);
 
 /* The gray line under a Mac's row ("" for other programs). */
 void about_mac_note(const AboutRow *r, char *out, size_t len);

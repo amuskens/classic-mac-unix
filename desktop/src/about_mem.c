@@ -92,13 +92,60 @@ pid_t about_stat_ppid(const char *stat)
 	return ppid > 0 ? (pid_t)ppid : 0;
 }
 
-int about_is_macbox(const char *cmdline, size_t len)
+int about_cmdline_is(const char *cmdline, size_t len, const char *name)
 {
 	size_t l = strnlen(cmdline, len);
 	if (l == len)
 		return 0;
 	const char *base = strrchr(cmdline, '/');
-	return !strcmp(base ? base + 1 : cmdline, "macbox");
+	return !strcmp(base ? base + 1 : cmdline, name);
+}
+
+int about_is_macbox(const char *cmdline, size_t len)
+{
+	return about_cmdline_is(cmdline, len, "macbox");
+}
+
+/* whether PID's command line is NAME's and, when PARENT is set, PID is
+ * its child */
+static int proc_is(about_read_fn rd, pid_t pid, pid_t parent, const char *name)
+{
+	char buf[512];
+	int len;
+	if (pid <= 1)
+		return 0;
+	if (parent && (rd(pid, "stat", buf, sizeof buf) <= 0 || about_stat_ppid(buf) != parent))
+		return 0;
+	return (len = rd(pid, "cmdline", buf, sizeof buf)) > 0 && about_cmdline_is(buf, len, name);
+}
+
+static pid_t child_named(about_read_fn rd, pid_t parent, const char *name)
+{
+	for (pid_t p = parent + 1; p > parent && p <= parent + ABOUT_CHILD_PIDS; p++)
+		if (proc_is(rd, p, parent, name))
+			return p;
+	return 0;
+}
+
+int about_bluebox_mac(pid_t outer, about_read_fn rd, pid_t *mac)
+{
+	char buf[512];
+	int len;
+	if (outer <= 1 || (len = rd(outer, "cmdline", buf, sizeof buf)) <= 0)
+		return *mac = 0, 0;
+	if (about_is_macbox(buf, len))
+		return *mac = outer, 1;	/* no namespaces: the Mac itself */
+	if (!about_cmdline_is(buf, len, "macbox-ns"))
+		return *mac = 0, 0;
+	/* the kept Mac: still macbox, under a macbox-init under OUTER */
+	if (*mac > 1 && rd(*mac, "stat", buf, sizeof buf) > 0) {
+		pid_t init = about_stat_ppid(buf);
+		if (proc_is(rd, *mac, 0, "macbox") && proc_is(rd, init, outer, "macbox-init"))
+			return 1;
+	}
+	pid_t init = child_named(rd, outer, "macbox-init");
+	*mac = init ? child_named(rd, init, "macbox") : 0;
+	return 1;
 }
 
 void about_mac_note(const AboutRow *r, char *out, size_t len)
