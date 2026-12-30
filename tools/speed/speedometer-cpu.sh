@@ -61,6 +61,11 @@
 # connection that sends Return is network traffic too and starts its 20 ms
 # ramp again (bluescsi_poll.h).
 #
+# Before each run, sync on the Quadra and wait SETTLE seconds (default
+# 10) before the first snapshot or opening the dialog. Launch writeback
+# can otherwise dominate the CPU test. SETTLE=0 still syncs; the time
+# needed to finish settling must be checked on the actual disk.
+#
 # HZ=N gives the kernel's tick rate for the validity check below; by
 # default it is the timer interrupt's rate between the two snapshots.
 #
@@ -88,14 +93,15 @@ snap() {
 		rm -f /tmp/ts.out
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $pids $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
 }
-# valid F0 F1: did the test run between the two snapshots? It takes about
+# valid F0 F1 CPU: did the test run between the two snapshots? It takes about
 # 4.5 s of the Mac thread. Fewer than 3 s of user samples (MacBoxSamples,
 # one per tick, so 3 x HZ) means it never ran and the shot shows the
 # previous result. Without MacBox lines (MACBOX_PERSONALITY=nostats) it
 # uses the macbox process's user time from /proc/PID/stat instead, in
-# USER_HZ (100 on m68k). Prints "mac_user=N utime=N hz=N ok|INVALID".
+# USER_HZ (100 on m68k). A missing score after a run is LOST.
+# Prints "mac_user=N utime=N hz=N ok|LOST|INVALID".
 valid() {
-	awk -v hz="${HZ:-}" '
+	awk -v hz="${HZ:-}" -v cpu="$3" '
 		FNR == 1 { k++; if (NF == 2) up[k] = $1 }
 		$1 ~ /^[0-9]+:$/ && $NF == "timer" { tm[k] = $2 }
 		/MacBoxSamples:/ { s[k, n[k]++] = $3 }
@@ -112,17 +118,27 @@ valid() {
 			ut = ((1, "u") in s && (2, "u") in s) ? s[2, "u"] - s[1, "u"] : 0
 			if (n[1] && n[2]) { mac = m; ok = m >= 3 * rate }
 			else { mac = "-"; ok = ut >= 300 }
-			printf "mac_user=%s utime=%d hz=%d %s\n", mac, ut, rate, ok ? "ok" : "INVALID"
+			v = !ok ? "INVALID" : cpu == "" ? "LOST" : cpu ~ /^[0-9]+([.][0-9]+)?$/ ? "ok" : "INVALID"
+			printf "mac_user=%s utime=%d hz=%d %s\n", mac, ut, rate, v
 		}' "$1" "$2"
 }
 mark() { python3 -c 'import sys, time; print(sys.argv[1], "%.3f" % time.time())' "$1" >>"$f.marks"; }
 opendialog() { rfb click 320 176 wait 2 click 300 133 wait 1.5 key cmd-r wait 3 move 600 400; }
+case ${SETTLE:-10} in
+	''|*[!0-9]*) echo "speedometer-cpu: SETTLE must be a nonnegative integer" >&2; exit 2 ;;
+esac
+case ${SNAP0:-early} in
+	early|late) ;;
+	*) echo "speedometer-cpu: SNAP0 must be early or late" >&2; exit 2 ;;
+esac
 mkdir -p "$out"
 i=0
 for mode in "$@"; do
 	i=$((i + 1))
 	f=$out/$tag-$i-$mode
 	rm -f "$f.marks"
+	ssh -S "$ctl" quadra sync
+	sleep "${SETTLE:-10}"
 	if [ "${SNAP0:-}" = late ]; then
 		opendialog
 		mark snap0; snap "${TS:-}" "${USR:-}" >"$f.0"
@@ -145,5 +161,5 @@ for mode in "$@"; do
 	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra "i=0; while [ ! -s /tmp/ts.out ] && [ \$i -lt $((TS / 2 + 5)) ]; do sleep 2; i=\$((i + 1)); done; cat /tmp/ts.out" >"$f.ts"
 	[ -z "${USR:-}" ] || ssh -S "$ctl" quadra 'doas -n sh -c "tail -n 80 \$(ls -t /var/log/macbox-box*.log | head -1)"' >"$f.usr"
 	cpu=$(python3 "$here/score-read.py" "$f.png" | awk '{print $2}')
-	printf '%s %s %s %s cpu=%s %s snap0=%s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$(valid "$f.0" "$f.1")" "${SNAP0:-early}" | tee -a "$out/scores.txt"
+	printf '%s %s %s %s cpu=%s %s snap0=%s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$(valid "$f.0" "$f.1" "$cpu")" "${SNAP0:-early}" | tee -a "$out/scores.txt"
 done

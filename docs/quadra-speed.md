@@ -1018,6 +1018,17 @@ snapshot and of Return. `PRE=` does not quiet
 bluescsi-wifi, because the RFB connection that sends Return is network
 traffic too. The validity check now needs 3 s of Mac-thread samples at
 the measured tick rate, not 300, so 60 Hz runs no longer show INVALID.
+A run with enough Mac CPU time but no score is marked LOST,
+as in the validity fix from the 60 Hz draft; insufficient CPU time still
+means INVALID, as does a score containing unrecognised glyphs. This check
+does not require changing the kernel's tick rate.
+Before each run the harness now syncs the Quadra and waits `SETTLE`
+seconds (default 10), before either snapshot order opens the dialog.
+The Wi-Fi experiment found launch writeback taking about 6 s of 040 CPU
+and spoiling both arms. Ten seconds is a starting point, not a measured
+settling bound; check the disk activity on the real machine. `SETTLE=0`
+still syncs. Host regression coverage is
+`python3 tools/speed/speedometer-cpu-test.py`.
 
 ### Quiet host
 
