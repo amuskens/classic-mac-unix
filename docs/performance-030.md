@@ -1514,7 +1514,7 @@ requires `mac_aline` to start on a 16-byte line. The old range ended
 at the next global symbol, so it would have stopped at `mac_aline`
 (0x63c8-0x6760 on q0a78ebaa) and skipped the new table entries.
 
-`personality_test` has three new cases:
+`personality_test` has five new cases:
 
 - **Equivalence.** The same 240-trap A-line workload with and without
   `F_FASTASM` must give identical counters, frames, CCR values,
@@ -1526,6 +1526,26 @@ at the next global symbol, so it would have stopped at `mac_aline`
 - **PTRACE_SINGLESTEP.** Stepping over an A-line stops with SIGILL at
   the A-line, with A7 unchanged and no frame pushed (traced: the C path,
   `trap_c`). The next untraced A-line is fast again.
+- **The assembly entry is used.** The equivalence workload would also
+  pass if `mac_aline` declined every A-line to the C path. No counter
+  tells the paths apart, and one would cost every trap. So the test
+  counts the A-lines done in 16 `ITIMER_PROF` ticks with and without
+  `F_FASTASM`. It alternates the two, takes the best of 5 and requires
+  the assembly path to do 1.1 times as many. A decline costs more than
+  the C path alone, so a broken `mac_aline` cannot pass. In QEMU q800
+  the ratio was 1.30-1.74 in 6 runs (12 measurements). Tracing `mac_aline` with
+  `-d exec` slows the assembly path to 0.4 and the check fails, as it
+  should. A first version (8 ticks, best of 3, 1.25) failed 2 of 4
+  runs on a busy host, at 1.10 and 1.15.
+- **Signals during A-lines.** A tight A-line loop with known values in
+  d0-d6 and a0-a5 runs while `ITIMER_PROF` fires every tick. Most ticks
+  land in the kernel's A-line code, so the signal is delivered on the
+  way out of a fast A-line, through `mac_aline`'s `.Lma_work` exit. The
+  handler checks the registers. When it interrupts the vbr[10]
+  handler's first instruction, it also checks the A-line's frame on the
+  guest stack. QEMU exec traces of `personality_test 200` count 155
+  `.Lma_work` exits on the quadra kernel and 124 on the portable one.
+  Before this case there were none.
 
 The checks behind those figures:
 
@@ -1538,6 +1558,10 @@ The checks behind those figures:
 | the same, portable kernel | PASS both paths, 3 runs (and 1 of 4 earlier runs failed a tick test, below) | `qemu-0237-portable-pt-run*.log`, `old-n0/` |
 | the same test source on the kernel before 0237 (quadra) | PASS both paths, identical equivalence line and kernel counters | `qemu-baseline-quadra-pt.log` |
 | counters per path, before and after 0237 | `aline=68 slow=16` on both paths; `ipl0` 567 (C) and 2585 (asm) on both kernels | `counters-summary.txt` |
+| `personality_test 2000` with the speed and signal cases, QEMU q800 | PASS both paths, quadra 4 runs, portable 2 runs; assembly/C 1.30-1.74 | `fix2/` |
+| QEMU `-d exec` trace of `personality_test 200` | TB starts: quadra `mac_aline` 72841, fast `rte` 29710, `.Lma_work` 155; portable 75350, 31238, 124 | `fix1/exec-counts.txt` |
+| desktop and Bluebox (System 7.5.3) on QEMU q800, quadra kernel | Finder in the Bluebox window (`showmac`); macbox flags 7f (`F_FASTASM` on), about 406 A-lines/s, 91,554 by then, declined 6, no oops. An earlier run with the window behind the desktop ran 20 minutes, 551,644 A-lines, no oops | `fix1/boot-quadra*` |
+| 0237 made again on top of 0236 (below) | extable 16 loads, 0 missing (quadra; portable `--sync` 9 NOPs); `/proc/m68k_aline_hist` +1000 for 1000 A-lines on each path; `personality_test` PASS both paths, both kernels | `on-0236/` |
 
 The single tick-test failure was *A7 outside the limit: counted by the
 kernel, no frame* (patch 0151's test), on the C path of the portable
@@ -1547,12 +1571,26 @@ at that MOVE (PC 0x800032fe). No A-line is involved. That privilege
 violation goes through `mactrap`'s unchanged SR path. It did not recur in
 the following 3 runs.
 
+With patch 0236 (`/proc/m68k_aline_hist`, branch perf/quadra-gap), 0237
+does not apply as it is: 0236 adds the trap-word load and the histogram
+count to `mactrap`'s Line-A block, which 0237 removes. Whichever of the
+two merges second has to be made again on top of the other. On top of
+0236, `mac_aline` counts after the commit, as `mac_fast()` does. It takes
+the A-line's PC from the kernel frame before the handler address
+replaces it, loads the trap word into D1 with a MOVES.W, and adds 1 to
+`m68k_aline_hist[word & $fff]`. A fault on that load skips the count
+through its own table entry, like `get_user()` in `mac_fast()`. D1 is
+free there, so no sixth register is saved, and the code before the
+commit stays as it is. The checker then finds 16 loads.
+
 Still to be checked on real hardware:
 
 - `personality_test --asm` with the fault cases on the IIcx (68030,
   [mf14] and the other store faults with MF_SYNC). QEMU and Snow restart
   a faulting store, so only the static checker covers the 68030 and
   68040 reporting rules.
+- `personality_test`'s new speed check on real hardware; the ratio
+  should be well above QEMU's 1.3-1.7.
 - On the Quadra 610, Speedometer CPU against the kernel before 0237.
   Alternate the two kernels, with at least 3 visible and 3 minimised runs
   each. The MacBoxSamples "mactrap" share should fall from about 8 %.

@@ -2195,12 +2195,13 @@ static void on_aline_sigprof(int sig, siginfo_t *si, void *uc_)
  * The workload above gives the same results on both paths by design, so it
  * would also pass if every A-line declined from mac_aline to the C path.
  * There is no counter that tells them apart (adding one would cost every
- * trap), so compare speeds: how many A-lines run in 8 ticks of ITIMER_PROF
+ * trap), so compare speeds: how many A-lines run in 16 ticks of ITIMER_PROF
  * (CPU time, counted by the timer tick, so neither the clocksource nor
  * time spent in other tasks enters), with and without F_FASTASM,
- * alternately, best of 3.  A decline costs the C path plus mac_aline's
- * tests, so a broken assembly path would be slower than the C path, not
- * faster.
+ * alternately, best of 5 (in QEMU a busy host takes time from a round).
+ * A decline costs the C path plus mac_aline's tests, so a broken assembly
+ * path would be slower than the C path, not faster.  In QEMU q800 the
+ * assembly path does 1.3-1.8 times as many; the check asks for 1.1.
  */
 static long aline_rate(unsigned long flags)
 {
@@ -2216,7 +2217,7 @@ static long aline_rate(unsigned long flags)
 	while (asig_n == 0)		/* start on a tick */
 		;
 	t0 = asig_n;
-	while (asig_n - t0 < 8) {
+	while (asig_n - t0 < 16) {
 		aline_sigloop(500);
 		n += 500;
 	}
@@ -2237,7 +2238,7 @@ static void aline_asm_used(void)
 	macos_vcpu.sr = 0x2000;
 	macos_vcpu.pending = 0;
 	vectors[10] = (uint32_t)aline_sig_h;
-	for (int r = 0; r < 3 && a >= 0; r++) {
+	for (int r = 0; r < 5 && a >= 0; r++) {
 		long t = aline_rate(fl);
 
 		if (t > c)
@@ -2252,9 +2253,9 @@ static void aline_asm_used(void)
 		printf("  (F_FASTASM refused; kernel without 0070, skipped)\n");
 		return;
 	}
-	printf("  A-lines in 8 ticks of CPU time, best of 3: C path %ld, assembly %ld (x%.2f)\n",
+	printf("  A-lines in 16 ticks of CPU time, best of 5: C path %ld, assembly %ld (x%.2f)\n",
 	       c, a, c ? (double)a / c : 0.0);
-	check(a * 4 > c * 5, "F_FASTASM A-lines take the assembly entry (25 % faster than C)");
+	check(a * 10 > c * 11, "F_FASTASM A-lines take the assembly entry (10 % faster)");
 }
 
 static void aline_signal_tests(void)
