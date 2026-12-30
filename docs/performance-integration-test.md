@@ -36,13 +36,16 @@ poll counts, association, DHCP and the desktop controls.
 
 Validation on 30 December 2026:
 
-- The combined Quadra kernel builds as `qfbf277d6`.
+- The combined Quadra kernel builds as `qfbf277d6`; the portable kernel
+  builds as `p1f51d8a2`.
 - `make -C tools/speed test` passes.
-- The Quadra wake test passes: 51 poll/select checks, all six timer
+- Both profiles pass the wake test (100 Hz Quadra, 60 Hz portable):
+  51 poll/select checks, all six timer
   phase scans with no early expiry, forward/backward clock tests with
   both switch settings, and no kernel oops.
 - The Mac personality exception-table check finds all 36 required
-  entries (16 MOVES loads and 10 stores), with no missing entry.
+  entries (16 MOVES loads and 10 stores) in both kernels, with no missing
+  entry. All ten portable stores have the required following NOP.
 - All 36 BlueSCSI mock checks pass on the combined build. In the test's
   five-second window the worker made 13 reads with the busy ramp, 25
   with linear backoff, and 10 with the `200 any` switch. These are QEMU
