@@ -63,7 +63,10 @@ Mac computes: a window that changes without a Window Manager call shows
 up to 500 ms late, the Mac's clipboard reaches desk up to 500 ms late,
 and the tick watchdog's first look at a stall up to 0.5 s later. The
 input thread logs the interval at start and, at the end, how many long
-waits it made and how many early wakes it had.
+waits it made and how many early wakes it had. A Mac stopped with a
+signal never logs that end line, so each busy stretch (`DESK_BUSY`) of a
+second or more also gets a line when it ends (`window shape scan: busy
+5.2 s, 12 scans, 9 computing, 9 long`): with 100 ms the long count is 0.
 `tools/desktop/scan-computing-test.py` checks in QEMU that the Bluebox and
 an app Mac's document window follow a drag and that the app Mac quits
 cleanly, with `--scan-ms` or `--switch-file` for the other settings.

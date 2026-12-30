@@ -1040,6 +1040,25 @@ static void *desk_input_func(void *arg)
 		printf("macbox: window shape scan every %d ms while the Mac computes\n", computing_ms);
 	uint32 last_msg = macbox_tick_count(), last_pass = last_msg;
 	uint32 computing_waits = 0, early_wakes = 0;	// (reported at the end)
+	// One line per busy stretch (DESK_BUSY told) of a second or more,
+	// logged when it ends (the Mac is idle again by then): how long it
+	// lasted, how many scans it made, how many of them came while the Mac
+	// computed (nothing from desk for 0.7 s) and how many of those were
+	// long. A Mac killed with a signal never logs the end line, so these
+	// are the record of what the scan did in each launch (the out/wake-cost
+	// A/B). desk logs every busy change too, so the lines stay few.
+	// (The length is wall time: the Mac's ticks can lag while it computes.)
+	uint32 busy_scans = 0, busy_computing = 0, busy_long = 0;
+	struct timespec busy_start = {};
+	auto busy_end = [&]() {
+		struct timespec t;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		const long ms = (t.tv_sec - busy_start.tv_sec) * 1000L + (t.tv_nsec - busy_start.tv_nsec) / 1000000L;
+		if (busy_scans && ms >= 1000)
+			printf("macbox: window shape scan: busy %ld.%ld s, %u scans, %u computing, %u long\n",
+			       ms / 1000, ms % 1000 / 100, busy_scans, busy_computing, busy_long);
+		busy_scans = busy_computing = busy_long = 0;
+	};
 	while (!desk_cancel) {
 		// During a motion burst, give ADB the next position without walking
 		// every Mac window or taking the clipboard lock on every sample.
@@ -1071,9 +1090,17 @@ static void *desk_input_func(void *arg)
 			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
 				interval = CrashQuietMs(quiet_long_ms);
 		}
+		if (shapes && desk_told_busy()) {
+			if (!busy_scans)
+				clock_gettime(CLOCK_MONOTONIC, &busy_start);
+			busy_scans++;
+			busy_computing += computing;
+		} else if (busy_scans)
+			busy_end();
 		if (computing && interval == 100 && ticking && computing_ms > 100) {
 			interval = CrashQuietMs(computing_ms);
 			computing_waits++;
+			busy_long++;
 		}
 		if (poll(pf, pf[1].fd >= 0 ? 2 : 1, interval) <= 0) {
 			moves = 0;
@@ -1228,6 +1255,7 @@ dispatch:
 		    ev.kind != DESK_EV_MOUSE_UP && ev.kind != DESK_EV_KEY)
 			MacboxWakeOnInput();
 	}
+	busy_end();
 	if (shapes)
 		printf("macbox: window shape scan: %u long waits while the Mac computed, %u early wakes\n",
 		       computing_waits, early_wakes);

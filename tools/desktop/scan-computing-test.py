@@ -20,7 +20,9 @@ Bluebox and the app base disk, as tools/desktop/bluebox-test.py does.
      at the new place, and desk received a new shape)
   4. Command-Q quits SimpleText and its Mac shuts down: the window goes,
      macbox exits, and the input thread's last line (the computing-scan
-     count) is in the log, with no hang or crash box
+     count) is in the log, with no hang or crash box. The log's lines
+     for each busy stretch ("window shape scan: busy ...") are
+     noted, not checked
 
 QEMU only: no figure here is a timing of a real Mac.
 """
@@ -188,11 +190,13 @@ try:
     t_gone = time.time() - tq
     left = d.wait_for(lambda: nbox() == n_before, 120, 2)
     tail = sh(f"tail -25 {log}")
-    last = sh(f"grep 'window shape scan:' {log}").strip()
+    last = sh(f"grep 'window shape scan: .* long waits while' {log}").strip()
+    stretches = sh(f"grep 'window shape scan: busy' {log} || true").strip()
     bad = sh(f"grep -E \"not responding|no progress|crash|exception vector\" {log} | grep -v 'not a crash' || true").strip()
     step("Command-Q quits SimpleText: its window goes, macbox exits, the input thread ends normally",
-         gone and left and "window shape scan:" in last and not bad,
+         gone and left and "long waits while the Mac computed" in last and not bad,
          f"window gone {t_gone:.0f} s after Command-Q (QEMU); macbox processes {n_before} -> {nbox()}; {last!r}; bad lines {bad!r}")
+    note("== busy stretches (one line each, a second or more):\n" + (stretches or "(none)"))
     note("== app Mac log (tail):\n" + tail)
     rc = 0 if all(ok for _, ok in d.results) else 1
 finally:
