@@ -4,11 +4,13 @@
 #   tools/overnight/test-s05.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-# The S05machine of origin/main, when there is one, for the same-output
-# checks at the end (S05 reads /proc and /sys with the shell's own read)
+# The S05machine from before it read /proc and /sys with the shell's own
+# read (awk, sed, cat and tr), at a fixed commit, for the same-output
+# checks at the end. A checkout without that commit skips them.
+s05_before=8ea278a
 old=$(mktemp "${TMPDIR:-/tmp}/s05-old.XXXXXX")
 trap 'rm -f "$old"' EXIT
-git show origin/main:rootfs/etc/init.d/S05machine > "$old" 2>/dev/null || : > "$old"
+git show "$s05_before:rootfs/etc/init.d/S05machine" > "$old" 2>/dev/null || : > "$old"
 docker run --rm -i -v "$PWD/rootfs/etc/init.d/S05machine:/S05:ro" -v "$old:/S05old:ro" \
     -v "$PWD/rootfs/usr/sbin/copland-overnight:/overnight:ro" alpine sh -s <<'SH'
 set -u
@@ -211,7 +213,7 @@ rm /t/rom/etc/macbox/ROM
 COPLAND_TEST_ROOT=/t/rom sh /S05 > /dev/null 2>&1
 check "no ROM: empty checksum" 'grep -qx ROM_CKSUM= /t/rom/var/lib/copland/machine.txt'
 
-# The same files as origin/main's S05machine (awk, sed, cat and tr) wrote,
+# The same files as the S05machine of commit 8ea278a (awk, sed, cat and tr) wrote,
 # for ordinary and odd /proc and /sys contents
 same() { # name mk-args...: run both on copies of one made-up Mac
     n=$1; shift
@@ -237,7 +239,7 @@ if [ -s /S05old ]; then
     check "same as before: with a ROM" 'same r "IIcx" 68030 68882 12 8 640x480 "x" g'
     same_hook=
 else
-    echo "(no origin/main S05machine: the same-output checks are skipped)"
+    echo "(no S05machine of commit 8ea278a: the same-output checks are skipped)"
 fi
 echo "failures: $fails"
 exit $fails

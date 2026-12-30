@@ -299,6 +299,19 @@ which the user's programs, started by the desktop, could race;
 `cardreport` and stay before the desktop. The console login, and with
 it the Bluebox, still starts only after `rcS done`.
 
+On the "tiny" tier (up to 12 MB, the Duo), `S07swap` stays before the
+desktop: with about 2 MB available once the desktop is up, the session
+should not start without swap. rcS reads the tier from
+`/run/copland/macbox.env` once `S05machine` has written it.
+
+The window this opens: for about the 43 s the late scripts take on a
+IIcx, the Finder is up but there is no swap yet, no print service, no
+AppleTalk and no `/Volumes/SCSI`. An app Mac launched then may be
+refused for memory (`macbox-mem.sh` counts half of `SwapFree`, which is
+0 until `S07swap`), or come up without printing and without the SCSI
+volumes. When the late scripts are done rcS makes
+`/run/copland/late-done`; nothing waits for it yet.
+
 Each program a boot script starts costs about 0.4 s on a 16 MHz IIcx at
 boot (a fork and an exec of the static BusyBox, read over its polled
 SCSI), so the scripts read `/proc`, `/sys` and their own files with the
@@ -306,9 +319,12 @@ shell's `read` and `case` (`/usr/share/copland/cmdline.sh` for the
 kernel command line). Results that do not change between boots are kept:
 `S10cards` keeps the card lines `nubus-report --boot` printed in
 `/var/lib/copland/cards.boot` with everything they follow from and runs
-it again only when that changes; `S05machine` keeps the ROM's checksum in
-`rom.cksum` with the ROM's inode, size and times, and reads the SSH host
-key back only when it is newer than `hostkey.fp`. `/init` leaves out
+it again only when that changes (the kernel, the cards, which drivers
+are bound, the screen, the kernel command line and the macfb/NuBus kernel
+lines); `S05machine` keeps the ROM's checksum in `rom.cksum` with the
+ROM's inode, size and times, and reads the SSH host key back only when
+its inode, size and times differ from `hostkey.stamp` (not by comparing
+file times, which a reset clock breaks). `/init` leaves out
 `e2fsck -p` when the root's superblock says it was unmounted cleanly
 (docs/disk-boot.md, "fsck").
 

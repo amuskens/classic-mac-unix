@@ -59,13 +59,20 @@ printf 'Slot 9: Macintosh Display Card 8*24\n' > $d/proc/nubus; s10 $d
 check "a card taken out (/proc/nubus): run again" '[ "$(runs $d)" = 6 ]'
 mkdir -p $d/sys/bus/nubus/drivers/x; ln -s ../../drivers/x $d/sys/bus/nubus/devices/slot.B/driver; s10 $d
 check "a driver bound to a slot: run again" '[ "$(runs $d)" = 7 ]'
+echo DRIVER=x > $d/sys/bus/nubus/devices/slot.B/uevent; s10 $d
+echo DRIVER=x-pt > $d/sys/bus/nubus/devices/slot.B/uevent; s10 $d
+check "another driver bound to the same slot (uevent): run again" '[ "$(runs $d)" = 9 ]'
+s10 $d
+check "same driver: not run again" '[ "$(runs $d)" = 9 ]'
+echo "console=ttyS0 nubus.populate_procfs=1 macfb.vidtest" > $d/proc/cmdline; s10 $d
+check "another kernel command line: run again" '[ "$(runs $d)" = 10 ]'
 echo "[    2.000000] macfb: no palette (CLUT) driver for x" >> $d/dmesg; s10 $d
-check "a new macfb kernel line: run again" '[ "$(runs $d)" = 8 ]'
+check "a new macfb kernel line: run again" '[ "$(runs $d)" = 11 ]'
 NUBUS_REPORT_ROOT=$d NUBUS_REPORT_DMESG=$d/dmesg sh /rootfs/usr/bin/nubus-report --boot > $d/direct
 s10 $d
-check "after all that: still nubus-report's lines, not run" '[ "$(runs $d)" = 8 ] && cmp -s $d/out $d/direct'
+check "after all that: still nubus-report's lines, not run" '[ "$(runs $d)" = 11 ] && cmp -s $d/out $d/direct'
 printf 'garbage\n' > $d/var/lib/copland/cards.boot; s10 $d
-check "a damaged cards.boot: run again" '[ "$(runs $d)" = 9 ] && cmp -s $d/out $d/direct'
+check "a damaged cards.boot: run again" '[ "$(runs $d)" = 12 ] && cmp -s $d/out $d/direct'
 
 # The Quadra with a Generic NuBus card: the palette warning comes back from the file too
 d=/t/q; mk $d q610

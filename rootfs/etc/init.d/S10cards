@@ -11,7 +11,7 @@
 # their drivers and the screen, so its lines are kept in
 # /var/lib/copland/cards.boot together with all it reads for them (the
 # kernel's version line, /proc/bus/nubus/devices, /proc/nubus, /proc/fb,
-# fb0's depth and size, the slots that have a driver, and the macfb and
+# fb0's depth and size, the slots' drivers, the command line, and the macfb and
 # NuBus kernel lines without their times and macfb's virtual address). It
 # runs again only when one of those differs from the boot that wrote the
 # file.
@@ -44,9 +44,19 @@ add_file $T/proc/nubus
 add_file $T/proc/fb
 add_file $T/sys/class/graphics/fb0/bits_per_pixel
 add_file $T/sys/class/graphics/fb0/virtual_size
+# (the driver's name from DRIVER= in the slot's uevent, as nubus-report
+# prints it; the command line, whose options can change which binds)
 for d in $T/sys/bus/nubus/devices/slot.*; do
-    [ ! -e "$d/driver" ] || add "driver ${d##*/}"
+    [ -e "$d/driver" ] || continue
+    drv=
+    if [ -r "$d/uevent" ]; then
+        while IFS== read -r k v; do
+            [ "$k" != DRIVER ] || { drv=$v; break; }
+        done < "$d/uevent"
+    fi
+    add "driver ${d##*/} ${drv:-?}"
 done
+add_file $T/proc/cmdline
 add "== kernel lines"
 rest=$klines
 while [ -n "$rest" ]; do

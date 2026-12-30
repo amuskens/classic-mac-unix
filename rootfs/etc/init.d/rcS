@@ -201,10 +201,23 @@ rcs_run() { # script: if it is a plain name and executable
 # the session's user can write, which the user's programs, started by the
 # desktop, could then race; S10cards and S11report write into the user's
 # ~/Mac and stay before it. The console login, and with it the Bluebox,
-# still waits for all of rcS.
+# still waits for all of rcS. On the "tiny" tier (up to 12 MB, the Duo:
+# about 2 MB available with the desktop up), swap stays before the
+# desktop, as S05machine's tier in /run/copland/macbox.env says once it
+# has run: there the desktop and its session should not start without it.
+# When the late scripts are done, rcS makes /run/copland/late-done; until
+# then an app Mac can find no swap, printing or SCSI volumes yet.
 rcs_late=" S07swap S46appletalk S47macprint S48volumes "
+rcs_tier=
 for s in /etc/init.d/S*; do
     n=${s##*/}
+    if [ -z "$rcs_tier" ] && [ -r /run/copland/macbox.env ]; then
+        rcs_tier=?
+        while IFS== read -r rcs_k rcs_v; do
+            [ "$rcs_k" = COPLAND_MEM_TIER ] && { rcs_tier=$rcs_v; break; }
+        done < /run/copland/macbox.env
+        [ "$rcs_tier" != tiny ] || rcs_late=" S46appletalk S47macprint S48volumes "
+    fi
     case $rcs_late in *" $n "*) continue;; esac
     rcs_run "$s"
     if [ "$n" = S49desktop ]; then
@@ -214,6 +227,7 @@ for s in /etc/init.d/S*; do
 done
 # (no S49desktop: they run at the end)
 for n in $rcs_late; do rcs_run "/etc/init.d/$n"; done
+{ [ ! -d /run/copland ] || : > /run/copland/late-done; } 2>/dev/null
 if [ -n "$DESK_SPLASH_PAINTED" ] && [ ! -S /run/desk/socket ]; then
     /usr/bin/desk -R
 fi

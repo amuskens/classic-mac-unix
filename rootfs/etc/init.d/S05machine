@@ -308,20 +308,39 @@ keyfp() { /usr/sbin/dropbearkey -y -f "$1" 2>/dev/null | grep -i fingerprint | h
 # with blocks that never reached the disk. dropbear cannot load it, and
 # desk-ssh never replaces a non-empty key: SSH would stay off for good.
 # Reading the key back needs no key generation, but it is three programs
-# and the Ed25519 public key on a 68030: seconds on a IIcx. It is skipped
-# when hostkey.fp is newer than the key, since that file is written only
-# after the key in place was synced and read back (below); a key made or
-# replaced later is newer than it, and a missing key removes it. A bad key
-# is moved aside so a new one is made.
-fp_ok=
-[ ! -s "$var/hostkey.fp" ] || [ ! "$var/hostkey.fp" -nt /etc/remote/hostkey ] || fp_ok=1
-if [ -z "$T" ] && [ -z "$fp_ok" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ] && [ -z "$(keyfp /etc/remote/hostkey)" ]; then
-    mv -f /etc/remote/hostkey /etc/remote/hostkey.bad && rm -f /etc/remote/hostkey.pub "$var/hostkey.fp" &&
-        note "host key unreadable (power cut?): moved to /etc/remote/hostkey.bad, making a new one"
+# and the Ed25519 public key on a 68030: seconds on a IIcx. Once a key has
+# been read back, /var/lib/copland/hostkey.stamp holds its inode, size and
+# modification and change times (one stat); while they stay the same, the
+# key is not read again. Not file times compared with each other: a Mac
+# whose clock was reset (a flat PRAM battery) can make a key that is older
+# than the last fingerprint. A key made or replaced since has another
+# inode or times, and a missing key removes the stamp. A bad key is moved
+# aside so a new one is made.
+keystamp() { stat -c '%i:%s:%Y:%Z' /etc/remote/hostkey 2>/dev/null; }
+fp_ok= kst=
+if [ -z "$T" ] && [ -s /etc/remote/hostkey ] && [ -s "$var/hostkey.fp" ] && [ -r "$var/hostkey.stamp" ]; then
+    kst=$(keystamp)
+    read -r k < "$var/hostkey.stamp" 2>/dev/null || k=
+    [ -z "$kst" ] || [ "$k" != "$kst" ] || fp_ok=1
+fi
+if [ -z "$T" ] && [ -z "$fp_ok" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ]; then
+    fp=$(keyfp /etc/remote/hostkey)
+    if [ -z "$fp" ]; then
+        mv -f /etc/remote/hostkey /etc/remote/hostkey.bad && rm -f /etc/remote/hostkey.pub "$var/hostkey.fp" "$var/hostkey.stamp" &&
+            note "host key unreadable (power cut?): moved to /etc/remote/hostkey.bad, making a new one"
+    else
+        # (the fingerprint of this key, which desk-ssh may have made
+        # since the last one was written)
+        read -r k < "$var/hostkey.fp" 2>/dev/null || k=
+        [ "$k" = "$fp" ] || { echo "$fp" > "$var/hostkey.fp" && chmod 0644 "$var/hostkey.fp"; } 2>/dev/null
+        kst=$(keystamp)
+        [ -z "$kst" ] || echo "$kst" > "$var/hostkey.stamp" 2>/dev/null
+    fi
 fi
 if [ -z "$T" ] && [ -d /etc/remote ] && [ -x /usr/sbin/dropbearkey ] && [ ! -s /etc/remote/hostkey ]; then
     # (a fingerprint left from a key that is gone would vouch for the next one)
     [ ! -e "$var/hostkey.fp" ] || rm -f "$var/hostkey.fp"
+    [ ! -e "$var/hostkey.stamp" ] || rm -f "$var/hostkey.stamp"
     (
         cd /etc/remote || exit 0
         umask 077
@@ -342,11 +361,17 @@ if [ -z "$T" ] && [ -d /etc/remote ] && [ -x /usr/sbin/dropbearkey ] && [ ! -s /
         fp=$(keyfp hostkey)
         [ -n "$fp" ] || exit 0
         echo "$fp" > "$var/hostkey.fp" && chmod 0644 "$var/hostkey.fp"
+        kst=$(keystamp)
+        [ -z "$kst" ] || echo "$kst" > "$var/hostkey.stamp"
         # every console, through the kernel log (opening /dev/ttyS0 can block)
         echo "<5>copland: SSH host key $fp" > /dev/kmsg 2>/dev/null
     ) < /dev/null > /dev/null 2>&1 &
 elif [ -z "$T" ] && [ -s /etc/remote/hostkey ] && [ ! -s "$var/hostkey.fp" ] && [ -x /usr/sbin/dropbearkey ]; then
     keyfp /etc/remote/hostkey > "$var/hostkey.fp"
     chmod 0644 "$var/hostkey.fp" 2>/dev/null
+    if [ -s "$var/hostkey.fp" ]; then
+        kst=$(keystamp)
+        [ -z "$kst" ] || echo "$kst" > "$var/hostkey.stamp" 2>/dev/null
+    fi
 fi
 exit 0
