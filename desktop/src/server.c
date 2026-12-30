@@ -68,6 +68,7 @@
 #include "mac_priority.h"
 #include "rom_note.h"
 #include "pin.h"
+#include "about_mem.h"
 
 static pid_t spawn_argv(char *const argv[]);
 static int user_groups(gid_t *g, int max);
@@ -109,6 +110,7 @@ typedef struct Client {
 	PlaceAsks asks;		/* a Mac's requests about places: their rate, the user's refusals */
 	int named;		/* its DESK_HELLO came: the name stays */
 	uint32_t file_refused;	/* its file dialog requests that were refused, for the log */
+	int ram_mb;		/* a Mac's RAM (--ramsize) for About: 0 not read, -1 none */
 } Client;
 
 static Client *clients[MAX_CLIENTS];
@@ -3310,6 +3312,91 @@ static void cpu_name(char *out, size_t len)
 	fclose(f);
 }
 
+/* /proc/PID/WHAT into BUF (NUL-terminated), at most LEN - 1 bytes;
+ * the length read, -1 on failure. */
+static int read_proc(pid_t pid, const char *what, char *buf, size_t len)
+{
+	char path[64];
+	snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, what);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	ssize_t got = 0, r;
+	while (got < (ssize_t)len - 1 && (r = read(fd, buf + got, len - 1 - got)) != 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		got += r;
+	}
+	close(fd);
+	buf[got] = 0;
+	return got ? (int)got : -1;
+}
+
+/* A program's memory for About: resident and swapped out (about_mem.h). */
+static void about_proc_mem(pid_t pid, AboutRow *r)
+{
+	char st[2048];
+	r->kb = r->swap_kb = -1;
+	if (read_proc(pid, "status", st, sizeof st) > 0) {
+		r->kb = about_status_kb(st, "VmRSS");
+		r->swap_kb = about_status_kb(st, "VmSwap");
+	}
+}
+
+/* The client runs the Bluebox: its Mac window has no close box (as
+ * CMD_MACOS finds it; macbox-run's Macs have one). */
+static int client_is_bluebox(const Client *c)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->cl == c && (wm_wins[i]->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) ==
+						   (DESK_WF_RAW | DESK_WF_NOCLOSE))
+			return 1;
+	return 0;
+}
+
+/* The Bluebox runs under macbox-supervise but has no window yet (it is
+ * booting, or the supervisor restarts it after a crash): fills R from
+ * the Mac's process. macbox.pid is the outer macbox (root's file); the Mac
+ * itself is its child or grandchild (sandbox_macbox.cpp: the namespace's
+ * init, then the Mac), forked right after it, so the next few pids are
+ * enough to find it without reading all of /proc. */
+#define BLUEBOX_PID_FILE "/run/macbox/macbox.pid"
+static int bluebox_starting(AboutRow *r)
+{
+	char buf[2048];
+	FILE *f = fopen(BLUEBOX_PID_FILE, "re");
+	if (!f)
+		return 0;
+	long outer = 0;
+	if (fscanf(f, "%ld", &outer) != 1)
+		outer = 0;
+	fclose(f);
+	int len;
+	if (outer <= 1 || outer > INT_MAX - 16 || (len = read_proc(outer, "cmdline", buf, sizeof buf)) <= 0 ||
+	    !about_is_macbox(buf, len))
+		return 0;
+	memset(r, 0, sizeof *r);
+	snprintf(r->name, sizeof r->name, "Bluebox");
+	r->mac = ABOUT_BLUEBOX;
+	r->starting = 1;
+	r->mac_mb = about_ramsize_mb(buf, len);
+	pid_t mac = outer;
+	for (int depth = 0; depth < 2; depth++) {
+		pid_t child = 0;
+		for (pid_t p = mac + 1; p <= mac + 8 && !child; p++)
+			if (read_proc(p, "stat", buf, sizeof buf) > 0 && about_stat_ppid(buf) == mac)
+				child = p;
+		if (!child)
+			break;
+		mac = child;
+	}
+	about_proc_mem(mac, r);
+	return 1;
+}
+
 #define ABOUT_W 380
 #define ABOUT_H 240
 
@@ -3333,27 +3420,49 @@ static void about_draw(void)
 	snprintf(line, sizeof line, "Available: %ld K", avail);
 	gfx_text(&s, 90, 72, line, C_BLACK, 0);
 	gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
-	/* one row per program, as "About This Macintosh" lists applications */
-	struct { char name[32]; long kb; } rows[MAX_CLIENTS + 2];
-	int n = 0;
+	/* one row per program, as "About This Macintosh" lists applications:
+	 * the desktop, then the Macs (never cut off at the bottom), then the
+	 * rest (about_mem.h says what a Mac's row counts) */
+	AboutRow rows[MAX_CLIENTS + 2];
+	int n = 0, bluebox = 0;
+	memset(rows, 0, sizeof rows);
 	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
-	rows[n++].kb = rss_kb(getpid());
-	for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++)
-		if (clients[i]) {
-			snprintf(rows[n].name, sizeof rows[n].name, "%s", clients[i]->name);
-			rows[n++].kb = rss_kb(clients[i]->pid);
+	about_proc_mem(getpid(), &rows[n++]);
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < MAX_CLIENTS && n < MAX_CLIENTS + 1; i++) {
+			Client *c = clients[i];
+			int mac = c && (c->mac || c->clip.is_mac);
+			if (!c || mac != !pass)
+				continue;
+			AboutRow *r = &rows[n++];
+			snprintf(r->name, sizeof r->name, "%s", c->name);
+			about_proc_mem(c->pid, r);
+			if (!mac)
+				continue;
+			r->mac = client_is_bluebox(c) ? ABOUT_BLUEBOX : ABOUT_APP_MAC;
+			if (r->mac == ABOUT_BLUEBOX) {
+				snprintf(r->name, sizeof r->name, "Bluebox");
+				bluebox = 1;
+			}
+			if (!c->ram_mb) {
+				char cmd[2048];
+				int len = read_proc(c->pid, "cmdline", cmd, sizeof cmd);
+				c->ram_mb = len > 0 ? about_ramsize_mb(cmd, len) : 0;
+				if (!c->ram_mb)
+					c->ram_mb = -1;
+			}
+			r->mac_mb = c->ram_mb > 0 ? c->ram_mb : 0;
 		}
-	int y = 100;
-	for (int i = 0; i < n && y < ABOUT_H - 8; i++, y += 16) {
-		gfx_text(&s, 12, y, rows[i].name, C_BLACK, 0);
-		snprintf(line, sizeof line, "%ld K", rows[i].kb);
-		gfx_text(&s, 150 - gfx_text_width(line, 0), y, line, C_BLACK, 0);
-		Rect bar = { 162, y - 9, ABOUT_W - 12, y + 1 };
-		gfx_frame(&s, bar, C_BLACK);
-		int fill = total > 0 && rows[i].kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * rows[i].kb / total) : 0;
-		if (fill < 1 && rows[i].kb > 0) fill = 1;
-		gfx_fill(&s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+	/* the Bluebox before it connects: macbox-supervise's Mac, which on a
+	 * 68030 boots for a minute or more before its window opens */
+	AboutRow boot;
+	if (!bluebox && bluebox_starting(&boot)) {
+		/* after the desktop, with the other Macs */
+		memmove(&rows[2], &rows[1], (n - 1) * sizeof rows[0]);
+		rows[1] = boot;
+		n++;
 	}
+	int y = about_rows_draw(&s, rows, n, total, 100, ABOUT_W, ABOUT_H - 8);
 	/* polling cost of Mac windows, the main CPU cost of the desktop */
 	for (int i = 0; i < wm_nwins; i++) {
 		Win *w = wm_wins[i];

@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* About This Computer's memory rows (about_mem.h). */
+#include "about_mem.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+long about_status_kb(const char *status, const char *key)
+{
+	size_t n = strlen(key);
+	for (const char *p = status; p && *p; ) {
+		if (!strncmp(p, key, n) && p[n] == ':')
+			return strtol(p + n + 1, NULL, 10);
+		p = strchr(p, '\n');
+		if (p)
+			p++;
+	}
+	return -1;
+}
+
+static int mb_of(const char *v)
+{
+	char *end;
+	long x = strtol(v, &end, 10);
+	if (end == v || *end || x <= 0)
+		return 0;
+	if (x > 1000)
+		x /= 1024 * 1024;
+	return x > 0 && x <= 1024 ? (int)x : 0;
+}
+
+int about_ramsize_mb(const char *cmdline, size_t len)
+{
+	int mb = 0;
+	const char *end = cmdline + len, *p = cmdline;
+	while (p < end) {
+		const char *arg = p;
+		size_t l = strnlen(arg, end - arg);
+		p = arg + l + 1;
+		if (p > end)
+			break;	/* not NUL-terminated: the last argument is cut */
+		if (!strcmp(arg, "--ramsize") && p < end && strnlen(p, end - p) < (size_t)(end - p))
+			mb = mb_of(p);
+		else if (!strncmp(arg, "--ramsize=", 10))
+			mb = mb_of(arg + 10);
+	}
+	return mb;
+}
+
+pid_t about_stat_ppid(const char *stat)
+{
+	/* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+	const char *p = strrchr(stat, ')');
+	if (!p || p[1] != ' ' || !p[2] || p[3] != ' ')
+		return 0;
+	long ppid = strtol(p + 4, NULL, 10);
+	return ppid > 0 ? (pid_t)ppid : 0;
+}
+
+int about_is_macbox(const char *cmdline, size_t len)
+{
+	size_t l = strnlen(cmdline, len);
+	if (l == len)
+		return 0;
+	const char *base = strrchr(cmdline, '/');
+	return !strcmp(base ? base + 1 : cmdline, "macbox");
+}
+
+void about_mac_note(const AboutRow *r, char *out, size_t len)
+{
+	char ram[24] = "", swap[40] = "";
+	*out = 0;
+	if (r->mac == ABOUT_NOT_MAC)
+		return;
+	if (r->mac_mb > 0)
+		snprintf(ram, sizeof ram, " with %d MB RAM", r->mac_mb);
+	if (r->swap_kb > 0)
+		snprintf(swap, sizeof swap, ", %ld K swapped out", r->swap_kb);
+	snprintf(out, len, "%s%s%s%s", r->starting ? "Starting: " : "",
+		 r->mac == ABOUT_BLUEBOX ? "Mac OS" : "App Mac", ram, swap);
+}
+
+int about_rows_draw(Surface *s, const AboutRow *rows, int n, long total_kb, int y, int w, int bottom)
+{
+	char line[96];
+	for (int i = 0; i < n && y < bottom; i++, y += 16) {
+		const AboutRow *r = &rows[i];
+		gfx_text(s, 12, y, r->name, C_BLACK, 0);
+		if (r->kb >= 0)
+			snprintf(line, sizeof line, "%ld K", r->kb);
+		else
+			snprintf(line, sizeof line, "%s", r->starting ? "starting" : "?");
+		gfx_text(s, 150 - gfx_text_width(line, 0), y, line, r->kb >= 0 ? C_BLACK : C_GRAY5, 0);
+		Rect bar = { 162, y - 9, w - 12, y + 1 };
+		gfx_frame(s, bar, C_BLACK);
+		int fill = total_kb > 0 && r->kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * r->kb / total_kb) : 0;
+		if (fill > bar.x1 - bar.x0 - 2) fill = bar.x1 - bar.x0 - 2;
+		if (fill < 1 && r->kb > 0) fill = 1;
+		gfx_fill(s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+		about_mac_note(r, line, sizeof line);
+		if (*line && y + 13 < bottom) {
+			y += 13;
+			gfx_text(s, 24, y, line, C_GRAY5, 0);
+		}
+	}
+	return y;
+}

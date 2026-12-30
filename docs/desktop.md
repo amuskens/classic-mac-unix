@@ -1654,7 +1654,19 @@ these menus in a disposable QEMU overlay.
 * desktop pattern, overlapping windows with striped title bars, a close box,
   drop shadows, click-to-front, outline dragging;
 * About This Computer: kernel, CPU, memory, and one bar per program with its
-  resident size (like About This Macintosh), refreshed every 2 s;
+  resident size (like About This Macintosh), refreshed every 2 s. The
+  Bluebox and the app Macs come right after the Desktop, so they are never
+  cut off at the bottom, with a gray line under each: its Mac OS RAM size
+  (macbox's `--ramsize`) and how much of it is swapped out. A Mac's number
+  and bar are the macbox process's resident set (VmRSS), what it takes from
+  Linux now: the Mac's RAM as far as Mac OS has touched it, the ROM pages,
+  macbox itself and the window's pixels (which desk maps too, so they are
+  also in the Desktop's row). It is not the RAM size: on a 16 MB IIcx a
+  4 MB Bluebox whose pages were partly swapped out holds less than 4 MB,
+  and the gray line says how much went to swap. Before the Bluebox opens
+  its window (a 68030 boots it for a minute or more, and macbox-supervise
+  restarts it after a crash) its row says "Starting", with the memory of
+  the Mac's process under `/run/macbox/macbox.pid` (`about_mem.h`);
 * clients: an analog clock (`deskclock`), a text viewer (`desktext`), a
   picture, document and PDF viewer ([Preview](preview.md), `deskpreview`), a
   web browser ([Expedition](expedition.md), `deskweb`), a polling benchmark
