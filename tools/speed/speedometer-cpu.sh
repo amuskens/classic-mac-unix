@@ -69,6 +69,13 @@
 # HZ=N gives the kernel's tick rate for the validity check below; by
 # default it is the timer interrupt's rate between the two snapshots.
 #
+# WIFI=stop|watch starts the watchdog-protected wifi-stop.sh from the first
+# snapshot and fetches its report after the test. Wi-Fi arms are visible
+# only and require SNAP0=late (the default with WIFI): arming before opening
+# the dialog can mistake dialog drawing for the measured computation.
+# WIFI_S defaults to 40 seconds, at most 40, before the second snapshot.
+# WIFI_SCRIPT defaults to /var/tmp/wifi-stop.sh. See wifi-ab.sh.
+#
 # Speedometer must be at its main window with a finished result showing
 # ("The tests are done!") and the Performance Rating dialog set to CPU
 # only. A minimised run sends Cmd-M right after Return and restores the
@@ -78,7 +85,7 @@ sock=$1 ctl=$2 out=$3 tag=$4; shift 4
 here=$(cd "$(dirname "$0")" && pwd)
 rfb() { python3 "$here/rfb.py" "$sock" "$@"; }
 snap() {
-	ssh -S "$ctl" quadra "M='$1'; U='${2:-}';" '
+	ssh -S "$ctl" quadra "M='$1'; U='${2:-}'; W='${3:-}'; WL='${4:-}'; WS='${WIFI_S:-40}'; WW='$((${PRE:-0} + 30))'; WX='${WIFI_SCRIPT:-/var/tmp/wifi-stop.sh}';" '
 		pids=$(pgrep -x macbox)
 		cat /proc/uptime; head -1 /proc/stat
 		grep -E "timer|ESP|ADB" /proc/interrupts
@@ -89,6 +96,7 @@ snap() {
 		cat /proc/[0-9]*/stat 2>/dev/null
 		echo "snap-walk $(cat /proc/uptime)"
 		[ -z "$U" ] || { doas -n kill -USR2 $pids; sleep 2; }
+		[ -z "$W" ] || doas -n sh "$WX" -m "$W" -s "$WS" -w "$WW" -o "$WL" -M "$pids" || echo "wifi-stop: not started"
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
 		rm -f /tmp/ts.out
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $pids $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
@@ -124,6 +132,19 @@ valid() {
 }
 mark() { python3 -c 'import sys, time; print(sys.argv[1], "%.3f" % time.time())' "$1" >>"$f.marks"; }
 opendialog() { rfb click 320 176 wait 2 click 300 133 wait 1.5 key cmd-r wait 3 move 600 400; }
+case ${WIFI:-} in
+''|stop|watch) ;;
+*) echo "speedometer-cpu: WIFI must be stop or watch" >&2; exit 2 ;;
+esac
+if [ -n "${WIFI:-}" ]; then
+	SNAP0=${SNAP0:-late}
+	[ "$SNAP0" = late ] || { echo "speedometer-cpu: WIFI requires SNAP0=late" >&2; exit 2; }
+	case ${WIFI_S:-40}:${PRE:-0} in *[!0-9:]*|:*) echo "speedometer-cpu: bad WIFI_S or PRE" >&2; exit 2 ;; esac
+	[ "${WIFI_S:-40}" -ge 1 ] && [ "${WIFI_S:-40}" -le 40 ] || { echo "speedometer-cpu: WIFI_S must be 1..40" >&2; exit 2; }
+	for mode in "$@"; do
+		[ "$mode" = visible ] || { echo "speedometer-cpu: WIFI runs are visible only" >&2; exit 2; }
+	done
+fi
 case ${SETTLE:-10} in
 	''|*[!0-9]*) echo "speedometer-cpu: SETTLE must be a nonnegative integer" >&2; exit 2 ;;
 esac
@@ -136,14 +157,16 @@ i=0
 for mode in "$@"; do
 	i=$((i + 1))
 	f=$out/$tag-$i-$mode
+	wl=
+	[ -z "${WIFI:-}" ] || wl=/var/tmp/wifi-stop/$tag-$i-$mode.log
 	rm -f "$f.marks"
 	ssh -S "$ctl" quadra sync
 	sleep "${SETTLE:-10}"
 	if [ "${SNAP0:-}" = late ]; then
 		opendialog
-		mark snap0; snap "${TS:-}" "${USR:-}" >"$f.0"
+		mark snap0; snap "${TS:-}" "${USR:-}" "${WIFI:-}" "$wl" >"$f.0"
 	else
-		mark snap0; snap "${TS:-}" "${USR:-}" >"$f.0"
+		mark snap0; snap "${TS:-}" "${USR:-}" "${WIFI:-}" "$wl" >"$f.0"
 		opendialog
 	fi
 	[ -z "${PRE:-}" ] || sleep "$PRE"
@@ -159,7 +182,10 @@ for mode in "$@"; do
 	rfb shot "$f.png"
 	# tsamp writes its file when its TS seconds are up
 	[ -z "${TS:-}" ] || ssh -S "$ctl" quadra "i=0; while [ ! -s /tmp/ts.out ] && [ \$i -lt $((TS / 2 + 5)) ]; do sleep 2; i=\$((i + 1)); done; cat /tmp/ts.out" >"$f.ts"
+	[ -z "$wl" ] || ssh -S "$ctl" quadra "i=0; while ! grep -q '^@@ END' $wl 2>/dev/null && [ \$i -lt 40 ]; do sleep 2; i=\$((i + 1)); done; cat $wl" >"$f.wifi"
 	[ -z "${USR:-}" ] || ssh -S "$ctl" quadra 'doas -n sh -c "tail -n 80 \$(ls -t /var/log/macbox-box*.log | head -1)"' >"$f.usr"
 	cpu=$(python3 "$here/score-read.py" "$f.png" | awk '{print $2}')
-	printf '%s %s %s %s cpu=%s %s snap0=%s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$(valid "$f.0" "$f.1" "$cpu")" "${SNAP0:-early}" | tee -a "$out/scores.txt"
+	arm=
+	[ -z "${WIFI:-}${PRE:-}" ] || arm=" wifi=${WIFI:--} pre=${PRE:-0}"
+	printf '%s %s %s %s cpu=%s %s snap0=%s%s\n' "$(date +%H:%M:%S)" "$tag" "$i" "$mode" "$cpu" "$(valid "$f.0" "$f.1" "$cpu")" "${SNAP0:-early}" "$arm" | tee -a "$out/scores.txt"
 done

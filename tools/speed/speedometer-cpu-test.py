@@ -30,6 +30,9 @@ with (r / "events").open("a") as f:
 if name == "ssh":
     if sys.argv[-1] == "sync":
         sys.exit(int(os.environ["SYNC_FAIL"]))
+    if "@@ END" in sys.argv[-1]:
+        print("@@ END")
+        sys.exit(0)
     n = len(list(r.glob("snap.*")))
     (r / ("snap.%d" % n)).touch()
     print((r / ("fixture.%d" % n)).read_text(), end="")
@@ -53,7 +56,7 @@ elif name == "score-read.py":
                           "snap-walk 101.00 0.00"]
                 (root / f"fixture.{n}").write_text("\n".join(lines) + "\n")
             env = os.environ.copy()
-            for key in ("HZ", "SNAP0", "SETTLE", "PRE", "TS", "USR"):
+            for key in ("HZ", "SNAP0", "SETTLE", "PRE", "TS", "USR", "WIFI", "WIFI_S"):
                 env.pop(key, None)
             env.update(PATH=str(root / "bin") + os.pathsep + env["PATH"],
                        FIXTURE=tmp, SCORE=score, SYNC_FAIL=str(int(sync_fail)))
@@ -112,8 +115,23 @@ elif name == "score-read.py":
         self.assertEqual(len(events), 1)
         self.assertEqual(marks, [])
 
+    def test_wifi_arms_after_dialog(self):
+        for arm in ("stop", "watch"):
+            with self.subTest(arm=arm):
+                r, events, _ = self.run_case(WIFI=arm)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"snap0=late wifi={arm}", r.stdout)
+                dialog = next(i for i, e in enumerate(events) if e[0] == "rfb.py" and "cmd-r" in e[1])
+                armed = [i for i, e in enumerate(events) if e[0] == "ssh" and f"W='{arm}'" in " ".join(e[1])]
+                self.assertEqual(len(armed), 1)
+                self.assertGreater(armed[0], dialog)
+                self.assertEqual(sum(e == ["ssh", ["-S", "ctl", "quadra", "sync"]] for e in events), 1)
+
     def test_invalid_options_do_not_touch_machine(self):
-        for args in ({"SETTLE": "-1"}, {"SETTLE": "x"}, {"SNAP0": "typo"}):
+        for args in ({"SETTLE": "-1"}, {"SETTLE": "x"}, {"SNAP0": "typo"},
+                     {"WIFI": "stop", "SNAP0": "early"},
+                     {"WIFI": "watch", "mode": "minimised"},
+                     {"WIFI": "stop", "WIFI_S": 0}):
             with self.subTest(args=args):
                 r, events, _ = self.run_case(**args)
                 self.assertNotEqual(r.returncode, 0)
