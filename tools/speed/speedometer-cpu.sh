@@ -53,7 +53,7 @@ snap() {
 		grep -E "^(switch_mm|flush_mm|page|kflush_line|kflush_page|kflush_all) " /proc/m68k_atc
 		grep -E "timer|ESP|ADB" /proc/interrupts
 		[ -z "$U" ] || { doas -n kill -USR2 $(pgrep -x macbox); sleep 2; }
-		[ -z "$W" ] || doas -n sh "$WX" -m "$W" -s "$WS" -w "$WW" -o "$WL" || echo "wifi-stop: not started"
+		[ -z "$W" ] || doas -n sh "$WX" -m "$W" -s "$WS" -w "$WW" -o "$WL" -M "$(pgrep -x macbox)" || echo "wifi-stop: not started"
 		[ -n "$M" ] && [ -x /tmp/tsamp ] || exit 0
 		rm -f /tmp/ts.out
 		nohup /tmp/tsamp $M 500 /tmp/ts.out $(pgrep -x desk) $(pgrep -x macbox) $(pgrep -x bluescsi-wifi) </dev/null >/dev/null 2>&1 &'
