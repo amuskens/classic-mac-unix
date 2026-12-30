@@ -996,6 +996,29 @@ Once, a SIGUSR2 sent just before Return crashed macbox (SIGSEGV at host
 pc c5b60000 while the Mac thread was in the IRQ EmulOp; log kept in
 `out/q/crash/`), so `USR=1` is for diagnosis only.
 
+Snapshot order (30 December 2026). Up to then `speedometer-cpu.sh` read
+`/proc/uptime` first and `/proc/interrupts` and `/proc/m68k_atc` only
+after walking every `/proc/PID/status` and `stat`, more than a second
+later. Rates taken over a window against the uptime were therefore off
+by the difference between the two walks. The timer read 94-102/s at
+100 Hz and 57-60/s at 60 Hz, which looked like lost ticks. Most likely
+it was that difference (m-4 read 102.3/s at 100 Hz and n3 60.08/s at 60 Hz,
+above the nominal rate, which lost ticks cannot do), but only QEMU has
+run the new order so far (99.66-99.80/s old, 100.00/s new): the `hz=`
+of the first new-order runs on the Quadra will confirm it or not.
+The snapshot now reads the clock and every counter together, then marks
+`snap-fast` and `snap-walk` with the uptime around the slow walk. The
+first snapshot also moved from just before Return to before the Cmd-R
+step (`SNAP0=late` keeps the old place), because the counted runs had
+scored about 1% below the launch warm-ups. With the new place the window
+from `.0` to `.1` also holds about 7 s of opening the dialog, so rates
+over the window and `mac_user` compare only between runs with the same
+`snap0=`; the `.marks` file gives the build machine's time of each
+snapshot and of Return. `PRE=` does not quiet
+bluescsi-wifi, because the RFB connection that sends Return is network
+traffic too. The validity check now needs 3 s of Mac-thread samples at
+the measured tick rate, not 300, so 60 Hz runs no longer show INVALID.
+
 ### Quiet host
 
 The Linux services that wake on a timer while a Mac computes. Each wake
