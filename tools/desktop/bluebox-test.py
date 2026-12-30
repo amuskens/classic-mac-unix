@@ -24,8 +24,9 @@ and the app base disk on sdb (SimpleText in its System Folder).
      installer, and keeps watching the catalog
   6. as a 68030 with room for the Bluebox and app Macs (S05machine's file
      changed to say so), an application in Mac with nothing saved runs in
-     the Bluebox, while a staged copy and a profile keep their own MacBox;
-     with 13 to 24 MB it keeps its own MacBox
+     the Bluebox, while a staged copy and a profile keep their own MacBox,
+     and a saved "Its own MacBox" (0 0 0) keeps its choice; with 13 to 24
+     MB it keeps its own MacBox
 """
 import argparse, os, shutil, subprocess, sys, tarfile, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "appmacs"))
@@ -159,8 +160,8 @@ try:
     env = "/run/copland/macbox.env"
     sh(f"cp {env} /tmp/macbox.env.orig && "
        f"sed -e 's/^COPLAND_CPU=.*/COPLAND_CPU=030/' -e 's/^COPLAND_MEM_TIER=.*/COPLAND_MEM_TIER=normal/' "
-       f"/tmp/macbox.env.orig > {env}")
-    note("== as a 68030:\n" + sh(f"grep -E 'CPU|TIER|CONSOLE' {env}"))
+       f"-e '/^COPLAND_MEM_MB=/d' /tmp/macbox.env.orig > {env} && echo COPLAND_MEM_MB=64 >> {env}")
+    note("== as a 68030:\n" + sh(f"grep -E 'CPU|TIER|CONSOLE|MEM_MB' {env}"))
     key = "i-" + sh("printf '%s' '/home/mac/Mac/Setup/Install Test' | sha256sum | cut -c1-16").strip()
     sh(f"rm -f /var/lib/macbox-settings/$(id -u mac)-{key}")
     mac_app = as_mac(f"desk box-route {key}; echo rc=$?").split()
@@ -171,6 +172,13 @@ try:
          mac_app[-2:] == ["main", "rc=0"] and staged[-2:] == ["private", "rc=0"] and
          profile[-2:] == ["private", "rc=0"],
          f"Mac app {mac_app} staged {staged} profile {profile}")
+    # A saved setting keeps its choice: "0 0 0" is Its own MacBox
+    sh(f"mkdir -p -m 700 /var/lib/macbox-settings && printf '0 0 0\\n' > /var/lib/macbox-settings/$(id -u mac)-{key} && "
+       f"chmod 600 /var/lib/macbox-settings/$(id -u mac)-{key}")
+    kept = as_mac(f"desk box-route {key}; echo rc=$?").split()
+    step("as a 68030: an application saved as Its own MacBox (0 0 0) keeps it",
+         kept[-2:] == ["private", "rc=0"], str(kept))
+    sh(f"rm -f /var/lib/macbox-settings/$(id -u mac)-{key}")
     sh(f"sed 's/^COPLAND_MEM_TIER=.*/COPLAND_MEM_TIER=small/' /tmp/macbox.env.orig | "
        f"sed 's/^COPLAND_CPU=.*/COPLAND_CPU=030/' > {env}")
     small = as_mac(f"desk box-route {key}; echo rc=$?").split()

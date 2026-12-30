@@ -2361,7 +2361,17 @@ host archive checks and `make -C desktop test` for window management tests.
 that the Bluebox's window is called Bluebox, that `desk box-route` takes
 `bluebox` and `private` for one request, that SimpleText opens in its own
 MacBox or in the Bluebox as asked, and that an installer run in the Bluebox
-is opened by its Finder while desk-local watches its catalog. hfsutils
+is opened by its Finder while desk-local watches its catalog. Its last
+step rewrites `/run/copland/macbox.env` to describe a 68030 with more than
+24 MB (QEMU's q800 is a 68040) and checks the default of [Sharing the
+Bluebox](control-panels.md#sharing-the-bluebox): an application in Mac
+with nothing saved routes to the Bluebox (`main`), while `desk box-route
+KEY saved`, the word desk-local sends for a staged copy of an application
+from outside Mac, and the SimpleText profile route to their own MacBox
+(`private`); a saved `0 0 0` keeps the application in its own MacBox, and
+with the 13 to 24 MB tier it keeps its own MacBox too. `saved` means the
+saved setting only, without this Mac's default. The test restores the file
+afterwards. hfsutils
 needs a writable `HOME`; run `tools/appmacs/run-across-test.sh` first for
 its disks.
 

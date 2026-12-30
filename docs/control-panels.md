@@ -236,9 +236,10 @@ run it in the Bluebox. Direct `macbox-app` invocations always request a
 private launch.
 
 An application in Mac with nothing saved for it runs in its own MacBox,
-except on a 68030 with more than 24 MB visible to Linux (`COPLAND_CPU=030`
-and `COPLAND_MEM_TIER=normal` in `/run/copland/macbox.env`, written by
-`S05machine`). There it runs in the Bluebox: a private MacBox boots its
+except on a 68030 with more than 24 MB visible to Linux (`COPLAND_CPU=030`,
+`COPLAND_MEM_TIER=normal` and `COPLAND_MEM_MB` over 24 in
+`/run/copland/macbox.env`, written by `S05machine`; a Mac whose memory
+size could not be read keeps its own MacBox). There it runs in the Bluebox: a private MacBox boots its
 own System 7 and holds its own RAM, which costs much more on a 68030 than
 opening the application in the Bluebox, which is already running. Below
 25 MB the Bluebox and app Macs cannot run at the same time, so those Macs
@@ -248,13 +249,21 @@ this default, and while **Its own MacBox** is chosen on such a Mac it says
 "On this Mac, apps start faster in the Bluebox." The installer question
 defaults to **Bluebox** there too. A setting saved in MacBox Settings,
 including one saved before this default existed, keeps its own choice.
+Save records the **Run in** choice the panel shows along with the other
+settings, even when only Memory or Color was changed: the settings file
+has no "this Mac's default" value for it, and older launchers read only
+0 or 1 there. A setting saved as **Bluebox** on such a Mac stays
+**Bluebox** if the disk moves to a 68040 or a Mac with 13 to 24 MB;
+choose **Its own MacBox** there and Save to change it.
 The default does not look at the application's memory: an application
 too large for the Bluebox's free RAM needs **Its own MacBox**. Application
 profiles (SimpleText, Photoshop) and applications opened from outside Mac
 (which run from a temporary copy) keep their own MacBox unless saved
 otherwise: the Bluebox may have no copy of a profile's application, a
 prepared snapshot starts it quickly, and a temporary copy would stay
-until the Bluebox quits. Startup times on a real 68030 have not been
+until the Bluebox quits. MacBox Settings shows **Its own MacBox** for
+those too, and Use Defaults chooses it (`desk-import` tells the panel
+that the application is outside Mac). Startup times on a real 68030 have not been
 measured for this.
 
 To choose for one launch only, leaving the saved setting alone, select
