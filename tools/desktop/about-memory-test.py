@@ -236,10 +236,13 @@ try:
     note("== killing the Bluebox's Mac process " + (pids[-1] if pids else "?"))
     out = sh("OLD=$(cat /run/macbox/macbox.pid); kill -KILL " + (pids[-1] if pids else "0") + "; "
              "while P=$(cat /run/macbox/macbox.pid 2>/dev/null); [ -z \"$P\" ] || [ \"$P\" = \"$OLD\" ]; do :; done; "
-             "M=; while [ -z \"$M\" ]; do for q in $(seq $((P + 1)) $((P + 32))); do "
-             "[ \"$(cat /proc/$q/comm 2>/dev/null)\" = macbox ] || continue; "
-             "I=$(awk '{ print $4 }' /proc/$q/stat 2>/dev/null); "
-             "[ -n \"$I\" ] && [ \"$(cat /proc/$I/comm 2>/dev/null)\" = macbox-init ] && M=$q && break; done; done; "
+             # (shell builtins only: a forked cat or awk per try is
+             # slower than the Mac's connecting, and takes pids)
+             "M=; while [ -z \"$M\" ]; do q=$((P + 1)); while [ $q -le $((P + 32)) ]; do "
+             "c=; read -r c 2>/dev/null < /proc/$q/comm; "
+             "if [ \"$c\" = macbox ]; then read -r a b s I r 2>/dev/null < /proc/$q/stat; "
+             "c=; read -r c 2>/dev/null < /proc/$I/comm; [ \"$c\" = macbox-init ] && M=$q && break; fi; "
+             "q=$((q + 1)); done; done; "
              "kill -STOP $M $I $P; echo stopped $P $I $M; echo $M $I $P > /tmp/about-stopped; "
              "printf 'outer: '; tr '\\0' ' ' < /proc/$P/cmdline; echo", 120)
     note("== " + out.strip())
@@ -253,6 +256,9 @@ try:
     gray = sum(1 for y in range(ay + 120, ay + 131) for x in range(ax + 24, ax + 300)
                if 60 < sum(img[2][(y * img[0] + x) * 3:(y * img[0] + x) * 3 + 3]) < 600)
     step("the Bluebox row has its note under it", gray > 50, f"{gray} gray pixels")
+    m = re.search(r"stopped \d+ \d+ (\d+)", out)
+    step("the Mac had not connected when About was shown (its row is the starting one)",
+         m and f"(pid {m.group(1)}) connected" not in desk_log(), m.group(1) if m else "")
     sh("kill -CONT $(cat /tmp/about-stopped)")
     ok = wait_for(lambda: len(re.findall(r'Mac window \d+ "Bluebox"', desk_log())) >= 2, 600, 5)
     step("the Bluebox comes back after the crash", ok)
