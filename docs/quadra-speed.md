@@ -1120,3 +1120,36 @@ the 040 FPU exception state before signal delivery. With
 `MACBOX_FP_VECTORS=1` on a Quadra 610, MacBench 2.0 reached the guest
 operand-error handler three times, then stopped on a bus error. That
 run has no valid score.
+
+## Findings of 30 December 2026 (Quadra 610)
+
+All figures are Speedometer 4.02 CPU on a real Quadra 610 unless marked
+otherwise. Native Mac OS scores 0.89 (one hand-driven run, so it carries
+some uncertainty). The raw data stayed under `out/`, which is not in git.
+
+- **Baseline** (main 54213d3): 0.769 visible and 0.768 minimised at
+  100 Hz; 0.7785 and 0.780 at 60 Hz.
+- **A-line traps are not the gap.** The CPU test makes about 145 traps a
+  second. The 4,000 to 5,000 a second seen earlier come from the dialogs
+  around it. Speedometer Graphics makes about 2,800 a second.
+- **Kernel-entry changes** (patches 0237 and 0238, and the JSR for the
+  60 Hz interrupt) gave no measurable gain stacked together: 0.7722 against
+  0.7717. Kernel time fell (mactrap about 8.1% to 6.6% of samples). Only
+  about half of the interrupt calls took the JSR, which is unexplained.
+- **A timed wake is dear:** about 1.19 ms (29,000 cycles) of the computing
+  program's time, the same within a process and across two
+  (`tools/speed/wake-probe.c`). QEMU counts put the cause in cache refill of
+  an 18 KB kernel path.
+- **Scanning window shapes less often** while a Mac computes (500 ms for
+  100 ms): +1.74% on counted runs (standard error 0.74%) and +1.21% on
+  warm-ups (0.54%), over 12 launches. Undecided under the rule set before the
+  run.
+- **Speedometer's window loss** (`opcode 2f08 at pc 003e8144`) was the sound
+  component's 68k glue run without a cache flush. With the flush, 24 of 24
+  tests passed. A whole-cache flush after BlockMove did not cure it.
+- **Harness traps.** A `sync` inside a timed window writes a launch's dirty
+  data back and costs about 43% of the score. Warm-up runs score about 1%
+  above the counted runs that follow an SSH snapshot.
+- **Open:** 60 Hz as the Quadra default still needs a run at both rates,
+  including Graphics and minimised tests. The Wi-Fi pause and Wi-Fi back-off
+  experiments gave no result.
