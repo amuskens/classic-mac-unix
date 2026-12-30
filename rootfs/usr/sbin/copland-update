@@ -1,0 +1,505 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# copland-update: network updates of the Copland system (docs/update-client.md).
+# Root only.
+#
+#   copland-update status              this slot, the other slot, PRAM, what is on offer
+#   copland-update check               fetch and check the signed channel index
+#   copland-update fetch               ... and download the newest system set, with resume
+#   copland-update install [--slot sdX] [--no-switch] [--reboot] [--background]
+#                                      write it to the other slot, then point PRAM at it
+#   copland-update commit              keep the slot that runs now (end of a trial)
+#   copland-update startup [ID]        the startup SCSI ID in PRAM
+#   copland-update boot                rcS (S03update): the trial-boot rule
+#
+# The repository's public keys, its URL, the channel and the CPU profile are
+# fixed when the image is built (make-hda.sh UPDATE_KEYS=..., make-universal.sh
+# --update-keys ...), in /etc/copland-update. Nothing is trusted on first use.
+# Nothing is written to a disk before its SHA-256 matches a manifest that a
+# signed index names. The running slot is never written.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+conf=${COPLAND_UPDATE_CONF:-/etc/copland-update}
+var=${COPLAND_UPDATE_VAR:-/var/lib/copland-update}
+stage=$var/stage
+run=/run/copland-update
+log=/var/log/copland-update.log
+sig=/usr/sbin/copland-sig
+slot=/usr/sbin/copland-slot
+mnt=$run/mnt
+
+say() { echo "copland-update: $*"; }
+die() { echo "copland-update: $*" >&2; status "failed: $*"; exit 1; }
+status() {
+    [ -d "$var" ] || return 0
+    printf '%s %s\n' "$(date +%s)" "$*" > "$var/status.new" 2>/dev/null &&
+        mv "$var/status.new" "$var/status" 2>/dev/null
+}
+setting() {   # setting NAME DEFAULT: a line "NAME VALUE" in $conf/conf
+    v=$(awk -v k="$1" '$1 == k { print $2; exit }' "$conf/conf" 2>/dev/null)
+    echo "${v:-$2}"
+}
+need_root() { [ "$(id -u)" = 0 ] || die "run this as root (doas copland-update $cmd)"; }
+need_config() {
+    for f in keys repo channel profile; do
+        [ -s "$conf/$f" ] || die "this image was built without an update repository ($conf/$f is missing): see docs/update-client.md"
+    done
+    repo=$(head -n 1 "$conf/repo")
+    channel=$(head -n 1 "$conf/channel")
+    profile=$(head -n 1 "$conf/profile")
+    case $repo in http://*|https://*) ;; *) die "bad repository URL in $conf/repo";; esac
+    case $channel in ''|*[!a-z0-9._-]*) die "bad channel in $conf/channel";; esac
+    repo=${repo%/}
+}
+lock() {
+    [ -z "${locked:-}" ] || return 0
+    locked=1
+    mkdir -p -m 0700 "$run" "$var" "$stage" || die "cannot make $var"
+    exec 8> "$run/lock"
+    flock -n 8 || die "another copland-update is running"
+}
+# Never while a benchmark runs: the overnight tests hold their lock, and any
+# other benchmark can make /run/copland/benchmark.
+no_benchmark() {
+    [ ! -e /run/copland/benchmark ] || die "a benchmark is running (/run/copland/benchmark); try later"
+    if [ -e /run/copland/overnight.lock ]; then
+        ( exec 7< /run/copland/overnight.lock; flock -n 7 ) || die "the overnight tests are running; try later"
+    fi
+}
+
+# ------------------------------------------------------------ downloads
+
+# fetch PATH DEST SIZE SHA256: download with resume (wget -c) and retries,
+# until the file has the size and the hash. The link may be slow and lossy.
+fetch() {
+    url=$repo/$1 dest=$2 want=$3 hash=$4
+    tries=$(setting tries 40) wait=5 bad=0 n=0
+    while :; do
+        have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+        if [ "$have" -gt "$want" ]; then rm -f "$dest"; have=0; fi
+        if [ "$have" -eq "$want" ]; then
+            if [ "$(nice -n 19 sha256sum "$dest" | cut -d' ' -f1)" = "$hash" ]; then
+                return 0
+            fi
+            rm -f "$dest"
+            bad=$((bad + 1))
+            [ "$bad" -lt 2 ] || die "$1: SHA-256 differs twice; the repository or the link is damaged"
+            continue
+        fi
+        n=$((n + 1))
+        [ "$n" -le "$tries" ] || die "$1: gave up after $tries attempts ($have of $want bytes)"
+        [ "$have" -eq 0 ] || say "  continuing ${1##*/} at $have of $want bytes"
+        if ! nice -n 10 wget -q -c -T "$(setting timeout 60)" -O "$dest" "$url" 2>> "$log"; then
+            sleep "$wait"
+            [ "$wait" -ge 60 ] || wait=$((wait * 2))
+        else
+            wait=5
+        fi
+    done
+}
+
+# fetch_small PATH DEST: index files, no resume (a new file each time)
+fetch_small() {
+    n=0
+    while :; do
+        rm -f "$2"
+        wget -q -T "$(setting timeout 60)" -O "$2" "$repo/$1" 2>> "$log" && [ -s "$2" ] && return 0
+        n=$((n + 1))
+        [ "$n" -lt "$(setting tries 40)" ] || return 1
+        sleep 5
+    done
+}
+
+object() { echo "objects/sha256/$(echo "$1" | cut -c1-2)/$1"; }
+
+# ------------------------------------------------------------- the index
+
+cmd_check() {
+    need_root; need_config; lock; no_benchmark
+    status "checking $channel"
+    for try in 1 2 3; do
+        fetch_small "channels/$channel/index.sig" "$stage/index.sig.new" &&
+            fetch_small "channels/$channel/index" "$stage/index.new" ||
+            die "cannot fetch the index of channel $channel from $repo"
+        if out=$("$sig" accept --keys "$conf/keys" --channel "$channel" --state "$var/trust" \
+                 "$stage/index.new" "$stage/index.sig.new" 2>&1); then
+            mv "$stage/index.new" "$stage/index"
+            mv "$stage/index.sig.new" "$stage/index.sig"
+            break
+        fi
+        # publishing renames index.sig and index one after the other
+        [ "$try" = 3 ] && { rm -f "$stage/index.new" "$stage/index.sig.new"; die "refused the index: ${out#copland-sig: }"; }
+        sleep 10
+    done
+    say "index of $channel accepted (${out#ok })"
+    idx_profile=$(awk '$1 == "profile" { print $2; exit }' "$stage/index")
+    [ "$idx_profile" = "$profile" ] || die "the channel is for profile '$idx_profile', this Mac runs '$profile'"
+    set -- $(awk '$1 == "system" { print $2, $3, $4; exit }' "$stage/index")
+    if [ $# != 3 ]; then
+        say "the channel offers no system set"
+        sys_seq=0
+        return 0
+    fi
+    sys_seq=$1 sys_sha=$2 sys_size=$3
+    case "$sys_seq$sys_size" in *[!0-9]*) die "bad system line in the index";; esac
+    fetch "$(object "$sys_sha")" "$stage/manifest" "$sys_size" "$sys_sha"
+    read_manifest
+    running=$(installed_seq /)
+    if [ "$sys_seq" -gt "$running" ]; then
+        say "update available: system $sys_seq ($m_build); this slot runs $running"
+        status "update available: system $sys_seq"
+    else
+        say "up to date: this slot runs system $running, the channel offers $sys_seq"
+        status "up to date (system $running)"
+    fi
+}
+
+read_manifest() {
+    head -n 1 "$stage/manifest" | grep -qx 'copland-manifest 1' || die "not a manifest"
+    m() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print; exit }' "$stage/manifest"; }
+    [ "$(m kind)" = system ] || die "the system line names a manifest of another kind"
+    [ "$(m seq)" = "$sys_seq" ] || die "the manifest's number differs from the index"
+    [ "$(m profile)" = "$profile" ] || die "the system set is for profile $(m profile), this Mac runs $profile"
+    m_build=$(m build)
+    part() { awk -v k="$1" '$1 == "part" && $2 == k { print $3, $4, $6, $7; exit }' "$stage/manifest"; }
+    set -- $(part kernel); k_sha=${1:-} k_size=${2:-} k_raw=${3:-} k_rawsize=${4:-}
+    set -- $(part root);   r_sha=${1:-} r_size=${2:-}
+    set -- $(part files);  f_sha=${1:-} f_size=${2:-}
+    for v in "$k_sha" "$r_sha" "$f_sha" "$k_raw"; do
+        case $v in [0-9a-f]*) [ ${#v} = 64 ] || die "bad manifest";; *) die "bad manifest";; esac
+    done
+}
+
+installed_seq() {   # installed_seq ROOT
+    awk '$1 == "seq" { print $2; exit }' "$1/var/lib/copland-update/installed" 2>/dev/null | grep -x '[0-9]*' || echo 0
+}
+
+cmd_fetch() {
+    cmd_check
+    [ "$sys_seq" -gt 0 ] || exit 0
+    free=$(df -k "$var" | awk 'NR == 2 { print $4 }')
+    need=$(( (k_size + r_size + f_size) / 1024 + 4096 ))
+    [ "$free" -ge "$need" ] || die "needs $need KB free on the root for the download, has $free KB"
+    status "downloading system $sys_seq"
+    say "downloading system $sys_seq: $(( (k_size + r_size + f_size) / 1024 )) KB"
+    fetch "$(object "$k_sha")" "$stage/kernel.gz" "$k_size" "$k_sha"
+    fetch "$(object "$f_sha")" "$stage/files.gz" "$f_size" "$f_sha"
+    fetch "$(object "$r_sha")" "$stage/root.tar.gz" "$r_size" "$r_sha"
+    # the staged parts of an older set go
+    for f in "$stage"/*; do
+        case ${f##*/} in index|index.sig|manifest|kernel.gz|files.gz|root.tar.gz) ;; *) rm -rf "$f";; esac
+    done
+    say "system $sys_seq downloaded and checked"
+    status "downloaded system $sys_seq"
+}
+
+# --------------------------------------------------------------- slots
+
+slots() { "$slot" list 2>/dev/null; }   # ID DEV DRIVERS ROOT LABEL BOOT MACOS THIS
+
+record_field() {   # record_field FILE KEY
+    awk -v k="$2" '$1 == k { print $2; exit }' "$1" 2>/dev/null
+}
+
+# peek DEV ROOTPART: the slot record on another slot's root, as
+# "COMMITTED COUNTER TRIAL", read with the root mounted read-only
+peek() {
+    mkdir -p "$mnt/peek"
+    if mount -t ext2 -o ro "/dev/$1$2" "$mnt/peek" 2>/dev/null; then
+        r=$mnt/peek/var/lib/copland-update/current
+        c=$(record_field "$r" committed); n=$(record_field "$r" counter)
+        t=no; grep -qx trial "$r" 2>/dev/null && t=yes
+        umount "$mnt/peek"
+        echo "${c:--} ${n:-0} $t"
+    else
+        echo "? 0 no"
+    fi
+}
+
+write_record() {   # write_record FILE COMMITTED COUNTER [trial]
+    mkdir -p "${1%/*}"
+    { echo "copland-slot-record 1"; echo "committed $2"; echo "counter $3"; [ -z "${4:-}" ] || echo trial; } > "$1.new" &&
+        sync && mv "$1.new" "$1" && sync || die "cannot write the slot record $1"
+}
+
+cmd_install() {
+    target= switch=1 reboot=0 bg=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --slot) target=${2:-}; shift 2;;
+            --no-switch) switch=0; shift;;
+            --reboot) reboot=1; shift;;
+            --background) bg=1; shift;;
+            *) die "unknown option $1";;
+        esac
+    done
+    need_root
+    if [ "$bg" = 1 ]; then
+        set -- ${target:+--slot "$target"}
+        [ "$switch" = 1 ] || set -- "$@" --no-switch
+        [ "$reboot" = 0 ] || set -- "$@" --reboot
+        setsid "$0" install "$@" >> "$log" 2>&1 < /dev/null &
+        say "running in the background; follow it with: tail -f $log  or  copland-update status"
+        exit 0
+    fi
+    cmd_fetch
+    [ "$sys_seq" -gt 0 ] || exit 0
+    running=$(installed_seq /)
+    [ "$sys_seq" -gt "$running" ] || { say "nothing to install"; exit 0; }
+
+    # this slot and the other one
+    here=$(slots | awk '$8 == "this"')
+    [ -n "$here" ] || die "this system does not run from a Copland slot"
+    set -- $here; here_id=$1 here_dev=$2 here_drivers=$3 here_label=$5
+    [ "$here_drivers" -gt 0 ] 2>/dev/null || die "this disk has no driver count to copy"
+    if [ -n "$target" ]; then
+        other=$(slots | awk -v d="${target#/dev/}" '$2 == d && $8 == "other" && $5 != "-"')
+    else
+        other=$(slots | awk -v l="$here_label" '$8 == "other" && $5 != "-" && $5 != l')
+    fi
+    [ -n "$other" ] || die "no other Copland slot on the SCSI bus (docs/update-client.md, \"Two slots\")"
+    [ "$(echo "$other" | wc -l)" = 1 ] || die "more than one other slot: choose one with --slot sdX"
+    set -- $other; t_id=$1 t_dev=$2 t_root=$4 t_label=$5 t_boot=$6
+    [ "$t_label" != "$here_label" ] || die "the other slot has this slot's root label: two copies of one image must not share a bus"
+    [ "$t_boot" != 0 ] && [ "$t_root" != 0 ] || die "the other slot has no Linux Boot or no root partition"
+    if grep -q "^/dev/$t_dev" /proc/mounts; then
+        die "partitions of /dev/$t_dev are mounted; unmount them first"
+    fi
+    say "installing system $sys_seq ($m_build) into slot $t_label at SCSI ID $t_id (/dev/$t_dev)"
+
+    # check the staged parts once more: they sat on the disk since the download
+    for p in "kernel.gz $k_sha" "files.gz $f_sha" "root.tar.gz $r_sha"; do
+        set -- $p
+        [ "$(nice -n 19 sha256sum "$stage/$1" | cut -d' ' -f1)" = "$2" ] || die "$1 changed since the download"
+    done
+    gunzip -c "$stage/files.gz" > "$stage/files" || die "cannot unpack the file list"
+    awk -F '\t' '!/^#/ && ($7 ~ /^\// || $7 ~ /(^|\/)\.\.(\/|$)/) { exit 1 }' "$stage/files" ||
+        die "the file list has an unsafe path"
+    if awk -F '\t' '!/^#/ { print $7 }' "$stage/files" | grep -Eq '^(etc/boot-cmdline|etc/copland/card|etc/copland-update/|etc/(passwd|shadow|group)$|etc/remote/|home/|var/lib/copland-update/|etc/macbox/ROM$|var/lib/macbox/)'; then
+        die "the system set carries files that an update must never replace"
+    fi
+
+    # 1. hide the slot: from here on the ROM and Mac OS leave it alone
+    status "installing system $sys_seq into $t_label: hiding"
+    "$slot" hide "/dev/$t_dev" || die "cannot hide /dev/$t_dev"
+
+    # 2. the kernel, overwritten in place on its Linux Boot (keeps the
+    # file's number, which Penguin's alias stores)
+    status "installing system $sys_seq into $t_label: kernel"
+    mkdir -p "$mnt/boot" "$mnt/root"
+    # Penguin leaves HFS mounted, and our previous install deliberately
+    # marked it dirty. As in macbox-prepare-disk, clear that marker for
+    # Linux's write, then restore it below for Mac OS's MountCheck. This
+    # changes a flag, not the filesystem's contents or consistency.
+    hfsclean "/dev/$t_dev$t_boot" > /dev/null
+    hfs_rc=$?
+    case $hfs_rc in 0|10) ;; *) die "cannot prepare Linux Boot for writing (hfsclean status $hfs_rc)";; esac
+    mount -t hfs "/dev/$t_dev$t_boot" "$mnt/boot" || die "cannot mount Linux Boot of the other slot"
+    [ -f "$mnt/boot/vmlinux" ] || { umount "$mnt/boot"; die "the other slot's Linux Boot has no vmlinux"; }
+    old=$(stat -c %s "$mnt/boot/vmlinux")
+    free=$(df -k "$mnt/boot" | awk 'NR == 2 { print $4 }')
+    if [ $(( (k_rawsize - old) / 1024 + 64 )) -gt "$free" ]; then
+        umount "$mnt/boot"; die "Linux Boot of the other slot is too full for the new kernel"
+    fi
+    nice -n 19 gunzip -c "$stage/kernel.gz" > "$mnt/boot/vmlinux" || { umount "$mnt/boot"; die "cannot write the kernel"; }
+    sync
+    umount "$mnt/boot" || die "cannot unmount Linux Boot of the other slot"
+    # Mac OS mounted this volume at this boot and never unmounted it: let
+    # it check the volume at the next mount (docs/wifi-update.md)
+    if [ "$(setting hfs-dirty 1)" != 0 ]; then
+        hfsclean -d "/dev/$t_dev$t_boot" > /dev/null
+        hfs_rc=$?
+        # hfsclean returns 10 when it successfully changes the bit.
+        case $hfs_rc in 0|10) ;; *) say "hfsclean -d failed (status $hfs_rc)";; esac
+    fi
+
+    # 3. the root
+    status "installing system $sys_seq into $t_label: root"
+    e2fsck -p "/dev/$t_dev$t_root" > /dev/null 2>&1
+    [ $? -le 1 ] || die "e2fsck found errors on the other slot's root it could not repair"
+    mount -t ext2 -o noatime "/dev/$t_dev$t_root" "$mnt/root" || die "cannot mount the other slot's root"
+    R=$mnt/root
+    [ -f "$R/etc/boot-cmdline" ] && grep -q "PARTLABEL=$t_label" "$R/etc/boot-cmdline" ||
+        { umount "$R"; die "the other slot's root does not name itself in /etc/boot-cmdline"; }
+    free=$(df -k "$R" | awk 'NR == 2 { print $4 }')
+    [ "$free" -ge 8192 ] || { umount "$R"; die "the other slot's root has less than 8 MB free"; }
+    ( cd "$R" && nice -n 19 gunzip -c "$stage/root.tar.gz" | nice -n 19 tar -xf - ) ||
+        { umount "$R"; die "cannot unpack the root tree"; }
+    # files the previous system set had and this one has not
+    oldlist=$R/var/lib/copland-update/files
+    if [ -f "$oldlist" ]; then
+        awk -F '\t' 'NR == FNR { if (!/^#/) keep[$7] = 1; next } !/^#/ && !($7 in keep) { print $1 "\t" $7 }' \
+            "$stage/files" "$oldlist" | sort -r -t "$(printf '\t')" -k2 |
+        while IFS="$(printf '\t')" read -r type path; do
+            case $path in ''|/*|*..*) continue;; esac
+            if [ "$type" = d ]; then rmdir "$R/$path" 2>/dev/null; else rm -f "$R/$path"; fi
+        done
+    fi
+    # the machine's own state, from the running slot (not /home, not snapshots)
+    for f in etc/passwd etc/shadow etc/group etc/autologin etc/localtime etc/adjtime etc/hosts \
+             etc/hostname etc/macprint/printers.conf etc/macbox/.basilisk_ii_xpram; do
+        [ -e "/$f" ] || [ -L "/$f" ] || continue
+        mkdir -p "$R/${f%/*}" && cp -a "/$f" "$R/$f" || say "could not copy /$f"
+    done
+    for d in etc/remote etc/bluescsi-wifi var/lib/macbox-settings; do
+        [ -d "/$d" ] || continue
+        rm -rf "$R/$d.new" && cp -a "/$d" "$R/$d.new" && rm -rf "$R/$d" && mv "$R/$d.new" "$R/$d" ||
+            say "could not copy /$d"
+    done
+    mkdir -p -m 0700 "$R/var/lib/copland-update"
+    cp "$stage/files" "$R/var/lib/copland-update/files"
+    printf 'seq %s\nbuild %s\nmanifest %s\n' "$sys_seq" "$m_build" "$sys_sha" > "$R/var/lib/copland-update/installed"
+    # the trial: this slot's record, the committed slot's label and counter
+    mine=$var/current
+    c=$(record_field "$mine" committed); n=$(record_field "$mine" counter)
+    write_record "$R/var/lib/copland-update/current" "${c:-$here_label}" "${n:-0}" trial
+    rm -rf "$R/var/lib/copland-update/stage" "$R/var/lib/copland-update/trust.new"
+    sync
+    umount "$R" || die "cannot unmount the other slot's root"
+
+    # 4. read back from the disk, not the page cache
+    status "installing system $sys_seq into $t_label: checking"
+    sync; echo 3 > /proc/sys/vm/drop_caches
+    mount -t hfs -o ro "/dev/$t_dev$t_boot" "$mnt/boot" || die "cannot mount Linux Boot to check it"
+    got=$(nice -n 19 sha256sum "$mnt/boot/vmlinux" | cut -d' ' -f1)
+    umount "$mnt/boot"
+    [ "$got" = "$k_raw" ] || die "the kernel read back from the other slot differs"
+    mount -t ext2 -o ro "/dev/$t_dev$t_root" "$R" || die "cannot mount the other slot's root to check it"
+    bad=$(cd "$R" && awk -F '\t' '$1 == "f" { print $6 "  " $7 }' "$stage/files" | nice -n 19 sha256sum -c 2>/dev/null | grep -c -v ': OK$')
+    umount "$R"
+    [ "$bad" = 0 ] || die "$bad files read back from the other slot differ"
+
+    # 5. show the slot again, with the driver count this disk has
+    "$slot" show "/dev/$t_dev" "$here_drivers" || die "cannot show /dev/$t_dev again"
+    say "system $sys_seq is on slot $t_label (SCSI ID $t_id), checked"
+    if [ "$switch" = 1 ]; then
+        "$slot" startup "$t_id" || die "could not set the startup disk to SCSI ID $t_id"
+        say "the Mac starts from SCSI ID $t_id next, on trial: commit there with 'doas copland-update commit'"
+        status "installed system $sys_seq into $t_label; restart to try it"
+    else
+        status "installed system $sys_seq into $t_label (startup disk unchanged)"
+    fi
+    rm -f "$stage/root.tar.gz" "$stage/kernel.gz" "$stage/files"
+    [ "$reboot" = 0 ] || { sync; reboot; }
+    exit 0
+}
+
+# ---------------------------------------------------- trial and commit
+
+# Reads every shown slot's record. Sets here_*, committed, best counter.
+survey() {
+    here=$(slots | awk '$8 == "this"')
+    [ -n "$here" ] || return 1
+    set -- $here; here_id=$1 here_dev=$2 here_label=$5
+    c=$(record_field "$var/current" committed); n=$(record_field "$var/current" counter)
+    committed=${c:-$here_label} best=${n:-0} committed_id=$here_id
+    own_trial=no; grep -qx trial "$var/current" 2>/dev/null && own_trial=yes
+    others=
+    slots | awk '$8 == "other" && $5 != "-" && $3 > 0' > "$run/others"
+    while read -r id dev drivers rootp label bootp macosp this; do
+        set -- $(peek "$dev" "$rootp")
+        oc=$1 on=$2 ot=$3
+        [ "$oc" = - ] && oc=$label
+        [ "$oc" = "?" ] && continue
+        others="$others$id $dev $label $oc $on $ot
+"
+        if [ "$on" -gt "$best" ]; then best=$on committed=$oc; fi
+    done < "$run/others"
+    # the ID of the committed slot, if it is present and shown
+    if [ "$committed" != "$here_label" ]; then
+        committed_id=$(slots | awk -v l="$committed" '$5 == l && $3 > 0 { print $1; exit }')
+    fi
+    return 0
+}
+
+cmd_boot() {
+    [ -x "$slot" ] || exit 0
+    mkdir -p -m 0700 "$run"
+    survey || exit 0
+    if [ "$committed" = "$here_label" ]; then
+        cur=$("$slot" startup 2>/dev/null)
+        if [ "$cur" != "$here_id" ]; then
+            "$slot" startup "$here_id" > /dev/null 2>&1 && say "startup disk set back to this slot (SCSI ID $here_id)"
+        fi
+        # a shown slot still on trial failed it: hide it until it is written again
+        printf '%s' "$others" | while read -r id dev label oc on ot; do
+            [ "$ot" = yes ] || continue
+            "$slot" hide "/dev/$dev" > /dev/null 2>&1 && say "slot $label (SCSI ID $id) failed its trial; hidden"
+        done
+        return 0
+    fi
+    if [ -z "$committed_id" ]; then
+        say "this slot is not the committed one, and the committed slot $committed is not on the bus"
+        return 0
+    fi
+    deadline=$(setting deadline 600)
+    "$slot" startup "$committed_id" > /dev/null 2>&1 ||
+        say "could not point the startup disk at the committed slot"
+    for t in /dev/console /dev/tty1; do
+        {
+            echo
+            echo "  *** Trial boot of slot $here_label (SCSI ID $here_id)."
+            echo "  *** The Mac restarts into slot $committed (SCSI ID $committed_id) in $((deadline / 60)) minutes"
+            echo "  *** unless an administrator runs:  doas copland-update commit"
+            echo
+        } > "$t" 2>/dev/null
+    done
+    rm -f "$run/committed"
+    setsid "$0" watch "$deadline" < /dev/null > /dev/null 2>&1 &
+}
+
+cmd_watch() {
+    echo $$ > "$run/watch.pid"
+    sleep "${1:-600}"
+    [ -e "$run/committed" ] && exit 0
+    echo "copland-update: no commit within the deadline; restarting into the committed slot" > /dev/console
+    sync
+    reboot
+}
+
+cmd_commit() {
+    need_root
+    mkdir -p -m 0700 "$run" "$var"
+    survey || die "this system does not run from a Copland slot"
+    if [ "$committed" = "$here_label" ] && [ "$own_trial" = no ]; then
+        n=$best
+    else
+        n=$((best + 1))
+    fi
+    write_record "$var/current" "$here_label" "$n"
+    : > "$run/committed"
+    [ -f "$run/watch.pid" ] && kill "$(cat "$run/watch.pid")" 2>/dev/null
+    "$slot" startup "$here_id" || die "the record is written, but PRAM could not be set to SCSI ID $here_id"
+    say "slot $here_label (SCSI ID $here_id) is committed (counter $n)"
+    status "committed $here_label"
+}
+
+cmd_status() {
+    echo "this slot:    $(slots | awk '$8 == "this" { print $5 " at SCSI ID " $1 " (/dev/" $2 ")" }')"
+    echo "system:       $(installed_seq /) ($(cat /etc/copland/build 2>/dev/null || echo unknown build))"
+    [ -f "$var/current" ] && echo "slot record:  committed $(record_field "$var/current" committed), counter $(record_field "$var/current" counter)$(grep -qx trial "$var/current" && echo ', on trial')"
+    slots | awk '$8 == "other" && $5 != "-" { print "other slot:   " $5 " at SCSI ID " $1 " (/dev/" $2 "), " ($3 > 0 ? "shown" : "hidden") }'
+    echo "startup disk: SCSI ID $("$slot" startup 2>/dev/null || echo '?')"
+    if [ -s "$conf/repo" ]; then
+        echo "repository:   $(head -n 1 "$conf/repo"), channel $(head -n 1 "$conf/channel"), profile $(head -n 1 "$conf/profile")"
+    else
+        echo "repository:   none (built without UPDATE_KEYS)"
+    fi
+    [ -f "$var/status" ] && echo "last:         $(cut -d' ' -f2- "$var/status") ($(date -d "@$(cut -d' ' -f1 "$var/status")" 2>/dev/null))"
+    [ -e "$run/watch.pid" ] && [ ! -e "$run/committed" ] && echo "trial:        restarts into the committed slot unless committed"
+    return 0
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case $cmd in
+    status) cmd_status;;
+    check) cmd_check;;
+    fetch) cmd_fetch;;
+    install) cmd_install "$@";;
+    commit) cmd_commit;;
+    boot) cmd_boot;;
+    watch) cmd_watch "$@";;
+    startup) need_root; exec "$slot" startup "$@";;
+    *) echo "usage: copland-update status|check|fetch|install|commit|startup [ID]" >&2; exit 2;;
+esac
