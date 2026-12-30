@@ -10,12 +10,15 @@
  * (over 24 MB visible to Linux): below that the Bluebox and app Macs
  * cannot run at the same time (S05machine, macbox-start, macbox-app), so a
  * Bluebox default for some applications would refuse the launch of
- * others. Without the file (a host test, an old boot script) the Mac has
- * a Bluebox and no preference.
+ * others. The tier is "normal" also when MemTotal could not be read, so
+ * the preference also needs the memory size (COPLAND_MEM_MB, empty when
+ * unknown). Without the file (a host test, an old boot script) the Mac
+ * has a Bluebox and no preference.
  */
 #ifndef BLUEBOX_PREF_H
 #define BLUEBOX_PREF_H
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef MACBOX_ENV
@@ -30,13 +33,14 @@ static inline int bluebox_pref(void)
 	if (!f)
 		return BLUEBOX_AVAILABLE;
 	char line[64];
-	int none = 0, slow = 0, roomy = 0;
+	int none = 0, slow = 0, roomy = 0, mb = 0;
 	while (fgets(line, sizeof line, f)) {
 		if (!strcmp(line, "COPLAND_CONSOLE_RAM=0\n")) none = 1;
 		if (!strcmp(line, "COPLAND_CPU=030\n")) slow = 1;
 		if (!strcmp(line, "COPLAND_MEM_TIER=normal\n")) roomy = 1;
+		if (!strncmp(line, "COPLAND_MEM_MB=", 15)) mb = atoi(line + 15);
 	}
 	fclose(f);
-	return none ? BLUEBOX_NONE : slow && roomy ? BLUEBOX_PREFERRED : BLUEBOX_AVAILABLE;
+	return none ? BLUEBOX_NONE : slow && roomy && mb > 24 ? BLUEBOX_PREFERRED : BLUEBOX_AVAILABLE;
 }
 #endif

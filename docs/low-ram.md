@@ -20,7 +20,10 @@ one and two Macs cost, and why. The steps by MemTotal are in
 The new keys are `COPLAND_MEM_TIER`, `COPLAND_MEM_RESERVE` (KB),
 `COPLAND_INDEX_PAUSE` and `COPLAND_SWAP_MB`. `COPLAND_MACS_MAX` is now 2
 on the small tier, where it used to be 1. A 2 MB SimpleText Mac (System
-7.5.3, minimal set) is the size the IIcx image already used.
+7.5.3, minimal set) is the size the IIcx image already used. `COPLAND_MEM_MB` is the MemTotal the tier was chosen from, in MB, and
+empty when it could not be read (the tier is then `normal`); MacBox
+Settings' Bluebox default on a 68030 needs it over 24
+([Sharing the Bluebox](control-panels.md#sharing-the-bluebox)).
 
 ## Admission
 
