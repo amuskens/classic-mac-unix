@@ -39,7 +39,8 @@ int mock_open(const char *path, int flags, ...)
 		}
 		return open("/dev/null", flags);
 	}
-	assert(!strncmp(path, "/etc/bluescsi-wifi/", 19) || !strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun"));
+	assert(!strncmp(path, "/etc/bluescsi-wifi/", 19) || !strncmp(path, "/run/", 5) || !strcmp(path, "/dev/net/tun") ||
+	       !strcmp(path, "/etc/bluescsi-wifi-quiet-ramp"));
 	return open(path, flags, 0600);
 }
 static int joined = 2, enabled, request_sent, reported;

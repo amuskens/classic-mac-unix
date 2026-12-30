@@ -37,6 +37,23 @@ static int chatter(struct wifi_poll *p, int rate, int standby, int secs, int gra
 
 /* Silent reads after a frame for this Mac until the interval reaches
  * `ms`, and when the last of them came (ms after that frame's read). */
+/* Reads in `ms` after a frame for this Mac, under the quiet hint, with
+ * the ramp at `pct` only while desk's busy hint is there. It comes 0.5 s
+ * after the Mac's last idle point (`from`, ms after the frame) and goes
+ * at the next one; `period` is the time between idle points (Speedometer
+ * draws its counter every 1 to 2 s), 0 for none. */
+static int busy_reads(struct wifi_poll *p, int pct, int ms, int from, int period)
+{
+	int n = 0;
+	wifi_poll_next(p, 1, 1, 64, 0);
+	for (int t = 0; t < ms; n++) {
+		p->ramp = t >= from && (!period || t % period >= 500) ? pct : 0;
+		t += 10 + wifi_poll_next(p, 0, 0, 0, 0);
+	}
+	p->ramp = 0;
+	return n;
+}
+
 static int reads_to(struct wifi_poll *p, int ms, int *elapsed)
 {
 	int n = 0, wait = wifi_poll_next(p, 1, 1, 64, 0);
@@ -269,6 +286,29 @@ int main(void)
 	ramp5 = quiet_reads(&p, 5000, 0);
 	if (getenv("WIFI_POLL_TABLE")) printf("reads in 5 s after a frame: linear %d, ramp %d\n", lin5, ramp5);
 	assert(lin5 == 23 && ramp5 == 12);
+	/* What a CPU test sees: the busy hint only from 0.5 s after the
+	 * Return, and gone at each idle point for 0.5 s. About 15 to 17
+	 * reads, so 6 to 8 saved, not 11. */
+	{
+		int always, late, every1, every15, every2, late2, every2x2, none, any2;
+		p = linear; none = busy_reads(&p, 0, 5000, 0, 0);
+		p = linear; always = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 0, 0);
+		assert(none == lin5 && always == ramp5);
+		p = linear; late = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 0);
+		p = linear; every1 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 1000);
+		p = linear; every15 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 1500);
+		p = linear; every2 = busy_reads(&p, WIFI_QUIET_RAMP, 5000, 500, 2000);
+		p = linear; late2 = busy_reads(&p, 200, 5000, 500, 0);
+		p = linear; every2x2 = busy_reads(&p, 200, 5000, 500, 1500);
+		/* The A/B's upper arm, "200 any": the hint alone, from the Return. */
+		p = linear; any2 = busy_reads(&p, 200, 5000, 0, 0);
+		if (getenv("WIFI_POLL_TABLE"))
+			printf("reads in 5 s, busy hint from 0.5 s: x1.5 %d; idle points every 1 s %d, 1.5 s %d, 2 s %d; "
+			       "x2 %d, x2 with idle points every 1.5 s %d; x2 any %d (linear %d, busy throughout %d)\n",
+			       late, every1, every15, every2, late2, every2x2, any2, lin5, always);
+		assert(always < late && late <= every2 && every2 <= every1 && every1 < lin5);
+		assert(late >= 13 && late <= 16 && every1 <= 18 && every2x2 < every15 && any2 < always);
+	}
 	/* x2 (BLUESCSI_WIFI_QUIET_RAMP=200): 6 reads, about 1.3 s. */
 	p = ramped;
 	p.ramp = 200;

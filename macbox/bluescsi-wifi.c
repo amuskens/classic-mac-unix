@@ -461,6 +461,42 @@ static int setting(const char *name, int low, int high, int value)
 	long n = s ? strtol(s, &end, 10) : 0;
 	return s && *s && !*end && n >= low && n <= high ? (int)n : value;
 }
+/* The quiet ramp's A/B switch, /etc/bluescsi-wifi-quiet-ramp: a percent
+ * (0 for the linear climb, or 101 to 400) and optionally the word "any"
+ * (the hint alone is enough, no busy Mac needed). Without the file the
+ * worker's own setting holds. Returns 1 if the file changed since the
+ * last call (made, removed or written again), 0 if not. */
+#define QUIET_RAMP_FILE "/etc/bluescsi-wifi-quiet-ramp"
+static int ramp_switch(int fallback_pct, int fallback_any, int *pct, int *any)
+{
+	static struct stat last;
+	static int seen = -1;
+	struct stat st;
+	int there = stat(QUIET_RAMP_FILE, &st) == 0;
+	if (there == seen && (!there || (st.st_ino == last.st_ino && st.st_size == last.st_size &&
+	                                 st.st_mtim.tv_sec == last.st_mtim.tv_sec &&
+	                                 st.st_mtim.tv_nsec == last.st_mtim.tv_nsec)))
+		return 0;
+	seen = there;
+	last = st;
+	*pct = fallback_pct;
+	*any = fallback_any;
+	char text[32] = "";
+	int fd = there ? open(QUIET_RAMP_FILE, O_RDONLY | O_CLOEXEC) : -1;
+	if (fd >= 0) {
+		ssize_t n = read(fd, text, sizeof text - 1);
+		close(fd);
+		text[n > 0 ? n : 0] = 0;
+		char *end;
+		long v = strtol(text, &end, 10);
+		if (end != text && (v == 0 || (v > 100 && v <= 400))) {
+			*pct = (int)v;
+			*any = strstr(end, "any") != NULL;
+		}
+	}
+	if (*pct <= 100) *pct = 0;
+	return 1;
+}
 static int serve(const struct adapter *a)
 {
 	device = a->fd;
@@ -526,15 +562,21 @@ static int serve(const struct adapter *a)
 	/* The quiet ramp (bluescsi_poll.h, wifi_poll_ramp): while the hint
 	 * is shown and desk's /run/desk/busy says its Mac computes, the idle
 	 * interval grows by BLUESCSI_WIFI_QUIET_RAMP percent a read (101 to
-	 * 400, default 150; 0 keeps the 10 and 25 ms steps). With
+	 * 400; 0, the default until the Quadra A/B is done, keeps the 10 and
+	 * 25 ms steps; WIFI_QUIET_RAMP, 150, is the factor to try). With
 	 * BLUESCSI_WIFI_QUIET_RAMP_ANY=1 the hint alone is enough. For an
-	 * A/B without a restart, /etc/bluescsi-wifi-linear-ramp turns it off;
-	 * it is looked at with the hint, every 3 s. */
-	int ramp_pct = setting("BLUESCSI_WIFI_QUIET_RAMP", 0, 400, WIFI_QUIET_RAMP);
-	if (ramp_pct <= 100) ramp_pct = 0;
-	const int ramp_any = setting("BLUESCSI_WIFI_QUIET_RAMP_ANY", 0, 1, 0);
-	int ramp_off = 0, mac_busy = 0, busy_logged = 0;
-	if (quiet_ms && ramp_pct && !pace.old)
+	 * A/B without a restart, /etc/bluescsi-wifi-quiet-ramp overrides
+	 * both (ramp_switch); it is looked at every 3 s. Each time it
+	 * changes, the worker logs its read counts, so the A/B can see how
+	 * many reads each run made and how many of them were ramped. */
+	const int env_pct = setting("BLUESCSI_WIFI_QUIET_RAMP", 0, 400, WIFI_QUIET_RAMP_DEFAULT);
+	const int env_any = setting("BLUESCSI_WIFI_QUIET_RAMP_ANY", 0, 1, 0);
+	int ramp_pct = 0, ramp_any = 0, mac_busy = 0, busy_logged = 0;
+	unsigned long reads = 0, quiet_reads = 0, ramp_reads = 0, busy_changes = 0;
+	if (quiet_ms && !pace.old) ramp_switch(env_pct, env_any, &ramp_pct, &ramp_any);
+	if (quiet_ms && !pace.old && !ramp_pct)
+		fprintf(stderr, "BlueSCSI: %s quiet ramp off (linear climb)\n", iface);
+	else if (quiet_ms && !pace.old)
 		fprintf(stderr, "BlueSCSI: %s quiet ramp x%d.%02d%s\n", iface, ramp_pct / 100, ramp_pct % 100,
 		        ramp_any ? " under the quiet hint" : " under the quiet hint while its Mac is busy");
 	while (!stop) {
@@ -554,13 +596,12 @@ static int serve(const struct adapter *a)
 			if (state.from_firmware && state.saved[0] && !link_up &&
 			    now() >= recall_after && state.state == WIFI_IDLE) recall();
 			int q = quiet_ms && access("/run/desk/quiet", F_OK) == 0;
-			if (ramp_pct && q) {
-				int off = access("/etc/bluescsi-wifi-linear-ramp", F_OK) == 0;
-				if (off != ramp_off)
-					fprintf(stderr, "BlueSCSI: %s quiet ramp %s\n", iface,
-					        off ? "off (/etc/bluescsi-wifi-linear-ramp)" : "on");
-				ramp_off = off;
-			}
+			if (quiet_ms && !pace.old && ramp_switch(env_pct, env_any, &ramp_pct, &ramp_any))
+				fprintf(stderr, "BlueSCSI: %s quiet ramp x%d.%02d%s (" QUIET_RAMP_FILE "); "
+				        "reads %lu, under the hint %lu, ramped %lu, busy changes %lu\n", iface,
+				        ramp_pct / 100, ramp_pct % 100,
+				        !ramp_pct ? " off" : ramp_any ? " any" : " while busy",
+				        reads, quiet_reads, ramp_reads, busy_changes);
 			if (q != quiet) {
 				quiet = q;
 				eased = quiet || input;
@@ -594,13 +635,16 @@ static int serve(const struct adapter *a)
 			}
 			/* Looked at before each read, like the input hint: a
 			 * Mac is busy 0.5 s after its last idle point. */
-			int ramp_on = ramp_pct && quiet && !ramp_off && pace.idle_max > base_idle;
+			int ramp_on = ramp_pct && quiet && pace.idle_max > base_idle;
 			int b = ramp_on && !ramp_any && access("/run/desk/busy", F_OK) == 0;
-			/* The first changes show in the log whether the ramp
-			 * took part in a run; after 40 it stays quiet. */
-			if (b != mac_busy && busy_logged < 40 && ++busy_logged)
-				fprintf(stderr, "BlueSCSI: %s quiet ramp %s (the Mac is %s)\n", iface,
-				        b ? "on" : "paused", b ? "busy" : "idle or the ramp is off");
+			/* The first changes are logged; the counts above, logged
+			 * with each change of the switch, are the record after. */
+			if (b != mac_busy) {
+				busy_changes++;
+				if (busy_logged < 40 && ++busy_logged)
+					fprintf(stderr, "BlueSCSI: %s quiet ramp %s (the Mac is %s)\n", iface,
+					        b ? "on" : "paused", b ? "busy" : "idle or the ramp is off");
+			}
 			mac_busy = b;
 			pace.ramp = ramp_on && (ramp_any || mac_busy) ? ramp_pct : 0;
 		}
@@ -614,6 +658,9 @@ static int serve(const struct adapter *a)
 			int frames, bytes;
 			memset(data, 0, 6);
 			int n = command(8, 0, 0xc0, data, sizeof data);
+			reads++;
+			quiet_reads += quiet;
+			ramp_reads += pace.ramp != 0;
 			int ours = receive_frames(data, n, &frames, &bytes);
 			if (ours < 0) {
 				if (failures < 6 && ++failures == 5)

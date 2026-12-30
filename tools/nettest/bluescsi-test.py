@@ -105,25 +105,34 @@ try:
     d.screen("joined")
     d.note(d.sh("ifconfig bswifi0; cat /tmp/mocklog"))
     check("Receive batch and transmit ARP reply", d.wait_log("/tmp/mocklog", "ARP round trip passed", 10))
-    # The quiet ramp (macbox/bluescsi_poll.h): desk's two hint files made
-    # by hand, one frame sent (a single ARP request), and
-    # bswifi0's reads counted for 5 s after it, with the ramp and with
-    # /etc/bluescsi-wifi-linear-ramp. The mock answers at once, so the
-    # counts are higher than on a board; only their ratio matters.
-    def reads_after_frame():
-        d.sh("sleep 4")  # the worker looks at the hint and the switch every 3 s
+    # The quiet ramp (macbox/bluescsi_poll.h), off by default: desk's two
+    # hint files made by hand, one frame sent (a single ARP request), and
+    # bswifi0's reads counted for 5 s after it, with the A/B switch
+    # /etc/bluescsi-wifi-quiet-ramp at 150, at 0 (linear) and at "200 any"
+    # without the busy file. The mock answers at once, so the counts are
+    # higher than on a board; only their ratio matters.
+    def reads_after_frame(switch):
+        d.sh(f"echo '{switch}' > /etc/bluescsi-wifi-quiet-ramp; sleep 4")  # looked at every 3 s
         before = int(d.sh("cat /run/mock-reads").split()[-1])
         d.sh("arping -c 1 -w 1 -I bswifi0 192.0.2.9 >/dev/null 2>&1; sleep 4")
         return int(d.sh("cat /run/mock-reads").split()[-1]) - before
+    check("Quiet ramp off by default", d.wait_log("/tmp/mocklog", "bswifi0 quiet ramp off", 2))
     d.sh("touch /run/desk/quiet /run/desk/busy")
-    ramped = reads_after_frame()
+    ramped = reads_after_frame("150")
+    check("Switch read, with read counts",
+          d.wait_log("/tmp/mocklog", "quiet ramp x1.50 while busy ./etc/bluescsi-wifi-quiet-ramp.; reads [0-9]", 10))
     check("Quiet ramp on while the Mac is busy", d.wait_log("/tmp/mocklog", "quiet ramp on .the Mac is busy.", 10))
-    d.sh("touch /etc/bluescsi-wifi-linear-ramp")
-    linear = reads_after_frame()
-    check("Linear-ramp switch read", d.wait_log("/tmp/mocklog", "quiet ramp off ./etc/bluescsi-wifi-linear-ramp.", 10))
-    d.note(f"reads of bswifi0 in 5 s after a frame sent, quiet and busy: ramp {ramped}, linear {linear}")
+    linear = reads_after_frame("0")
+    check("Linear switch read", d.wait_log("/tmp/mocklog", "quiet ramp x0.00 off ./etc/bluescsi-wifi-quiet-ramp.", 10))
+    d.sh("rm -f /run/desk/busy")
+    any2 = reads_after_frame("200 any")
+    check("Any switch read", d.wait_log("/tmp/mocklog", "quiet ramp x2.00 any ./etc/bluescsi-wifi-quiet-ramp.", 10))
+    d.sh("rm -f /etc/bluescsi-wifi-quiet-ramp; sleep 4")
+    d.note(d.sh("grep 'quiet ramp' /tmp/mocklog"))
+    d.note(f"reads of bswifi0 in 5 s after a frame sent, quiet: ramp x1.5 busy {ramped}, linear {linear}, x2 any {any2}")
     check(f"Fewer reads with the ramp ({ramped} against {linear})", 0 < ramped < linear * 3 // 4)
-    d.sh("rm -f /etc/bluescsi-wifi-linear-ramp /run/desk/quiet /run/desk/busy")
+    check(f"Fewest with x2 any ({any2})", 0 < any2 <= ramped)
+    d.sh("rm -f /run/desk/quiet")
     d.click(248, 168)
     d.click(513, 349)
     time.sleep(2)
