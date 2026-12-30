@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -85,6 +86,18 @@ static uint32 desk_w, desk_h, desk_stride;
 static uint32 desk_win;
 static pthread_t desk_thread;
 static volatile bool desk_cancel;
+// Wakes the input thread's poll before its interval ends: at exit
+// (DeskVideoExit), and when the Mac stops computing (DeskIdleAgain), so
+// that a long scan interval while it computes delays neither.
+static int desk_wake_pipe[2] = { -1, -1 };
+static void desk_input_wake(void)
+{
+	if (desk_wake_pipe[1] >= 0) {
+		char c = 1;
+		ssize_t r = write(desk_wake_pipe[1], &c, 1);	// full: a wake is already pending
+		(void)r;
+	}
+}
 static bool desk_thread_active;
 static int desk_background;  // written by the input thread, read at SynchIdleTime
 static int desk_input_held;
@@ -990,7 +1003,17 @@ static void *desk_input_func(void *arg)
 	// runs every 100 ms, the background rate. On the Quadra 610 those 35 ms
 	// wakes were about 20 a second more, each two switches, a poll and
 	// clock reads, during Speedometer's CPU test with the window visible.
-	enum { BUSY_SCAN_TICKS = 42 };
+	// The computing scan now runs every computing_ms (500 ms) instead of
+	// 100 ms, under the same rules as the quiet scan: only while the ticks
+	// run (a stalled tick count gets its 100 ms checks for the tick
+	// watchdog) and no longer than CrashQuietMs() allows (restart keys,
+	// error box, hang watchdog). A window the Mac moves without a Window
+	// Manager call follows up to that late; input from desk, the Mac's next
+	// idle point (DeskIdleAgain) and the exit wake the poll at once. The
+	// clipboard reaches desk up to that late while the Mac computes.
+	// MACBOX_SCAN_COMPUTING_MS=100 or /etc/macbox/no-computing-scan keeps
+	// 100 ms (range 100-5000).
+	enum { BUSY_SCAN_TICKS = 42, COMPUTING_SCAN_MS = 500 };
 	extern int CrashQuietMs(int max_ms);
 	const char *qs = getenv("MACBOX_QUIET_SCAN");
 	const bool quiet_scan = !shapes && (!qs || strcmp(qs, "0")) &&
@@ -1004,7 +1027,19 @@ static void *desk_input_func(void *arg)
 		quiet_long_ms = QUIET_SCAN_MS;
 	if (quiet_long_ms > 5000)
 		quiet_long_ms = 5000;
+	int computing_ms = COMPUTING_SCAN_MS;
+	if (const char *cs = getenv("MACBOX_SCAN_COMPUTING_MS"))
+		computing_ms = atoi(cs);
+	if (access("/etc/macbox/no-computing-scan", F_OK) == 0)
+		computing_ms = 100;
+	if (computing_ms < 100)
+		computing_ms = 100;
+	if (computing_ms > 5000)
+		computing_ms = 5000;
+	if (shapes)
+		printf("macbox: window shape scan every %d ms while the Mac computes\n", computing_ms);
 	uint32 last_msg = macbox_tick_count(), last_pass = last_msg;
+	uint32 computing_waits = 0, early_wakes = 0;	// (reported at the end)
 	while (!desk_cancel) {
 		// During a motion burst, give ADB the next position without walking
 		// every Mac window or taking the clipboard lock on every sample.
@@ -1023,7 +1058,7 @@ static void *desk_input_func(void *arg)
 			    send(desk_fd, &clip[0], clip.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
 				printf("macbox: clipboard: could not send it to the desktop: %s\n", strerror(errno));
 		}
-		struct pollfd pf = { desk_fd, POLLIN, 0 };
+		struct pollfd pf[2] = { { desk_fd, POLLIN, 0 }, { desk_wake_pipe[0], POLLIN, 0 } };
 		// A focus or input event wakes poll immediately. Only the passive
 		// shape scan runs less often while the Mac is behind other windows.
 		// The socket always triggers an immediate wake. Passive window
@@ -1036,9 +1071,22 @@ static void *desk_input_func(void *arg)
 			if (quiet_long_ms > QUIET_SCAN_MS && now - last_msg >= QUIET_LONG_TICKS)
 				interval = CrashQuietMs(quiet_long_ms);
 		}
-		if (poll(&pf, 1, interval) <= 0) {
+		if (computing && interval == 100 && ticking && computing_ms > 100) {
+			interval = CrashQuietMs(computing_ms);
+			computing_waits++;
+		}
+		if (poll(pf, pf[1].fd >= 0 ? 2 : 1, interval) <= 0) {
 			moves = 0;
 			continue;
+		}
+		if (pf[1].revents) {
+			char drain[16];
+			early_wakes++;
+			while (read(desk_wake_pipe[0], drain, sizeof drain) > 0) {}
+			if (!(pf[0].revents)) {
+				moves = 0;
+				continue;
+			}
 		}
 		unsigned consecutive = moves;
 		int n = desk_recv_input(msg, sizeof msg);
@@ -1180,6 +1228,9 @@ dispatch:
 		    ev.kind != DESK_EV_MOUSE_UP && ev.kind != DESK_EV_KEY)
 			MacboxWakeOnInput();
 	}
+	if (shapes)
+		printf("macbox: window shape scan: %u long waits while the Mac computed, %u early wakes\n",
+		       computing_waits, early_wakes);
 	return NULL;
 }
 
@@ -1412,6 +1463,8 @@ bool DeskVideoInit(bool classic)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 128 * 1024);
+	if (desk_wake_pipe[0] < 0 && pipe2(desk_wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0)
+		desk_wake_pipe[0] = desk_wake_pipe[1] = -1;
 	desk_thread_active = pthread_create(&desk_thread, &attr, desk_input_func, NULL) == 0;
 	pthread_attr_destroy(&attr);
 	return true;
@@ -1707,9 +1760,12 @@ void DeskIdleAgain(void)
 	if (!__atomic_load_n(&desk_busy_sent, __ATOMIC_RELAXED))
 		return;
 	pthread_mutex_lock(&desk_busy_lock);
+	const bool was = desk_busy_sent;
 	if (desk_busy_sent && desk_fd >= 0)
 		desk_busy_send(0);
 	pthread_mutex_unlock(&desk_busy_lock);
+	if (was && __atomic_load_n(&shapes_on, __ATOMIC_ACQUIRE))
+		desk_input_wake();	// back to the 35 ms scan now, not after the computing interval
 }
 
 /*
@@ -1757,6 +1813,7 @@ void DeskVideoExit(void)
 {
 	if (desk_thread_active) {
 		desk_cancel = true;
+		desk_input_wake();
 		pthread_join(desk_thread, NULL);
 		desk_thread_active = false;
 	}
