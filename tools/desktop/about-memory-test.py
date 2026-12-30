@@ -179,14 +179,20 @@ def about(name):
     return img, ((SW - ABOUT_W) // 2, 20 + 20 + 40)
 
 def blue_rows(img, x0, y0):
-    """rows of the About window whose bar has a fill (bar from x 163)"""
+    """the About window's bars that have a fill: (top, bottom) of each run
+    of rows with the bar colour near the bars' left end"""
     w, h, px = img
-    rows = []
-    for y in range(y0 + 92, y0 + ABOUT_H - 8, 1):
-        i = (y * w + x0 + 165) * 3
-        r, g, b = px[i], px[i + 1], px[i + 2]
-        if b > 150 and r < 150: rows.append(y - y0)
-    return rows
+    hit = []
+    for y in range(y0 + 86, y0 + ABOUT_H - 8):
+        for x in range(x0 + 158, x0 + 176):
+            i = (y * w + x) * 3
+            if px[i + 2] > 150 and px[i] < 150 and px[i + 1] < 150:
+                hit.append(y - y0); break
+    runs = []
+    for y in hit:
+        if runs and y == runs[-1][1] + 1: runs[-1][1] = y
+        else: runs.append([y, y])
+    return [tuple(r) for r in runs]
 
 def mac_mem():
     return sh("for p in $(ps -o pid,comm | awk '$2 == \"macbox\" { print $1 }'); do "
@@ -209,7 +215,7 @@ try:
     img, (ax, ay) = about("01-about-early")
     note("== macbox before the Bluebox window: " + mac_mem())
     note("Bluebox window already open" if not early else "Bluebox not connected yet: its row should say Starting")
-    step("About opens (early): the Desktop row has a bar", bool(blue_rows(img, ax, ay)), str(sorted(set(blue_rows(img, ax, ay)))))
+    step("About opens (early): the Desktop row has a bar", bool(blue_rows(img, ax, ay)), str(blue_rows(img, ax, ay)))
 
     ok = wait_for(lambda: "Bluebox" in mac_windows(), 600, 5)
     step("the Bluebox opens a window", ok, str(mac_windows().get("Bluebox")))
@@ -219,10 +225,29 @@ try:
     note("== macbox with the Bluebox window: " + mem)
     rows = blue_rows(img, ax, ay)
     # Desktop's bar, then the Bluebox's 16 pixels lower
-    step("About shows a bar for the Desktop and one for the Bluebox", len({r // 4 for r in rows}) >= 2, str(sorted(set(rows))))
-    time.sleep(120)
-    img, (ax, ay) = about("03-about-bluebox-later")
-    note("== macbox later: " + mac_mem())
+    step("About shows a bar for the Desktop and one for the Bluebox", len(rows) >= 2, str(rows))
+    # the Bluebox crashes (its Mac process killed): macbox-supervise starts
+    # it again, and until it connects About lists it as starting. On QEMU
+    # that takes a second or two, so the new macbox and the next few pids
+    # (its namespace's init and the Mac) are stopped as soon as the
+    # supervisor writes the new pid, About is shown, and they go on.
+    pids = sh("ps -o pid,comm | awk '$2 == \"macbox\" { print $1 }'").split()
+    note("== killing the Bluebox's Mac process " + (pids[-1] if pids else "?"))
+    out = sh("OLD=$(cat /run/macbox/macbox.pid); kill -KILL " + (pids[-1] if pids else "0") + "; "
+             "while P=$(cat /run/macbox/macbox.pid 2>/dev/null); [ -z \"$P\" ] || [ \"$P\" = \"$OLD\" ]; do :; done; "
+             "for q in $(seq $P $((P + 8))); do kill -STOP $q 2>/dev/null; done; echo stopped $P", 120)
+    note("== " + out.strip())
+    time.sleep(5)
+    img, (ax, ay) = about("03-about-bluebox-starting")
+    note("== macbox while stopped: " + mac_mem().replace("\n", " | "))
+    rows = blue_rows(img, ax, ay)
+    step("About lists the Bluebox while it starts (Desktop, Bluebox, Finder bars)", len(rows) >= 3, str(rows))
+    sh("P=$(cat /run/macbox/macbox.pid); for q in $(seq $P $((P + 8))); do kill -CONT $q 2>/dev/null; done")
+    ok = wait_for(lambda: len(re.findall(r'Mac window \d+ "Bluebox"', desk_log())) >= 2, 600, 5)
+    step("the Bluebox comes back after the crash", ok)
+    time.sleep(30)
+    img, (ax, ay) = about("04-about-bluebox-back")
+    note("== macbox after the restart: " + mac_mem())
     note(sh("tail -n 30 /run/desk/desk.log"))
     rc = 0 if all(ok for _, ok in results) else 1
 finally:

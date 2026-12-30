@@ -3346,6 +3346,28 @@ static void about_proc_mem(pid_t pid, AboutRow *r)
 	}
 }
 
+/* A Mac's RAM in MB from macbox's command line: --ramsize, else the
+ * "ramsize" of its --config file (about_mem.h); 0 unknown. */
+static int mac_ram_mb(const char *cmd, int len)
+{
+	int mb = about_ramsize_mb(cmd, len);
+	const char *conf = mb ? NULL : about_cmdline_value(cmd, len, "--config");
+	if (conf && about_config_ok(conf)) {
+		char text[4096];
+		int fd = open(conf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		struct stat st;
+		if (fd >= 0) {
+			ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid ? read(fd, text, sizeof text - 1) : -1;
+			close(fd);
+			if (n >= 0) {
+				text[n] = 0;
+				mb = about_prefs_ramsize_mb(text);
+			}
+		}
+	}
+	return mb;
+}
+
 /* The client runs the Bluebox: its Mac window has no close box (as
  * CMD_MACOS finds it; macbox-run's Macs have one). */
 static int client_is_bluebox(const Client *c)
@@ -3382,7 +3404,7 @@ static int bluebox_starting(AboutRow *r)
 	snprintf(r->name, sizeof r->name, "Bluebox");
 	r->mac = ABOUT_BLUEBOX;
 	r->starting = 1;
-	r->mac_mb = about_ramsize_mb(buf, len);
+	r->mac_mb = mac_ram_mb(buf, len);
 	pid_t mac = outer;
 	for (int depth = 0; depth < 2; depth++) {
 		pid_t child = 0;
@@ -3447,7 +3469,7 @@ static void about_draw(void)
 			if (!c->ram_mb) {
 				char cmd[2048];
 				int len = read_proc(c->pid, "cmdline", cmd, sizeof cmd);
-				c->ram_mb = len > 0 ? about_ramsize_mb(cmd, len) : 0;
+				c->ram_mb = len > 0 ? mac_ram_mb(cmd, len) : 0;
 				if (!c->ram_mb)
 					c->ram_mb = -1;
 			}

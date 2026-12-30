@@ -34,10 +34,24 @@ typedef struct {
  * -1 when it is missing. */
 long about_status_kb(const char *status, const char *key);
 
-/* The Mac's RAM in MB from macbox's command line (/proc/PID/cmdline: LEN
- * bytes of NUL-separated arguments), as macbox reads --ramsize (over 1000
- * is bytes). 0 when it has none. */
+/* The value of the last "OPT VALUE" or "OPT=VALUE" in a command line
+ * (/proc/PID/cmdline: LEN bytes of NUL-separated arguments), NULL when
+ * there is none or the line is cut off inside it. */
+const char *about_cmdline_value(const char *cmdline, size_t len, const char *opt);
+
+/* The Mac's RAM in MB from macbox's command line, as macbox reads
+ * --ramsize (over 1000 is bytes). 0 when it has none. */
 int about_ramsize_mb(const char *cmdline, size_t len);
+
+/* Without --ramsize macbox takes "ramsize" from its --config file
+ * (macbox-start passes none when the prefs' size fits): the MB in the
+ * text of that file, macbox's default 8 MB when it has none. */
+int about_prefs_ramsize_mb(const char *prefs);
+
+/* Whether desk (root) reads the --config file named on a Mac's command
+ * line: only one under /etc/macbox/ (root's), without "/." or "//". The
+ * Mac's process can rewrite its own arguments. */
+int about_config_ok(const char *path);
 
 /* The parent pid in the text of /proc/PID/stat, 0 when it cannot be read. */
 pid_t about_stat_ppid(const char *stat);

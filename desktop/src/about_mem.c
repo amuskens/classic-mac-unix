@@ -29,22 +29,57 @@ static int mb_of(const char *v)
 	return x > 0 && x <= 1024 ? (int)x : 0;
 }
 
-int about_ramsize_mb(const char *cmdline, size_t len)
+const char *about_cmdline_value(const char *cmdline, size_t len, const char *opt)
 {
-	int mb = 0;
-	const char *end = cmdline + len, *p = cmdline;
+	const char *val = NULL, *end = cmdline + len, *p = cmdline;
+	size_t ol = strlen(opt);
 	while (p < end) {
 		const char *arg = p;
 		size_t l = strnlen(arg, end - arg);
 		p = arg + l + 1;
 		if (p > end)
 			break;	/* not NUL-terminated: the last argument is cut */
-		if (!strcmp(arg, "--ramsize") && p < end && strnlen(p, end - p) < (size_t)(end - p))
-			mb = mb_of(p);
-		else if (!strncmp(arg, "--ramsize=", 10))
-			mb = mb_of(arg + 10);
+		if (!strcmp(arg, opt) && p < end && strnlen(p, end - p) < (size_t)(end - p))
+			val = p;
+		else if (!strncmp(arg, opt, ol) && arg[ol] == '=')
+			val = arg + ol + 1;
 	}
-	return mb;
+	return val;
+}
+
+int about_ramsize_mb(const char *cmdline, size_t len)
+{
+	const char *v = about_cmdline_value(cmdline, len, "--ramsize");
+	return v ? mb_of(v) : 0;
+}
+
+int about_prefs_ramsize_mb(const char *prefs)
+{
+	for (const char *p = prefs; p && *p; ) {
+		if (!strncmp(p, "ramsize", 7) && (p[7] == ' ' || p[7] == '\t')) {
+			char v[24];
+			size_t k = 0;
+			p += 7;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			while (k < sizeof v - 1 && p[k] >= '0' && p[k] <= '9') {
+				v[k] = p[k];
+				k++;
+			}
+			v[k] = 0;
+			return mb_of(v);
+		}
+		p = strchr(p, '\n');
+		if (p)
+			p++;
+	}
+	return 8;	/* macbox's default (prefs_items.cpp) */
+}
+
+int about_config_ok(const char *path)
+{
+	return !strncmp(path, "/etc/macbox/", 12) && !strstr(path, "/.") && !strstr(path, "//") &&
+	       strlen(path) < 256;
 }
 
 pid_t about_stat_ppid(const char *stat)

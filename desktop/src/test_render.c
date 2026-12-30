@@ -2842,6 +2842,21 @@ static void test_about_memory(const char *dir)
 	CHECK(about_ramsize_mb(c4, sizeof c4 - 1) == 0, "--ramsize without a value is unknown");
 	CHECK(about_ramsize_mb(c5, sizeof c5 - 1) == 0, "a cut-off last argument is not read");
 	CHECK(about_ramsize_mb(c6, sizeof c6 - 1) == 2, "the last --ramsize wins, as in macbox");
+	/* macbox-start passes no --ramsize when the prefs' size fits: the
+	 * --config file's "ramsize" (bytes or MB), else macbox's 8 MB */
+	static const char c7[] = "/usr/bin/macbox\0--config\0/etc/macbox/prefs\0--user\0mac\0";
+	const char *conf = about_cmdline_value(c7, sizeof c7 - 1, "--config");
+	CHECK(conf && !strcmp(conf, "/etc/macbox/prefs") && about_ramsize_mb(c7, sizeof c7 - 1) == 0,
+	      "--config found, no --ramsize");
+	CHECK(about_prefs_ramsize_mb("rom /etc/macbox/ROM\n# ramsize 2\nramsize 32\nramsize 4\n") == 32,
+	      "the first ramsize line of the prefs, comments skipped");
+	CHECK(about_prefs_ramsize_mb("ramsize\t16777216\n") == 16, "ramsize in bytes in the prefs");
+	CHECK(about_prefs_ramsize_mb("rom ROM\nramsizex 4\n") == 8, "no ramsize: macbox's default 8 MB");
+	CHECK(about_config_ok("/etc/macbox/prefs") && about_config_ok("/etc/macbox/instances/second"),
+	      "macbox's own config files are read");
+	CHECK(!about_config_ok("/etc/shadow") && !about_config_ok("/etc/macbox/../shadow") &&
+	      !about_config_ok("/etc/macbox/./x") && !about_config_ok("/home/mac/prefs") &&
+	      !about_config_ok("/etc/macboxes/prefs"), "no file outside /etc/macbox is read for a Mac");
 	CHECK(about_is_macbox(c1, sizeof c1 - 1) && about_is_macbox(c2, sizeof c2 - 1),
 	      "macbox's command line is recognised");
 	static const char sh[] = "/bin/sh\0/usr/sbin/macbox-supervise\0";
