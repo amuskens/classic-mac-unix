@@ -4,6 +4,9 @@
 # trial failed. On any other slot: point PRAM back at the committed slot and
 # restart into it after the deadline unless "copland-update commit" runs.
 # Quick and silent on a Mac with one disk; never stops the boot.
+# An in-place system refresh can install these tools without provisioning
+# update slots. Leave that machine's PRAM and startup disk alone.
+[ -s /etc/copland-update/keys ] || exit 0
 [ -x /usr/sbin/copland-update ] && [ -x /usr/sbin/copland-slot ] || exit 0
 [ -e /dev/nvram ] || exit 0
 /usr/sbin/copland-update boot 2>&1 | sed 's/^/  /'
