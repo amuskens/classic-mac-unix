@@ -22,8 +22,11 @@ Actions, run in order:
 Example:  rfb.py SOCK click 320 200 wait 1 key cmd-r wait 2 shot r.png
 
 Asking for a frame makes desk copy the screen, so take no shot while a
-timed test runs. The pointer is left where the last action put it.
+timed test runs. RFB_BPP=8 requests RGB332 colour, using one quarter of
+the default transfer size while preserving black/white score glyphs.
+The pointer is left where the last action put it.
 """
+import os
 import socket
 import struct
 import sys
@@ -54,9 +57,14 @@ class RFB:
         self.s.sendall(b"\x01")  # shared
         self.w, self.h, _bits, size = struct.unpack(">HHB15xI", self.read(24))
         self.read(size)
-        # 32-bit true colour, little-endian BGRX
-        self.s.sendall(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1,
-                                   255, 255, 255, 16, 8, 0))
+        # RGB332 cuts a screen transfer by four on the real Mac's slow
+        # network. Black/white glyphs remain exact; colour is quantised.
+        self.bpp = int(os.environ.get("RFB_BPP", "32"))
+        if self.bpp not in (8, 32):
+            raise ValueError("RFB_BPP must be 8 or 32")
+        fmt = (8, 8, 0, 1, 7, 7, 3, 5, 2, 0) if self.bpp == 8 else (
+            32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+        self.s.sendall(struct.pack(">B3xBBBBHHHBBB3x", 0, *fmt))
         self.x = self.y = 0
 
     def read(self, n):
@@ -68,7 +76,8 @@ class RFB:
     def shot(self, path):
         w, h = self.w, self.h
         self.s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
-        buf = bytearray(w * h * 4)
+        size = self.bpp // 8
+        buf = bytearray(w * h * size)
         while True:
             msg = self.read(1)[0]
             if msg == 0:
@@ -84,17 +93,24 @@ class RFB:
         for _ in range(struct.unpack(">H", self.read(2))[0]):
             x, y, rw, rh, enc = struct.unpack(">HHHHi", self.read(12))
             assert enc == 0, f"encoding {enc}"
-            data = self.read(rw * rh * 4)
+            data = self.read(rw * rh * size)
             for r in range(rh):
-                o = ((y + r) * w + x) * 4
-                buf[o:o + rw * 4] = data[r * rw * 4:(r + 1) * rw * 4]
+                o = ((y + r) * w + x) * size
+                buf[o:o + rw * size] = data[r * rw * size:(r + 1) * rw * size]
         rows = bytearray()
         for r in range(h):
-            row = buf[r * w * 4:(r + 1) * w * 4]
+            row = buf[r * w * size:(r + 1) * w * size]
             line = bytearray(w * 3)
-            line[0::3] = row[2::4]
-            line[1::3] = row[1::4]
-            line[2::3] = row[0::4]
+            if self.bpp == 8:
+                for x, pixel in enumerate(row):
+                    line[x * 3:x * 3 + 3] = bytes((
+                        (pixel >> 5) * 255 // 7,
+                        ((pixel >> 2) & 7) * 255 // 7,
+                        (pixel & 3) * 255 // 3))
+            else:
+                line[0::3] = row[2::4]
+                line[1::3] = row[1::4]
+                line[2::3] = row[0::4]
             rows += b"\x00" + line
         def chunk(t, d):
             c = t + d
