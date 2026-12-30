@@ -23,7 +23,9 @@
 #               so 5 = 50 ms) between two reads (default 5)
 #     -o LOG    the report (default /var/tmp/wifi-stop/wifi-stop.log). It
 #               ends with "@@ END". Not in a tmpfs (docs/known-issues.md).
-#     -M PID    the macbox process (default: the only one, by pidof). Its
+#     -M PID    the macbox process (default: the only one, by pgrep -x:
+#               as root BusyBox pidof also matches macbox-ns and
+#               macbox-init, which are the same executable). Its
 #               main thread runs the Mac.
 #     -F        stay in the foreground (tests)
 #
@@ -210,7 +212,7 @@ WIFI=$(pidof $WORKER)
 if [ -n "$MACPID" ]; then
 	MAC=$MACPID
 else
-	MAC=$(pidof macbox)
+	MAC=$(pgrep -x macbox)
 fi
 set -- $MAC
 [ $# = 1 ] || { say "ABORT: need one macbox, found ${MAC:-none}; give -M"; exit 3; }
@@ -273,8 +275,13 @@ sync
 renice -n -10 -p $$ >/dev/null 2>&1 || say "WARNING: renice failed"
 
 # ------------------------------------------------- wait for the Mac
+# The baseline is read here, not at the start: the setup above (the
+# sync above all) can block for seconds while the Mac thread runs, and
+# a baseline from before it made the first read take that CPU time for
+# Return (run 1 on the Quadra fired 4.2 s after the start, before Return).
+utime || { say "ABORT: macbox $MAC has gone"; exit 3; }
 DEADLINE=$((UPC0 + WAIT * 100))
-prev=$UT0
+prev=$UT
 polls=0
 started=
 while :; do

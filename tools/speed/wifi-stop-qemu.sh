@@ -133,7 +133,7 @@ esac
 exit 0
 EOF
 chmod 755 "$H/abbin/ssh"
-ab() { o=$1; shift; FAKE_SSH_DIR=$H/abrec FAKE_TREE=$R PATH=$H/abbin:$PATH D=$H O=$o PRE_P=1 sh "$R/tools/speed/wifi-ab.sh" "$@"; }
+ab() { o=$1; shift; FAKE_SSH_DIR=$H/abrec FAKE_TREE=$R PATH=$H/abbin:$PATH D=$H O=$o PRE_P=1 SETTLE=0 sh "$R/tools/speed/wifi-ab.sh" "$@"; }
 ab "$H/ab1" S N P B >"$H/ab1.out" 2>&1
 abrc=$?
 sc=$(cut -d' ' -f2- "$H/ab1/scores.txt" | tr '\n' '|')
@@ -156,7 +156,7 @@ echo '# changed' >>"$R/tools/speed/wifi-stop.sh"
 FAKE_TREE=$H/keep-tree
 mkdir -p "$H/keep-tree/tools/speed"
 cp "$H/ws.keep" "$H/keep-tree/tools/speed/wifi-stop.sh"
-FAKE_SSH_DIR=$H/abrec FAKE_TREE=$H/keep-tree PATH=$H/abbin:$PATH D=$H O=$H/ab3 sh "$R/tools/speed/wifi-ab.sh" S >"$H/ab3.out" 2>&1
+FAKE_SSH_DIR=$H/abrec FAKE_TREE=$H/keep-tree PATH=$H/abbin:$PATH D=$H O=$H/ab3 SETTLE=0 sh "$R/tools/speed/wifi-ab.sh" S >"$H/ab3.out" 2>&1
 abrc=$?
 cp "$H/ws.keep" "$R/tools/speed/wifi-stop.sh"
 if [ $abrc != 0 ] && grep -q 'copy it first' "$H/ab3.out" && [ ! -e "$H/ab3/scores.txt" ]; then
