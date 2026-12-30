@@ -29,6 +29,7 @@ Public License for more details.
 | `third_party/monocypher/` (Monocypher 4.0.2: Ed25519 for the update repository, docs/update-repo.md) | 2-clause BSD or CC0 1.0, at the user's choice; both compatible with the GPL version 2 | Loup Vaillant, Michael Savage, Fabio Scotoni and the Monocypher authors |
 | `desktop/src/finder_font_data.h` (derived from Liberation Sans) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/finder-sans.txt` |
 | `desktop/src/web_font_data.h` (Expedition Serif, Mono and Sans, derived from Liberation Serif, Mono and Sans 2.1.5) | SIL Open Font License 1.1 | see `rootfs/usr/share/licenses/web-fonts.txt` |
+| `tools/qemu-*/` QEMU TCG plugins (`m68kcount.c`, `wakepath.c`, `pchits.c`, `m68kwake.c`) | GPL version 2 or later. They are our own code; they include QEMU's plugin API header `qemu-plugin.h` (GPL version 2 or later, the QEMU authors) from the local QEMU install at build time, and no copy of it is in this repository | Anders Muskens |
 | `docs/branding/` (the Copland OS name, emblem, wordmark and desktop pictures) | not under the GPL: see [TRADEMARKS.md](TRADEMARKS.md) | Anders Muskens |
 
 Because MacBox contains GPL version 2-only material, MacBox as built is
