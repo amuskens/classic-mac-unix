@@ -51,6 +51,9 @@ check "swap on without making it again" 'grep -q "swap: 16 MB ($f)" /tmp/out && 
 check "same file" '[ "$(stat -c %i $f)" = "$ino" ]'
 : > $f.new; run
 check "a stale swapfile.new beside a good file is removed" '[ ! -e $f.new ]'
+chmod 0644 $f; rm -f /tmp/*.log; run
+check "a finished file of another mode: 0600 again, swap on" '[ "$(stat -c %a $f)" = 600 ] && [ "$(cat /tmp/swapon.log)" = "$f" ]'
+check "same file after the mode fix" '[ "$(stat -c %i $f)" = "$ino" ]'
 
 echo "== 3. a boot stopped after 5.5 MB and 1000 bytes"
 reset; ff $f.new 5768168; run

@@ -2,7 +2,8 @@
 # Probe in the background. No generic SCSI devices are needed for Ethernet.
 [ -x /usr/bin/bluescsi-wifi ] && [ -d /sys/class/scsi_generic ] || exit 0
 set --
-if grep -qw nodhcp /proc/cmdline; then set -- --no-dhcp; fi
+. /usr/share/copland/cmdline.sh
+if cmdline_word nodhcp; then set -- --no-dhcp; fi
 # On the IIcx an idle adapter is read at most once a second, not every
 # 250 ms: each read is a SCSI command that the 16 MHz 68030 drives itself
 # on the NCR 5380 (docs/networking.md, "Idle polling"). The first packet
