@@ -166,9 +166,60 @@ declined, because virtual tracing is not implemented. The M bit is stored but ha
 no effect: there is a single virtual supervisor stack, and Mac OS never sets M.
 
 Declined, so still SIGILL for the macbox: `STOP`, `RESET`, `MOVEC` other than
-a CACR write (section 2.7), `FSAVE`/`FRESTORE`, `PFLUSH`/`PMOVE`, the
-full-format index EA, and RTE of formats $1/$3/$4/$7/$9/$A/$B. On the System
-7.5.3 desktop that is a handful per second (`declined` in the macbox sampler).
+a CACR write (section 2.7), `FSAVE`/`FRESTORE` other than the two forms below,
+`PFLUSH`/`PMOVE`, the full-format index EA, and RTE of formats
+$1/$3/$4/$7/$9/$A/$B. On the System 7.5.3 desktop that is a handful per second
+(`declined` in the macbox sampler).
+
+**`FSAVE -(A7)` and `FRESTORE (A7)+` (`M68K_MACOS_F_FPUIDLE`, 0x80, patch
+0238).** The ROM saves and restores the FPU around interrupt and task code
+with these two. With the flag, the kernel does what macbox's SIGILL handler
+does for them, on both the assembly and the C path: `FSAVE -(A7)` pushes the
+68040 idle frame `$41000000`, and `FRESTORE (A7)+` pops an idle or a null
+(`$00000000`) frame. The real FPU is not touched (its state is the process's
+own, and Linux saves it at each switch). Any other frame, a guest stack that
+cannot be read or written, or virtual user mode is declined as before (SIGILL,
+or the virtual privilege violation). Both count in `n_priv`. Only the
+privilege violation vector is handled: on a 68LC040, or a 68020/030 without a
+coprocessor, `FSAVE` is an F-line trap and the flag does nothing. macbox asks
+for the flag unless `MACBOX_KFPU=0` (kernel command line, or
+`/run/macbox-switches` for `macbox-local` and `macbox-app`, as `MACBOX_KFLUSH`
+in [quadra-mmu.md](quadra-mmu.md)), and on a kernel without 0238 (`EINVAL`)
+it retries each `ENABLE` once without it, so that another flag's refusal
+(`F_KFLUSH` on a 68030) does not drop it too.
+
+To check on a real Mac that these traps come through vector 8 (privilege
+violation) and not line F. The Quadra 610 was sold with a 68040 or a 68LC040,
+and on a 68LC040 FSAVE is an F-line trap that this flag cannot see. The
+`si_code` alone does not tell the two apart: the math emulator
+(`fpemu_unimplemented()` in `traps.c`) reports an F-line FSAVE it cannot
+emulate as `ILL_PRVOPC` too.
+
+1. `grep FPU /proc/cpuinfo` must say `68040`. `none(soft float)` means a
+   68LC040: the flag does nothing there.
+2. Line F leaves a trace: the emulator logs `macbox[PID]: F-line f327 at ...
+   not emulated, SIGILL` (rate-limited) in `dmesg`. A privilege violation
+   logs nothing.
+3. `personality_test` (as root) prints `(FSAVE: si_code 5, FPU present)` (5 is `ILL_PRVOPC`) and
+   passes the F_FPUIDLE checks. Without an FPU it prints `FPU none` and skips
+   them.
+4. On the running desktop, A/B `MACBOX_KFPU=0` against the default with the
+   SIGUSR2 sampler: with the flag, the SIGILL count (`traps total`) should fall
+   by about the FSAVE/FRESTORE rate and `priv` should rise by as much. A
+   `MACBOX_PROFILE=1` run (SIGILL path, so the flag is off) lists the
+   `f327`/`f35f` sites and counts in `/var/log/macbox.prof.N` (or
+   `macbox.prof.N` in the user's home with `--user`).
+
+What QEMU shows (q800, December 2026): a user-mode FSAVE is a privilege
+violation there too (`si_code` 5), and `personality_test` passes on both
+paths, on the quadra and the portable kernel. But System 7.5.3 in QEMU runs
+just one FSAVE and one FRESTORE on the way to the Finder (System code at
+`$24AB0`/`$24AA0`, from a `MACBOX_PROFILE=1` run) and none at idle, so with
+the flag the run declines 4 traps instead of 6 and nothing more. QEMU cannot
+show the gain, and its FPU (which always saves an idle frame) says nothing
+about the frames a real 68040 would save; only the kernel's own `$41000000`
+is ever pushed here. The rate and the gain have to be measured on the
+Quadra.
 
 ### 2.6 Virtual interrupts
 
@@ -666,7 +717,16 @@ plan below, plus:
   next instruction; host system calls keep working; `TRAP #5` goes to `vbr[37]`;
   `n_trap` counts; `vbr[32] = 0` gives SIGILL and still no system call; `TRAPS
   0,0` makes `TRAP #0` a system call again; `TRAP #5` outside a range is SIGILL;
-- fallbacks: unreadable vector table and an odd handler address give SIGILL.
+- fallbacks: unreadable vector table and an odd handler address give SIGILL;
+- `FSAVE -(SP)`/`FRESTORE (SP)+` (`F_FPUIDLE`, patch 0238): SIGILL with
+  `ILL_PRVOPC` and A7 kept without the flag; with it, the idle frame pushed and
+  idle or null frames popped with no signal, a `$1F180000` frame declined,
+  1000 pairs; `[mfs1]`/`[mfs2]` with the guest stack read-only, unreadable or
+  cut by a page end, declined with A7 kept; `[mfs3]` with the vcpu block's vbr,
+  alt_sp and counters on an unreadable page, as `[mf11]`: handled with no
+  signal by the assembly path (which needs only the flags and the SR word) and
+  SIGILL on the C path (which reads vbr for every trap), so a `.Lmac_fsave` or
+  `.Lmac_frestore` that declined everything to C would fail the asm run.
 
 Not done from the original plan: the munmap/mprotect fault injection on the
 vcpu block, ptrace/gdb `stepi` over an A-line, two parallel instances, the
