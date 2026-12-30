@@ -42,10 +42,6 @@ enum { B_NONE, B_COMPUTER, B_NETWORK, B_DISK, B_SCSI, B_CD, B_FLOPPY, B_SERVER }
 static const char everything[] = "Everything";
 /* Finder-only dialogs, never sent on the wire. */
 enum { D_CONFLICT = 1000, D_INSTALL };	/* D_INSTALL: where an installer installs */
-/* The installer dialog's default (Return): 1 the Bluebox where this Mac
- * prefers it (bluebox_pref.h: a 68030 with over 24 MB), else 2 its own
- * MacBox. The default button is the rightmost. */
-static int install_default = 2;
 static void network_show(int cmd);
 #define WINDOWS 8
 typedef struct {
@@ -69,6 +65,10 @@ typedef struct {
 	Item *items;
 	int count, capacity, mode, scroll, hidden, trash_index;
 	int dialog, replace, box_info, volume, bar, mounts_dirty, sidecars;
+	/* D_INSTALL's default (Return), the rightmost button: 1 the Bluebox
+	 * where this Mac prefers it (bluebox_pref.h: a 68030 with over 24 MB),
+	 * else 2 its own MacBox */
+	int install_default;
 	int new_mode, new_hidden, new_bar;
 	/* Ignore the icon positions an HFS volume's Finder stored. */
 	int free_layout, new_free_layout;
@@ -1336,8 +1336,8 @@ static void draw_region(View *v, Rect dirty)
 		} else if (v->dialog == D_INSTALL) {
 			static const char *const where[] = {"", "Bluebox", "Own MacBox"};
 			gfx_button(s, rect_make(x + 15, y + 90, 74, 22), "Cancel", 0);
-			gfx_button(s, rect_make(x + 144, y + 90, 92, 22), where[3 - install_default], 0);
-			gfx_button(s, rect_make(x + 246, y + 90, 92, 22), where[install_default], BUTTON_DEFAULT);
+			gfx_button(s, rect_make(x + 144, y + 90, 92, 22), where[3 - v->install_default], 0);
+			gfx_button(s, rect_make(x + 246, y + 90, 92, 22), where[v->install_default], BUTTON_DEFAULT);
 		} else {
 			if (dialog_edits(v->dialog))
 				draw_input(v);
@@ -1957,10 +1957,10 @@ static void open_item(View *v, Item *i)
 				/* Ask where it installs: its own MacBox or the Bluebox.
 				 * A Mac with no Bluebox (12 MB or less) is not asked. */
 				v->dialog = D_INSTALL;
-				install_default = pref == BLUEBOX_PREFERRED ? 1 : 2;
+				v->install_default = pref == BLUEBOX_PREFERRED ? 1 : 2;
 				snprintf(v->input, sizeof v->input, "%s", p);
 				char label[256];
-				snprintf(v->prompt, sizeof v->prompt, install_default == 1 ?
+				snprintf(v->prompt, sizeof v->prompt, v->install_default == 1 ?
 				         "Install \"%.60s\" in:\n"
 				         "Bluebox, faster on this Mac: onto its disk. Its\n"
 				         "extensions load for every app; it may restart.\n"
@@ -2215,7 +2215,7 @@ static void confirm_dialog(View *v)
 {
 	int cmd = v->dialog;
 	if (cmd == D_INSTALL) {
-		install_in(v, install_default);
+		install_in(v, v->install_default);
 		return;
 	}
 	v->dialog = 0;
@@ -3294,8 +3294,8 @@ static void mouse(View *v, struct desk_event e, Rect *dirty)
 		}
 		if (y >= 90 && y < 112 && v->dialog == D_INSTALL) {
 			if (x >= 15 && x < 89) v->dialog = 0;
-			else if (x >= 144 && x < 236) install_in(v, 3 - install_default);
-			else if (x >= 246 && x < 338) install_in(v, install_default);
+			else if (x >= 144 && x < 236) install_in(v, 3 - v->install_default);
+			else if (x >= 246 && x < 338) install_in(v, v->install_default);
 			return;
 		}
 		if (y >= 90 && y < 112) {
