@@ -3,7 +3,7 @@
 #   scripts/build.sh                 # everything
 #   SKIP_KERNEL=1 scripts/build.sh   # only userland/initramfs
 #   M68K_PROFILE=quadra scripts/build.sh  # 68040 only, out/quadra-speed
-#   M68K_HZ=100 scripts/build.sh     # kernel tick rate (portable 60, quadra 100)
+#   M68K_HZ=100 scripts/build.sh     # kernel tick rate (default 60 on both profiles)
 #   NO_ROM=1 scripts/build.sh        # no Mac ROM in the initramfs, for images
 #                                    # that leave the owner's hands (beta)
 set -euo pipefail

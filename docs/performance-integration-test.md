@@ -1,9 +1,9 @@
 # Testing the pending wake and Wi-Fi changes together
 
-This candidate combines main `6310bbf` with drafts #241 (Wi-Fi quiet
+The original validation candidate combined main `6310bbf` with drafts #241 (Wi-Fi quiet
 backoff), #246 (hrtimer tick clock), and #247 (poll/select overhead).
 #247 was subsequently merged into main as `adbab7a`; the tested binaries
-already contain those changes. The Quadra profile remains at 100 Hz. The separate 60 Hz draft #229 is
+already contain those changes. That candidate kept the Quadra profile at 100 Hz. The separate 60 Hz draft #229 is
 not included, so it does not confound the first comparison. Wi-Fi's
 quiet ramp remains off by default.
 
@@ -63,3 +63,39 @@ display, input, and networking before collecting performance results.
 
 The update client (#202), diagnostics (#230/#232), and whole-cache
 BlockMove experiment (#233) are not part of this candidate.
+
+## Integrated build after the draft review
+
+The integrated build includes the 60 Hz Quadra default (#229), the
+BlockMove whole-cache behavior with a ranged comparison switch (#233),
+and the update client (#202). The diagnostic histogram patch (#230) is
+archived outside the kernel build series, so normal kernels do not count
+trap words. Wi-Fi quiet backoff remains off by default. `M68K_HZ=100`
+still builds a 100 Hz comparison kernel.
+
+The 30 December integration builds are Quadra `q90ce2bd2` and portable
+`p68bb9d9e`, both at 60 Hz. Both pass the poll/select and timer suite and
+the 36-entry exception-table check; all ten portable stores have the
+required following NOP. The C and assembly personality suites pass on
+both. One initial portable run failed the post-child tick-delivery
+assertion; two subsequent runs pass. The same assertion failed in the
+historical 100 Hz Quadra `q5c5b5a53` log before this integration. Its cause
+has not been fixed; retain it as an intermittent test concern rather
+than hiding the failed run.
+
+Bluebox reaches ready on both profiles. Quadra checks also pass with
+`MACBOX_BLOCKMOVE_FLUSH=range` (flags `1ff`), `MACBOX_KFLUSH=0` (flags
+`bf`), and the new userland on the older `q9a70c6cf` kernel with the range
+switch (flags `ff`, retaining FPUIDLE while dropping unsupported
+BMRANGE). A host check of the actual enable logic covers all optional
+flag combinations, the 68030 KFLUSH rejection and cache-permission
+fallback.
+
+The reconciled Wi-Fi measurement harness passes six host regression
+groups, 12 command-generation checks and 11 QEMU protocol checks. Its
+Wi-Fi arms require late snapshots, and all A/B arms use that same order.
+
+These are build and emulator checks. No new kernel was installed on the
+physical machines in this integration session. The hardware comparisons
+and recovery requirements above still apply, especially real 68030
+behavior and Graphics/input latency at 60 Hz.

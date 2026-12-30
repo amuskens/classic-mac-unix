@@ -120,7 +120,7 @@ ladder. The `macbox-tick` thread, which times the 60 Hz interrupt in
 which the Mac's Sound Manager mixes, goes one step above that Mac's
 emulation thread. It also gets a 0.3 ms scheduler slice: shorter than the
 kernel's 0.7 ms default, so it runs as soon as it wakes instead of
-waiting out a busy thread's slice (up to a 10 ms tick on the Quadra), but
+waiting out a busy thread's slice (up to a 16.7 ms tick at 60 Hz), but
 longer than desk's 0.2 ms, so it never cuts ahead of desk. The tick
 thread uses almost no CPU, so this changes how fast it runs, not how
 much. The emulation thread, where the mixer runs, goes one step up unless
