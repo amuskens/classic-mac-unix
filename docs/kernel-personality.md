@@ -156,7 +156,11 @@ without `M68K_MACOS_F_STATS`. `cat /proc/m68k_aline_hist` (root) prints
 `tools/speed/aline-hist.py before.txt after.txt --seconds N` prints the
 traps made between two dumps, most frequent first, with rates. The cost is
 one more MOVES load (the trap word) and an `ADDQ` to kernel memory per trap;
-it is not yet measured on a real Mac.
+it is not yet measured on a real Mac, so a benchmark score from a kernel
+with 0236 is not comparable with one without it: use such a run for the
+trap mix only. Only traps the kernel delivers are counted, summed over all
+MacBox processes; a trap handed to macbox as SIGILL (a traced task, or
+`M68K_MACOS_F_ALINE` not set) is not.
 
 ### 2.5 Privilege violations
 

@@ -88,6 +88,14 @@ def main():
         d = (after.get(w, 0) - before.get(w, 0)) % (1 << 32)
         if d:
             delta[w] = d
+    # A real wrap of one counter takes about 10 days at 5,000/s, so a
+    # difference above 2^31 almost always means the counters were reset
+    # between the dumps or the two files are swapped.
+    big = sorted(w for w, d in delta.items() if d >= 1 << 31)
+    if big:
+        print(f"warning: {len(big)} counters went down (reset between dumps, or "
+              f"files swapped?): {' '.join(f'{w:04X}' if isinstance(w, int) else str(w) for w in big[:8])}; "
+              "use '-' as the before file after a reset", file=sys.stderr)
     total = sum(delta.values())
     rows = sorted(delta.items(), key=lambda kv: (-kv[1], kv[0]))
     if a.top > 0:
