@@ -161,7 +161,17 @@ mount sda4 to install a new kernel (macbox never sees it).
 - `/init` is shared by both paths (`init=/init`); devtmpfs is mounted by
   the kernel (DEVTMPFS_MOUNT). `ro` on the command line; `/etc/fstab` has
   `/dev/root / ext2 rw,noatime`.
-- **fsck**: when `/` is a block device mounted read-only, `/init` runs
+- **fsck**: when `/` is a block device mounted read-only, `/init` reads
+  the root's ext2 superblock (`od`, 192 bytes): if it says the root was
+  unmounted cleanly (state "valid" only, which the kernel clears on disk
+  while the root is mounted read-write and sets again at a clean remount
+  read-only, and adds "errors" to when it finds any), with no maximal
+  mount count reached, no check interval, no journal and no recovery or
+  orphan list pending, `/init` prints "init: DEV was unmounted cleanly;
+  no e2fsck" and goes on: that is a root `e2fsck -p` would only call
+  clean, and e2fsck, a 1.2 MB static program, took about 10 s of a IIcx's
+  boot to say so. `COPLAND_INIT_FSCK=always` in init's environment (a
+  word on the kernel command line) runs it anyway. Otherwise `/init` runs
   `/sbin/e2fsck -p` on the `root=` device, reboots (`reboot -f`) if e2fsck
   says it changed the mounted root (exit bit 2), prints a warning if it
   could not repair (exit >= 4), then `mount -o remount,rw,noatime /`. This
@@ -181,6 +191,8 @@ mount sda4 to install a new kernel (macbox never sees it).
   again. Boot 2 also showed the real-Mac second boot is clean: Mac OS
   started from the volume macbox had left dirty with no alert, and Linux
   said `EXT2-fs (sda5): warning: mounting unchecked fs`.
+- `tools/overnight/test-init-fsck.sh` checks that superblock test against
+  `e2fsck -n` on images changed with `tune2fs` and `debugfs`.
 - After a power cut the next boot's `e2fsck -p` replays nothing (ext2 has
   no journal) but checks and repairs the root before it is written to;
   writes younger than the 30 s dirty-expire time are still lost.

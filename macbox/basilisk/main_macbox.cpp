@@ -180,6 +180,7 @@ static bool tick_virq_on;		// the kernel's tick is the 60 Hz timer
 #define M68K_MACOS_F_FASTASM	0x10	// patches/kernel/0070
 #define M68K_MACOS_F_EMULOP		0x20	// patches/kernel/0071
 #define M68K_MACOS_F_KFLUSH		0x40	// patches/kernel/0100 (68040)
+#define M68K_MACOS_F_FPUIDLE	0x80	// patches/kernel/0238: FSAVE/FRESTORE as below
 static int personality_flags;		// 0: SIGILL path for everything
 static bool mac_traps_redirected = false;	// PR_M68K_MACOS_TRAPS is on (main thread)
 static int personality_flags_for_counters(void) { return personality_flags & M68K_MACOS_F_STATS; }
@@ -220,6 +221,7 @@ static void sigill_handler(int sig, siginfo_t *si, void *uc);
 static void sigirq_handler(int sig, siginfo_t *si, void *uc);
 extern "C" void EmulOpTrampoline(void);
 extern "C" void EmulOpEntry(void);
+extern "C" uint32 macbox_irq_jsr;	// pvsr_macbox.cpp: 60 Hz EMUL_OP_IRQs by JSR
 extern "C" void macbox_start_rom(uint32 stack, uint32 entry);
 
 // Called from asm_support.S (C linkage, no C++ mangling in asm)
@@ -248,7 +250,7 @@ extern bool DeskDocumentTargetFront(void);
 extern bool DeskIdleContext(void);
 extern void DeskBusy(void);
 #include "../../desktop/src/deskproto.h"	// (DESK_LS_*, for DeskLaunchProgress)
-extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);
+extern bool DeskLaunchProgress(int stage, uint32 done, uint32 total);
 extern void DeskIdleAgain(void);
 static void note_idle_point(void);
 static inline void desk_busy_check(void);
@@ -2026,6 +2028,18 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		write(2, buf, n);
 	}
 	write(2, "\n", 1);
+	{
+		// The 60 Hz handler's EMUL_OP_IRQ taken by the JSR into the
+		// PVSR area (pvsr_macbox.cpp) instead of a kernel entry: one per
+		// level-1 interrupt when the site is patched (up to 60 a second),
+		// 0 with MACBOX_PVSR_IRQ=0.
+		static uint32 last_j;
+		uint32 j = macbox_irq_jsr;
+		n = dt > 0 ? snprintf(buf, sizeof buf, "  60 Hz EMUL_OP_IRQ by JSR: %u   per second: %.0f\n", j, (j - last_j) / dt)
+		           : snprintf(buf, sizeof buf, "  60 Hz EMUL_OP_IRQ by JSR: %u\n", j);
+		write(2, buf, n);
+		last_j = j;
+	}
 	n = snprintf(buf, sizeof buf, "  elapsed ticks %s, extra ticks delivered %u\n",
 	             pending_ticks.elapsed ? "on" : "off", tick_catchup);
 	write(2, buf, n);
@@ -2583,8 +2597,14 @@ int main(int argc, char **argv)
 			// F_CACHE): BlockMove's flush and line/page CINV/CPUSH pushed
 			// in the trap, without a cacheflush() call. MACBOX_KFLUSH=0
 			// keeps the EmulOp and the system call.
+			// F_FPUIDLE (patches/kernel/0238): FSAVE -(SP) and
+			// FRESTORE (SP)+ as the SIGILL handler does them (idle
+			// frame $41000000), in the kernel, on both the C and the
+			// assembly path. MACBOX_KFPU=0 keeps them on SIGILL.
 			const char *ka = getenv("MACBOX_KASM"), *ke = getenv("MACBOX_KEMULOP");
-			const char *kf = getenv("MACBOX_KFLUSH");
+			const char *kf = getenv("MACBOX_KFLUSH"), *kp = getenv("MACBOX_KFPU");
+			if (!kp || strcmp(kp, "0") != 0)
+				fl |= M68K_MACOS_F_FPUIDLE;
 			if (!ka || strcmp(ka, "0") != 0) {
 				fl |= M68K_MACOS_F_FASTASM;
 				if (!ke || strcmp(ke, "0") != 0) {
@@ -2596,22 +2616,36 @@ int main(int argc, char **argv)
 			macbox_vcpu.vbr = 0;		// Mac vectors at address 0
 			macbox_vcpu.alt_sp = 0;
 			macbox_vcpu.emulop_entry = (uint32)EmulOpEntry;
-			int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+			// A kernel without 0238 rejects F_FPUIDLE as an unknown flag:
+			// every attempt below is retried once without it, so that a
+			// refusal of another flag (F_KFLUSH on a 68030) does not
+			// also drop F_FPUIDLE.
+			auto enable = [&fl]() {
+				int r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+				if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_FPUIDLE)) {
+					r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu,
+					          fl & ~M68K_MACOS_F_FPUIDLE, 0);
+					if (r == 0)
+						fl &= ~M68K_MACOS_F_FPUIDLE;	// kernel without 0238
+				}
+				return r;
+			};
+			int r = enable();
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_KFLUSH)) {
 				fl &= ~M68K_MACOS_F_KFLUSH;	// kernel without 0100, or not a 68040
-				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+				r = enable();
 			}
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_EMULOP)) {
 				fl &= ~M68K_MACOS_F_EMULOP;	// kernel without 0071
-				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+				r = enable();
 			}
 			if (r < 0 && errno == EINVAL && (fl & M68K_MACOS_F_FASTASM)) {
 				fl &= ~M68K_MACOS_F_FASTASM;	// kernel without 0070
-				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+				r = enable();
 			}
 			if (r < 0 && errno == EPERM) {
 				fl &= ~(M68K_MACOS_F_CACHE | M68K_MACOS_F_KFLUSH);
-				r = prctl(PR_M68K_MACOS, PR_M68K_MACOS_ENABLE, (unsigned long)&macbox_vcpu, fl, 0);
+				r = enable();
 			}
 			if (r == 0) {
 				personality_flags = fl;

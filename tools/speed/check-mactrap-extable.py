@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Check the exception table of mactrap's assembly fast path (patches
-0070/0071) in a built kernel, the way the kernel's own uaccess code does
-it (arch/m68k/include/asm/uaccess.h):
+"""Check the exception table of the Mac personality's assembly fast
+paths in a built kernel: mactrap (patches 0070/0071) and mac_aline, the
+Line-A entry (patch 0237), that is everything from mactrap up to
+ret_from_fork, the same range as the MacBoxSamples "mactrap" bucket
+(arch/m68k/mac/via.c).  The rules are those of the kernel's own uaccess
+code (arch/m68k/include/asm/uaccess.h):
 
   - every MOVES load has an __ex_table entry for its own address;
   - every MOVES store has one for its own address AND one for the address
     of the next instruction (__put_user_asm's "2b"): a 68040 may report a
     store that fails in its write-back buffers with the PC of the
     instruction after it;
-  - every fixup lands inside mactrap;
+  - every fixup lands inside that range;
+  - mac_aline, if present, starts on a 16-byte cache line;
   - on a kernel with 68020/030 support (patch 0235), a NOP follows every
     MOVES store: a 68030 runs the instructions after a store while the
     write is on the bus and reports a fault at the first one that has not
     run, so without the NOP the frame's PC can be past both entries.
-    The check applies when --sync is given or when any store in mactrap
+    The check applies when --sync is given or when any store in the range
     is followed by a NOP; then every store must be.
 
 QEMU and Snow restart the faulting instruction, so this case cannot be
@@ -45,7 +49,11 @@ for line in subprocess.check_output([NM, "-n", vmlinux], text=True).splitlines()
     if len(p) == 3 and p[1] in "tTwW":
         syms.append((int(p[0], 16), p[2]))
 start = next(a for a, n in syms if n == "mactrap")
-end = min(a for a, n in syms if a > start)
+# mactrap and mac_aline up to ret_from_fork: the same range as the
+# MacBoxSamples "mactrap" bucket (arch/m68k/mac/via.c)
+end = next(a for a, n in syms if n == "ret_from_fork")
+assert end > start, "ret_from_fork does not follow mactrap"
+entries = [(a, n) for a, n in syms if start <= a < end]
 
 dis = subprocess.check_output([OBJDUMP, "-d", f"--start-address={start:#x}",
                                f"--stop-address={end:#x}", vmlinux], text=True)
@@ -85,6 +93,10 @@ sync = want_sync or bool(synced)
 
 bad = 0
 nload = nstore = 0
+for a, n in entries:
+    if n == "mac_aline" and a % 16:
+        print(f"BAD      mac_aline at {a:#x}: not on a 16-byte line")
+        bad += 1
 for i, (addr, op, args) in enumerate(insns):
     if not op.startswith("moves"):
         continue
@@ -105,11 +117,12 @@ for i, (addr, op, args) in enumerate(insns):
             print(f"MISSING  {addr:#x} {op} {args} ({what}): no entry for {where}")
             bad += 1
         elif not (start <= f < end):
-            print(f"BAD      {addr:#x} {op} {args}: fixup {f:#x} outside mactrap")
+            print(f"BAD      {addr:#x} {op} {args}: fixup {f:#x} outside mactrap..ret_from_fork")
             bad += 1
         else:
             print(f"ok       {addr:#x} {op:7} {args:28} {what:5} {where:18} -> {f:#x}")
-print(f"mactrap {start:#x}-{end:#x}: {nload} MOVES loads, {nstore} MOVES stores, "
+print("entries: " + ", ".join(f"{n} {a:#x}" for a, n in entries))
+print(f"mactrap..ret_from_fork {start:#x}-{end:#x}: {nload} MOVES loads, {nstore} MOVES stores, "
       f"{len(table)} __ex_table entries; {bad} missing"
       + (f"; {len(synced)} stores followed by a NOP" if sync else ""))
 if nload + nstore == 0:

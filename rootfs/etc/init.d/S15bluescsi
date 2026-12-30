@@ -2,5 +2,18 @@
 # Probe in the background. No generic SCSI devices are needed for Ethernet.
 [ -x /usr/bin/bluescsi-wifi ] && [ -d /sys/class/scsi_generic ] || exit 0
 set --
-if grep -qw nodhcp /proc/cmdline; then set -- --no-dhcp; fi
+. /usr/share/copland/cmdline.sh
+if cmdline_word nodhcp; then set -- --no-dhcp; fi
+# On the IIcx an idle adapter is read at most once a second, not every
+# 250 ms: each read is a SCSI command that the 16 MHz 68030 drives itself
+# on the NCR 5380 (docs/networking.md, "Idle polling"). The first packet
+# after a silence then waits up to a second. A value already in the
+# environment wins. S05machine wrote the class (read, never sourced).
+if [ -z "${BLUESCSI_WIFI_IDLE_MS:-}" ] && [ -r /run/copland/macbox.env ]; then
+    while IFS== read -r k v; do
+        [ "$k" = COPLAND_CLASS ] || continue
+        [ "$v" = iicx ] && export BLUESCSI_WIFI_IDLE_MS=1000
+        break
+    done < /run/copland/macbox.env
+fi
 /usr/bin/bluescsi-wifi run "$@" </dev/null >/var/log/bluescsi-wifi.log 2>&1 &

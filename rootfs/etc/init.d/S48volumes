@@ -1,10 +1,24 @@
 #!/bin/sh
 # Hardware desktop only. Never probe the boot disk or the QEMU demo drives.
-[ -f /etc/macbox/bootvol ] && grep -qw desktop /proc/cmdline || exit 0
-[ ! -e /run/cmdline-untrusted ] && ! grep -qw finder-hfs /proc/cmdline || exit 0
-devno=$(awk '$5 == "/" {print $3; exit}' /proc/self/mountinfo)
-path=$(readlink -f "/sys/dev/block/$devno")
-case ${path##*/} in sd[a-z]5) root=${path##*/}; root=${root%5};; *) exit 0;; esac
+# (The shell's own read and case where they do: each program started costs
+# about 0.4 s on a IIcx at boot, and this step took 22 s there. One blkid
+# reads all the partitions, not one blkid each.)
+. /usr/share/copland/cmdline.sh
+[ -f /etc/macbox/bootvol ] && cmdline_word desktop || exit 0
+[ ! -e /run/cmdline-untrusted ] && ! cmdline_word finder-hfs || exit 0
+# The root's device number (mountinfo's third field where the fifth is /),
+# and its name from the device's uevent
+devno=
+while read -r f1 f2 f3 f4 f5 rest; do
+    [ "$f5" = / ] && { devno=$f3; break; }
+done < /proc/self/mountinfo
+rootname=
+if [ -n "$devno" ] && [ -r "/sys/dev/block/$devno/uevent" ]; then
+    while IFS== read -r k v; do
+        [ "$k" = DEVNAME ] && { rootname=$v; break; }
+    done < "/sys/dev/block/$devno/uevent"
+fi
+case $rootname in sd[a-z]5) root=${rootname%5};; *) exit 0;; esac
 mkdir -p /Volumes || exit 1
 # Keep mount points ephemeral so repeated boots never accumulate stale names.
 mkdir /run/scsi-volumes && mkdir -p /Volumes/SCSI &&
@@ -23,12 +37,37 @@ if [ -w /var/log ]; then
         done
     done
 fi
+# blkid's line for each device it recognised ("/dev/sdb1: LABEL=... TYPE=..."):
+# the volumes to look at, then one blkid for all of them
+nl='
+'
+devs=
+for disk in /sys/block/sd[a-z]; do
+    [ -d "$disk" ] && [ "${disk##*/}" != "$root" ] || continue
+    set -- "$disk"/sd*[0-9]
+    if [ -d "$1" ]; then
+        for part do
+            [ -f "$part/partition" ] && [ -b "/dev/${part##*/}" ] && devs="$devs /dev/${part##*/}"
+        done
+    else
+        [ -b "/dev/${disk##*/}" ] && devs="$devs /dev/${disk##*/}"
+    fi
+done
+for cd in /sys/block/sr[0-9]*; do
+    [ -d "$cd" ] && [ -b "/dev/${cd##*/}" ] && devs="$devs /dev/${cd##*/}"
+done
+set --
+[ -z "$devs" ] || blk=$nl$(blkid $devs 2>/dev/null)$nl
 volume() {
     dev=/dev/${1##*/}
     [ -b "$dev" ] || return
     parent=/Volumes/SCSI
     loop=
-    info=$(blkid "$dev" 2>/dev/null)
+    info=
+    case $blk in *"$nl$dev: "*)
+        info=${blk#*"$nl$dev: "}
+        info="$dev: ${info%%"$nl"*}";;
+    esac
     opts=ro,nodev,nosuid,noexec
     case "$info" in
         *'TYPE="hfsplus"') type=hfsplus; opts=$opts,uid=501,gid=20;;
@@ -42,7 +81,23 @@ volume() {
 
     esac
     # Volume labels are media input. Use a single bounded filename component.
-    label=$(printf '%s\n' "$info" | sed -n '1s/^[^"]*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)
+    # (as sed, tr -cd and cut -c1-40 did: the first LABEL="..." up to its
+    # closing quote, only these characters, at most 40 of them)
+    # (LABEL=" with no quote before it, as sed's ^[^"]*LABEL=" found it)
+    label=
+    case ${info%%'LABEL="'*} in *'"'*) ;; *)
+    case $info in *'LABEL="'*)
+        l=${info#*'LABEL="'}
+        case $l in *'"'*)
+            l=${l%%'"'*}
+            while [ -n "$l" ] && [ ${#label} -lt 40 ]; do
+                c=${l%"${l#?}"}
+                l=${l#?}
+                case $c in [A-Za-z0-9\ ._-]) label=$label$c;; esac
+            done;;
+        esac;;
+    esac;;
+    esac
     case "$label" in ''|.*|' '*|'Macintosh HD') label="Disk ${dev##*/}";; esac
     case "$dev:$type" in
         /dev/sr*:hfs*)
@@ -78,6 +133,12 @@ volume() {
 }
 for disk in /sys/block/sd[a-z]; do
     [ -d "$disk" ] && [ "${disk##*/}" != "$root" ] || continue
+    # Another Copland slot (docs/update-client.md): copland-update writes
+    # it, so it is never mounted here, not even read-only.
+    if grep -qs '^PARTNAME=Copland-' "$disk"/sd*[0-9]/uevent; then
+        echo "Volumes: ${disk##*/} is another Copland slot; not mounted"
+        continue
+    fi
     set -- "$disk"/sd*[0-9]
     if [ -d "$1" ]; then
         for part do

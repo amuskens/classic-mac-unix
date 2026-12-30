@@ -153,6 +153,26 @@ void dock_emblem(uint8_t *pixels);
 Rect startup_welcome(Surface *s, const char *name, int frame);
 void about_emblem(Surface *s, int left, int top);
 void startup_draw(Surface *screen);
+void startup_art_rows(const Surface *s, int *top, int *bottom);
+/* The Bluebox at login (bluebox_login.h): the server started it with the
+ * session (waiting_old: the last session's is still shutting down; then
+ * wm_bluebox_spawned once it has been started). While wm_bluebox_waiting(),
+ * the startup picture stays, with the steps, a bar and Skip under it. */
+void wm_bluebox_begin(uint32_t now, uint32_t stall_ms, int waiting_old);
+void wm_bluebox_spawned(uint32_t now);
+int wm_bluebox_waiting(void);
+/* Once after the wait has ended (ready, failed, skipped or cancelled):
+ * returns 1, and *had_window says whether the Bluebox's window was up then */
+int wm_bluebox_ended(int *had_window);
+/* The server found that W is the Bluebox it started (its client descends
+ * from the supervisor): its steps count for the wait */
+void wm_bluebox_window(Win *w);
+/* DESK_LAUNCH from a Mac's window W that is not an app Mac's */
+void wm_bluebox_launch(Win *w, const struct desk_launch *m);
+/* The supervisor the server started has exited (waitpid's status split up) */
+void wm_bluebox_exited(int exited, int code, int sig);
+/* End the wait without a note (a Bluebox that cannot be waited for) */
+void wm_bluebox_cancel(void);
 enum { MISSION_AUTO, MISSION_IMAGES, MISSION_BOXES, MISSION_INSTANT };
 typedef struct {
 	int style, frame_ms, cache_kib;
@@ -239,6 +259,11 @@ int wm_switch_order(Win **out, int max, int *nmacs);
 void wm_switch(int dir);		/* Command-Tab: +1 next, -1 previous */
 int wm_timeout(uint32_t now);		/* ms until wm_tick() is due, -1 = never */
 int wm_energy_level(void);		/* 0 on, 1 dimmed, 2 off */
+/* The menu-bar clock wakes desk once a minute, WALL's ms to the next
+ * minute; wm_clock_set() after the clock was set reads it again now. */
+struct timespec;
+unsigned wm_clock_wait_ms(const struct timespec *wall);
+void wm_clock_set(void);
 void wm_tick(uint32_t now);
 
 /* A server-owned window showing wrapped text. */

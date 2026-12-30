@@ -52,7 +52,7 @@
 #include "snapshot.h"
 #include "macbox_exit.h"
 #include "../../desktop/src/deskproto.h"	// (DESK_LS_SNAPSHOT)
-extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
+extern bool DeskLaunchProgress(int stage, uint32 done, uint32 total);	// video_desk.cpp
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000

@@ -92,7 +92,8 @@ Two findings change the plan in docs/kernel-personality.md section 6:
 ### 3.1 Assembly fast path (kernel, F_FASTASM, patch 0070)
 
 `mactrap` (entry.S) now starts with a check for a user-mode trap of a task
-with `M68K_MACOS_F_FASTASM`. It saves eight registers (no `SAVE_ALL_INT`, no
+with `M68K_MACOS_F_FASTASM` (since patch 0237, Line-A enters at its own
+`mac_aline`: "A Line-A entry of its own" below). It saves eight registers (no `SAVE_ALL_INT`, no
 switch stack, no C call), reads the vcpu word (virtual SR : pending) with one
 `moves.l`, and handles:
 
@@ -259,6 +260,31 @@ sites are 12% of the SR traffic; a CheckLoad-time patch would be the way, see
 section 7.
 
 Effect on the SR traps: 174,216 -> 65,560 per TrapLoad run (-62%).
+
+**The 60 Hz handler's EMUL_OP, by JSR.** One more window, outside
+`pvsr_sites.h`: Basilisk's `patch_rom_32` writes `NOP; NOP; EMUL_OP_IRQ`
+($7129) at ROM+a296, so every 60 Hz interrupt took a kernel entry (the
+personality's EMUL_OP path, `M68K_MACOS_F_EMULOP`) only to come back to
+`EmulOpEntry` in user mode. `pv_install_irq_call()` replaces those six
+bytes with `JSR stub.L`; the stub, in the trampoline area (so the ROM holds
+no address of macbox's code and the snapshot's PVSR CRC covers it), is
+`JMP EmulOpIrqEntry.L` (`asm_support.S`). The JSR pushes ROM+a29c, the PC
+after the EMUL_OP, and `EmulOpIrqEntry` builds the same register block as
+`EmulOpEntry` (same saved A7, same saved virtual SR below it), so `EmulOp()`
+and the `TST.L D0; BEQ.S` after it see what they saw before. The same
+checks apply (exact bytes, no branch into the window, the after-startup
+pointer scan, which puts the original bytes back). `macbox_irq_jsr` counts
+the calls; the SIGUSR2 sample prints it with its rate ("60 Hz EMUL_OP_IRQ
+by JSR"), one per level-1 interrupt the Mac takes, so it follows the
+kernel's `irq` count rather than Ticks: one interrupt can carry several
+elapsed periods. The kernel's `emulop` counter drops by the same amount.
+In QEMU (q800, quadra build, Bluebox idle at the Finder, 30 s between two
+samples): with the JSR, Ticks 60.16/s, JSR 54.5/s, kernel irq 54/s,
+kernel emulop 68/s; with `MACBOX_PVSR_IRQ=0`, Ticks 60.11/s, kernel irq
+58/s, kernel emulop 127/s. `MACBOX_PVSR_IRQ=0` keeps the EMUL_OP;
+`MACBOX_PVSR=0` turns it off with the rest. Estimated gain on the Quadra
+610: one kernel entry and exit per interrupt, about 380 cycles, 0.08-0.1%
+of the CPU; not measured on a real Mac.
 
 ## 4. Results: TrapLoad, boot to Finder + application launch
 
@@ -454,6 +480,8 @@ m68k:68030`), and they run in every macbox test above.
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 | `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
 | `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
+| `hrtimer_lowres_tick_clock=0` (kernel) | on | the tick's hrtimer run reads the clock again and skips only with nothing due within three ticks, as with 0177 before patch 0240 (also at run time); see "The hrtimer run at the tick's clock read" below |
+| `hrtimer_lowres_tick_window_us=N` (kernel) | a sixteenth of a tick | with 0240, a tick whose earliest expiry is within N µs of the tick's clock read reads the clock again; 0 trusts the read alone (also at run time) |
 | `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
 | `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
 | `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
@@ -1386,6 +1414,163 @@ frequency-adjust path of 0176 ran only in its full-copy branch by code
 reading), the TCP orphan path (the test made no orphan), a real Mac.
 Results: `out/030-round5/tick/`.
 
+## The hrtimer run at the tick's clock read (patch 0240)
+
+A timed wake costs the Quadra 610 about 1.19 ms, about 29k cycles. By the
+QEMU counts and a cache model, most of that is the I-cache refill of an
+18 KB path (`out/wake-path/`). With 0177 a thread that sleeps 20 ms in
+`poll()` still makes three full hrtimer runs. 0177 skips only when nothing
+is due within three ticks of the coarse time, and each run reads the VIA
+again although the same tick's `update_wall_time()` read it a few
+microseconds before.
+
+0240 keeps that read in the timekeeper (`tick_cycles`, `tick_jiffies`);
+call its time R. Ticks with nothing due within 1.125 ticks plus a window W
+of the coarse time are still decided by 0177's check. The read is less than
+one interval past the coarse time: a tick, about 1.1 at most with
+`ADJ_TICK`. For the one or two ticks before an expiry,
+`ktime_get_update_offsets_tick()` turns the read into R without a new read,
+and then:
+
+- **nothing due by R + W** (every hard expiry later, no base's first timer
+  past its soft expiry): the tick is skipped, with no read;
+- **something due at R:** the queues run at R, and if anything else is then
+  due by R + W, the clock is read and they run again;
+- **otherwise:** the clock is read and the queues run, as with 0177.
+
+W (`hrtimer_lowres_tick_window_us`, a sixteenth of a tick: 625 µs at
+100 Hz, 1041 µs at 60 Hz) covers the time from the tick's read to its
+hrtimer run (the rest of the timekeeping update and the process
+accounting), plus the 327 µs step of the VIA clock, which ignores the
+counter's low byte. A timer due in that time is run by a fresh read, as
+with 0177. One due later than R + W would not be due at a fresh read
+either. So while W is longer than that time, every timer runs at the same
+tick as with 0177. With W = 0 a timer due between the read and the run
+waits a tick.
+
+No timer runs early: the read is never later than now, and 0002 keeps the
+VIA clock from going back. A clock set, a clocksource change and resume
+move `tick_cycles` on with `cycle_last`. A read from another jiffy is
+refused, and a `clock_was_set_seq` change takes a fresh read, as with 0177.
+
+The cheap check compares hard expiries. It misses a timer whose soft
+expiry has passed only if its slack is more than 0.125 tick, up to 1.125
+ticks plus W, depending on the read's phase, which is fixed at boot. Such a
+timer runs a tick after its soft expiry, never after the tick past its hard
+one. `poll()` and `select()` get 0.1% of the timeout as slack, so only
+polls longer than about 1.25 s at 100 Hz (2.1 s at 60 Hz) can be affected,
+and only on some boots. 0177 has the same for a slack of more than about
+two ticks.
+
+QEMU q800, `-icount shift=6`, the quadra kernel booted with
+`hrtimer_lowres_tick_clock=0`, the defaults and
+`hrtimer_lowres_tick_window_us=0`, wakepath plugin and `wakecnt -n 400 -t
+20 -r 3`, thread waker, per wake over the background (counts, not timings
+of a 68040):
+
+| | 0177 (`tick_clock=0`) | 0240 | 0240, W = 0 |
+|---|---:|---:|---:|
+| kernel instructions | 5,087 | 4,941 | 4,688 |
+| kernel I-line misses (model) | 1,161 | 1,137 | 1,070 |
+| kernel D-line misses (model) | 329 | 307 | 318 |
+| I/O accesses (VIA1, in `mac_read_clk`) | 10.0 | 5.7 | 4.0 |
+| `ktime_get_update_offsets_now` from `hrtimer_run_queues` | 3.0 | 0.91 | 0 |
+| `ktime_get_update_offsets_tick` from `hrtimer_run_queues` | 0 | 2.0 | 2.18 |
+| background, kernel instructions per million guest instructions | 15,853 | 15,897 | 15,888 |
+| proc waker, kernel instructions | 5,258 | 5,228 | 4,858 |
+
+The background is noise (about ±100). In QEMU the waker re-arms within
+625 µs of the tick's read. So with the default W, the tick before the
+expiry still reads the clock in nine wakes of ten. With the wake-path
+model's costs (CPI 1.5, 13 cycles a line fill, 6 a writeback, 40 a VIA
+access) the default saves about 1.0k cycles a wake and W = 0 about 2.2k
+(90 µs of the 1.19 ms). By the wake-path analysis a Quadra re-arms about
+1 ms after the tick, outside the window. Then the default should save
+close to the W = 0 figure. That has not been measured.
+
+Three earlier versions were counted the same way:
+
+- **Every tick converted the read.** It saved 825 instructions a wake but
+  cost about 95 a tick.
+- **The cheap check took a margin of one interval and compared hard
+  expiries only.** It saved 605 instructions and 123 I-line misses a wake,
+  about 3.2k cycles. But a timer then ran at the first tick after its hard
+  expiry, not its soft one. In a 60 Hz loop of whole-tick sleeps that
+  moved every wake a tick later.
+- **No window (W = 0 now).** A timer due between the tick's read and its
+  run waited a tick.
+
+Sleeps were run on both kernels, switched between the three settings at
+run time in one boot, three rounds in rotated order, under
+`timekeeping_shadow_check=1`, with `-icount shift=6,sleep=off` so that
+virtual time does not follow the host:
+
+- **Loop:** nanosleep, `poll()` and absolute
+  `clock_nanosleep(CLOCK_MONOTONIC)` of 5 ms to 0.5 s, each re-armed right
+  after the last wake, then again after a random busy spin of up to a tick.
+- **Scan:** 300 sleeps each of absolute `clock_nanosleep`, `ppoll()` (which
+  has slack) and nanosleep, to t0 + 1, 2, 6 or 12 ticks + i/300 of a tick.
+  The expiries cover every phase of the tick, including the read-to-run
+  time. Each wake is checked against its absolute `CLOCK_MONOTONIC` target.
+  For nanosleep that is the only way to see an early wake, because
+  `CONFIG_TIME_LOW_RES` adds a jiffy to it.
+
+Results:
+
+- **Early wakes and warnings:** no sleep woke early on either kernel, and
+  `dmesg` had no warning.
+- **Scan:** on both kernels, each of the 300 points of each kind woke at
+  the same tick in every round on all three settings, except one absolute
+  sleep in one 0240 round at 100 Hz, a tick later. Mean lateness of the
+  absolute sleeps: 5.28 to 5.29 ms (100 Hz), 8.38 ms (60 Hz), for all
+  three.
+- **Quadra kernel (100 Hz) loop:** the three settings agree, with and
+  without the spin, except the 5 ms nanosleep, whose phase varies: 15.2,
+  15.2 and 14.7 ms without the spin.
+- **Portable kernel (60 Hz) loop:**
+  - With the random spin, the three agree to within 0.4 ms per row.
+  - Without it, the sleeps of a whole number of ticks are decided by the
+    clock's 327 µs step, not by 0240. At 60 Hz a tick is exactly 51 steps
+    (13,056 VIA cycles), so the step grid is locked to the tick. A
+    nanosleep of whole ticks re-armed right after a wake expires one step
+    after the tick's read, or in the same step, depending on whether a step
+    boundary falls between the program's clock read and the kernel's arm,
+    and on ns rounding. A timing change of about 20 µs flips that.
+    0240 makes the wake path that much shorter.
+  - In one boot, nanosleep of 50 to 500 ms averaged 33.3 to 33.5 ms late
+    with 0240 (W at the default or 0) and 16.7 to 29.4 ms with 0177. In a
+    second boot (`portable/boot2/`) nearly all were 16.7 ms on all three.
+    Of the 24 whole-tick nanosleeps, 2 (default) and 1 (W = 0) woke a
+    tick later with 0240, and none with 0177.
+  - Moving the re-arm in steps of about 20 µs (a busy loop of 150
+    iterations more each time, 40 steps of three sleeps) gives the same
+    curve for all three settings. 3, 4 and 2 of the 120 sleeps woke at the
+    first tick, and the means are 32.4, 32.2 and 32.5 ms.
+  - A debug ring in `hrtimer_run_queues()` (a separate build, not part of
+    the patch) recorded the whole-tick nanosleep. At the first tick that
+    could take it, 0240 took the slow way. The fresh read was in the same
+    step as the tick's read and the expiry one step later, so neither
+    setting ran it there. In that boot 0177 and 0240 both woke 33.3 ms
+    late.
+- **Clock sets, all three settings:**
+  - A set of +1 h woke a `CLOCK_REALTIME` sleeper due at the set one tick
+    later.
+  - A sleeper due 1 s after the set was not early.
+  - A set of -1 h did not wake a sleeper that it had moved an hour away.
+  - A sleeper armed after that set woke 1.5 s plus at most a tick later.
+
+Results: `out/wake-path/patches/0240-fix/` (`quadra/`, `portable/`;
+`dbgk/` is the debug build). The earlier versions are in
+`out/wake-path/patches/0240/` and `0240-030/`.
+
+Not tested: a real Mac, and so the real read-to-run time, which W must
+exceed; adjtimex, leap seconds, suspend and a clocksource change, which
+were only read in the code; a NO_HZ or SMP kernel. The Quadra A/B is
+`wake-probe -l reg -m thread -t 20`, with `hrtimer_lowres_tick_clock` 0
+and 1, and `hrtimer_lowres_tick_window_us` at the default and 0, all
+switched between rounds without a reboot. The model expects 40 to 90 µs
+less a wake.
+
 ## personality_test on a real 68030 (IIcx, patch 0235)
 
 On a Macintosh IIcx (68030 at 15.67 MHz, 68882, 60 Hz kernel, kernel
@@ -1464,3 +1649,132 @@ The fast path on the IIcx costs about as much as `getpid` or less, and
 less than the 25 MHz SE/30 model in Snow. The exception is the
 three-instruction MOVE SR sequence, which costs twice its three traps.
 The slow path (SIGILL) took 2.8 to 5.7 ms per trap in the same run.
+
+## A Line-A entry of its own (patch 0237)
+
+Line-A is the most frequent trap of a macbox. The Quadra 610 takes about
+4,500 a second at 16-18 us each, so about 7 % of all CPU time. Before
+0237 it entered at `mactrap`, together with the privilege violation, the
+illegal instruction and TRAP #n. That meant eight scratch registers, the
+flags and vcpu pointer loaded through `thread_info->task`, a
+format/vector dispatch, and taken branches to `.Lmac_aline` at the far
+end of the routine and to the shared counter code. One A-line touched
+about 17 instruction cache lines.
+
+Patch 0237 points vector 10 at `mac_aline` (entry.S). It sits after
+`mactrap` and before `ret_from_fork` and starts on a 16-byte line. The
+common case is one straight run with five scratch registers, about
+11 lines. The vcpu pointer and flags come from two `thread_info` fields
+in the line that holds the TIF flags:
+
+- `macos_avcpu` is the vcpu block when `F_FASTASM` and `F_ALINE` are
+  both set, else 0;
+- `macos_aflags` is a copy of the flags.
+
+`macos_publish()` (macos.c) rewrites them wherever `thread.macos_vcpu`
+or `macos_flags` change:
+
+- ENABLE and DISABLE;
+- exec (`flush_thread()`);
+- a CLONE_VM thread or a kernel thread (`copy_thread()`).
+
+A forked child copies them with the rest of `thread_info`.
+
+The results are those of `mac_fast()` for `VEC_LINE10`, which stays the
+portable C reference. The asm path pushes the same frame at A7-8, sets
+PC = vbr[10] and leaves the virtual SR unchanged. It counts the same,
+and it leaves the same cases to the C path: real trace, virtual user
+mode or trace, an unmasked pending level, a zero or odd handler, and a
+fault before the commit.
+
+Estimated gain on a 68040: 50-110 cycles per A-line, about 1-2 % of CPU.
+This is an estimate from cache lines and instruction counts. It has not
+been measured on the Quadra.
+
+`tools/speed/check-mactrap-extable.py` now checks `[mactrap,
+ret_from_fork)`. This is the range of the MacBoxSamples "mactrap"
+bucket (via.c), which therefore counts both entries. The checker also
+requires `mac_aline` to start on a 16-byte line. The old range ended
+at the next global symbol, so it would have stopped at `mac_aline`
+(0x63c8-0x6760 on q0a78ebaa) and skipped the new table entries.
+
+`personality_test` has five new cases:
+
+- **Equivalence.** The same 240-trap A-line workload with and without
+  `F_FASTASM` must give identical counters, frames, CCR values,
+  interrupts and declines. The workload covers IPL 0/1/3/7, a pending
+  level 2, every CCR value, an unreadable table and an odd handler.
+- **CLONE_VM thread.** A thread that has not registered gets SIGILL for
+  an A-line. After it registers its own block, it gets the fast path
+  without touching the parent's counters.
+- **PTRACE_SINGLESTEP.** Stepping over an A-line stops with SIGILL at
+  the A-line, with A7 unchanged and no frame pushed (traced: the C path,
+  `trap_c`). The next untraced A-line is fast again.
+- **The assembly entry is used.** The equivalence workload would also
+  pass if `mac_aline` declined every A-line to the C path. No counter
+  tells the paths apart, and one would cost every trap. So the test
+  counts the A-lines done in 16 `ITIMER_PROF` ticks with and without
+  `F_FASTASM`. It alternates the two, takes the best of 5 and requires
+  the assembly path to do 1.1 times as many. A decline costs more than
+  the C path alone, so a broken `mac_aline` cannot pass. In QEMU q800
+  the ratio was 1.30-1.74 in 6 runs (12 measurements). Tracing `mac_aline` with
+  `-d exec` slows the assembly path to 0.4 and the check fails, as it
+  should. A first version (8 ticks, best of 3, 1.25) failed 2 of 4
+  runs on a busy host, at 1.10 and 1.15.
+- **Signals during A-lines.** A tight A-line loop with known values in
+  d0-d6 and a0-a5 runs while `ITIMER_PROF` fires every tick. Most ticks
+  land in the kernel's A-line code, so the signal is delivered on the
+  way out of a fast A-line, through `mac_aline`'s `.Lma_work` exit. The
+  handler checks the registers. When it interrupts the vbr[10]
+  handler's first instruction, it also checks the A-line's frame on the
+  guest stack. QEMU exec traces of `personality_test 200` count 155
+  `.Lma_work` exits on the quadra kernel and 124 on the portable one.
+  Before this case there were none.
+
+The checks behind those figures:
+
+| test | result | evidence (`out/kentry/aline/`) |
+|---|---|---|
+| System.map | `mac_aline` at 0x6760 (quadra q0a78ebaa) and 0x66b0 (portable p6849751a), both 0 mod 16, both between `mactrap` and `ret_from_fork` | `systemmap-placement.txt` |
+| extable checker, quadra | 15 loads, 9 stores, 33 entries (baseline 25), 0 missing | `extable-quadra.log`, `extable-baseline-quadra.log` |
+| extable checker `--sync`, portable | the same, and all 9 stores followed by a NOP | `extable-portable-sync.log` |
+| `personality_test 2000` on QEMU q800, quadra kernel, C and `--asm` | PASS both paths, 356 ok, 3 runs | `qemu-0237-quadra-pt-run*.log` |
+| the same, portable kernel | PASS both paths, 3 runs (and 1 of 4 earlier runs failed a tick test, below) | `qemu-0237-portable-pt-run*.log`, `old-n0/` |
+| the same test source on the kernel before 0237 (quadra) | PASS both paths, identical equivalence line and kernel counters | `qemu-baseline-quadra-pt.log` |
+| counters per path, before and after 0237 | `aline=68 slow=16` on both paths; `ipl0` 567 (C) and 2585 (asm) on both kernels | `counters-summary.txt` |
+| `personality_test 2000` with the speed and signal cases, QEMU q800 | PASS both paths, quadra 4 runs, portable 2 runs; assembly/C 1.30-1.74 | `fix2/` |
+| QEMU `-d exec` trace of `personality_test 200` | TB starts: quadra `mac_aline` 72841, fast `rte` 29710, `.Lma_work` 155; portable 75350, 31238, 124 | `fix1/exec-counts.txt` |
+| desktop and Bluebox (System 7.5.3) on QEMU q800, quadra kernel | Finder in the Bluebox window (`showmac`); macbox flags 7f (`F_FASTASM` on), about 406 A-lines/s, 91,554 by then, declined 6, no oops. An earlier run with the window behind the desktop ran 20 minutes, 551,644 A-lines, no oops | `fix1/boot-quadra*` |
+| 0237 made again on top of 0236 (below) | extable 16 loads, 0 missing (quadra; portable `--sync` 9 NOPs); `/proc/m68k_aline_hist` +1000 for 1000 A-lines on each path; `personality_test` PASS both paths, both kernels | `on-0236/` |
+
+The single tick-test failure was *A7 outside the limit: counted by the
+kernel, no frame* (patch 0151's test), on the C path of the portable
+kernel. A tick posted level 1 between the test clearing `pending` and
+the `MOVE #$2000,SR` that starts `spin_virq`, and the interrupt was taken
+at that MOVE (PC 0x800032fe). No A-line is involved. That privilege
+violation goes through `mactrap`'s unchanged SR path. It did not recur in
+the following 3 runs.
+
+With patch 0236 (`/proc/m68k_aline_hist`, branch perf/quadra-gap), 0237
+does not apply as it is: 0236 adds the trap-word load and the histogram
+count to `mactrap`'s Line-A block, which 0237 removes. Whichever of the
+two merges second has to be made again on top of the other. On top of
+0236, `mac_aline` counts after the commit, as `mac_fast()` does. It takes
+the A-line's PC from the kernel frame before the handler address
+replaces it, loads the trap word into D1 with a MOVES.W, and adds 1 to
+`m68k_aline_hist[word & $fff]`. A fault on that load skips the count
+through its own table entry, like `get_user()` in `mac_fast()`. D1 is
+free there, so no sixth register is saved, and the code before the
+commit stays as it is. The checker then finds 16 loads.
+
+Still to be checked on real hardware:
+
+- `personality_test --asm` with the fault cases on the IIcx (68030,
+  [mf14] and the other store faults with MF_SYNC). QEMU and Snow restart
+  a faulting store, so only the static checker covers the 68030 and
+  68040 reporting rules.
+- `personality_test`'s new speed check on real hardware; the ratio
+  should be well above QEMU's 1.3-1.7.
+- On the Quadra 610, Speedometer CPU against the kernel before 0237.
+  Alternate the two kernels, with at least 3 visible and 3 minimised runs
+  each. The MacBoxSamples "mactrap" share should fall from about 8 %.

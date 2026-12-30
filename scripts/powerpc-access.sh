@@ -36,8 +36,12 @@ echo 1 > "$ROOT/etc/remote/mode"
 if [ ! -x /work/musl/bin/musl-gcc ]; then
 (
     cd /work
-    fetch https://git.musl-libc.org/cgit/musl/snapshot/musl-1.2.5.tar.gz dl/musl-1.2.5.tar.gz
-    echo "83ff394502d1c334b040ea9bc66ec48bba453585e25b05f4bde3741d8245d883  dl/musl-1.2.5.tar.gz" | sha256sum -c
+    # The release tarball and the git snapshot are the same tree, each
+    # pinned (tools/accounts/build.sh); the snapshot URL answers 401 now.
+    fetch https://musl.libc.org/releases/musl-1.2.5.tar.gz dl/musl-1.2.5.tar.gz ||
+        fetch https://git.musl-libc.org/cgit/musl/snapshot/musl-1.2.5.tar.gz dl/musl-1.2.5.tar.gz
+    { echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  dl/musl-1.2.5.tar.gz" | sha256sum -c ||
+      echo "83ff394502d1c334b040ea9bc66ec48bba453585e25b05f4bde3741d8245d883  dl/musl-1.2.5.tar.gz" | sha256sum -c; }
     tar xf dl/musl-1.2.5.tar.gz
     cd musl-1.2.5
     ./configure --target=powerpc-linux-gnu CC=powerpc-linux-gnu-gcc CFLAGS="-Os -mlong-double-64" --prefix=/work/musl --disable-shared

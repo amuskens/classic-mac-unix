@@ -273,6 +273,9 @@ struct desk_busy {
  * own stages with token 0 and its window in h.win. The dialog closes when
  * the Mac's first window appears, or after DESK_LS_END or DESK_LS_FAIL.
  * Only DESK_LS_BEGIN carries the icon: shorter messages end at pixels.
+ * The Bluebox (a Mac window without a close box, not an app Mac) sends the
+ * same DESK_LS_BOOT milestones with token 0, then DESK_LS_READY once it can
+ * take applications: desk's login screen waits for that (bluebox_login.h).
  */
 enum {
 	DESK_LS_BEGIN = 1,	/* the user opened the application (Finder only) */
@@ -332,14 +335,21 @@ struct desk_dock_item {
 };
 #define DESK_PIN_ROUTE 1	/* a Mac application that can run in the Bluebox or its own MacBox */
 
+/* In DESK_BOX_SETTINGS, shareable is 0 for a shortcut to a private disk,
+ * BOX_SHARE_YES, or BOX_SHARE_STAGED for an application outside the Mac
+ * folder: it runs from a staged copy (desk-import), which keeps its own
+ * MacBox unless saved otherwise, whatever this Mac's default. */
+enum { BOX_SHARE_NO, BOX_SHARE_YES, BOX_SHARE_STAGED };
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];
 	uint16_t legacy_ram, shareable, preferred_mb, minimum_mb;
 };
 /* In DESK_BOX_ROUTE, shareable says where this one launch runs instead of
- * the saved setting: 0 as saved, BOX_ROUTE_BLUEBOX or BOX_ROUTE_PRIVATE. */
-enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE };
+ * the saved setting: 0 as saved (else this Mac's default for the key),
+ * BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE, or BOX_ROUTE_SAVED_ONLY as saved
+ * without the Mac's default (a staged copy). */
+enum { BOX_ROUTE_SAVED, BOX_ROUTE_BLUEBOX, BOX_ROUTE_PRIVATE, BOX_ROUTE_SAVED_ONLY };
 
 struct desk_welcome {
 	struct desk_hdr h;

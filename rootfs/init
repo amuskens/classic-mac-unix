@@ -27,9 +27,38 @@ if [ -f /etc/macbox/bootvol ] && grep -qx /dev/copland-boot /etc/macbox/bootvol;
         *) echo "init: cannot identify Copland root ($devno)"; rootdev=;;
     esac
 fi
+# root_clean DEV: true when DEV's ext2 superblock says what would make
+# "e2fsck -p" only print "clean": the ext2 magic, state "valid" and nothing
+# else (the kernel clears that bit on disk while the root is mounted
+# read-write and sets it again at a clean remount read-only or unmount; it
+# adds "errors" when it finds any), no maximal mount count reached, no
+# check interval, no journal, no recovery or orphan list pending. e2fsck
+# itself is a 1.2 MB static program that took about 10 s on a IIcx even on
+# a clean root; od -v reads the 192 bytes from 1068 (superblock offsets 44 to
+# 235, little-endian). Anything it cannot read or does not know runs
+# e2fsck as before.
+root_clean() {
+    command -v od > /dev/null 2>&1 || return 1
+    set -f
+    set -- $(od -v -An -tu1 -j1068 -N192 "$1" 2>/dev/null)
+    set +f
+    [ $# = 192 ] || return 1
+    # (superblock byte N is argument N - 43)
+    eval 'mnt=$(( ${9} + 256 * ${10} )) max=$(( ${11} + 256 * ${12} ))
+          magic=$(( ${13} + 256 * ${14} )) state=$(( ${15} + 256 * ${16} ))
+          interval=$(( ${25} + ${26} + ${27} + ${28} ))
+          journal=$(( ${49} & 4 )) recover=$(( ${53} & 4 ))
+          orphan=$(( ${189} + ${190} + ${191} + ${192} ))'
+    [ "$magic" = 61267 ] && [ "$state" = 1 ] && [ "$interval" = 0 ] &&
+        [ "$journal" = 0 ] && [ "$recover" = 0 ] && [ "$orphan" = 0 ] || return 1
+    # s_max_mnt_count is signed: 0 or below (-1, mke2fs's default) is no limit
+    [ "$max" -ge 32768 ] || [ "$max" = 0 ] || [ "$mnt" -lt "$max" ]
+}
 if [ -n "$rootdev" ] && [ -b "$rootdev" ] &&
    awk '$2 == "/" && $4 ~ /^ro(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then
-    if [ -x /sbin/e2fsck ]; then
+    if [ "${COPLAND_INIT_FSCK:-}" != always ] && root_clean "$rootdev"; then
+        echo "init: $rootdev was unmounted cleanly; no e2fsck"
+    elif [ -x /sbin/e2fsck ]; then
         # /proc/mounts calls the root "/dev/root": without that name e2fsck
         # does not see that the device is mounted (read-only) and fails to
         # open it exclusively (EBUSY)
