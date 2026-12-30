@@ -166,6 +166,7 @@ def main():
             line += f"; ESP/s snapshot to snapshot {statistics.mean(e):.1f}"
         print(line)
     n = [r["cpu"] for r in arms.get("N", [])]
+    ncw = [r["cpu"] - r["warm"] for r in arms.get("N", []) if r["warm"] is not None]
     for a, what in (("S", "Wi-Fi paused vs watch"), ("P", "PRE=25 vs watch"), ("B", "bare vs watch")):
         x = [r["cpu"] for r in arms.get(a, [])]
         w = welch(x, n)
@@ -173,6 +174,34 @@ def main():
             d, h = w
             mn = statistics.mean(n)
             print(f"{a}-N ({what}): {d:+.4f} = {100 * d / mn:+.2f}% of N, 95% interval {100 * (d - h) / mn:+.2f}% to {100 * (d + h) / mn:+.2f}%")
+        # The same difference on counted less the same launch's warm-up,
+        # which takes out what moves a whole launch (the launch-to-launch
+        # spread). The warm-up runs before the job starts, so it is the
+        # same in every arm. Not for P: its point is that the counted run
+        # may differ from its warm-up.
+        if a == "P":
+            continue
+        xcw = [r["cpu"] - r["warm"] for r in arms.get(a, []) if r["warm"] is not None]
+        w = welch(xcw, ncw)
+        if w and n:
+            d, h = w
+            mn = statistics.mean(n)
+            print(f"{a}-N on counted-warmup: {d:+.4f} = {100 * d / mn:+.2f}% of N, 95% interval {100 * (d - h) / mn:+.2f}% to {100 * (d + h) / mn:+.2f}%")
+    # How many runs per arm the S-N interval needs, from the pooled spread
+    # of S and N so far (normal approximation, t about 2.1 at those sizes).
+    sn = [arms.get(a, []) for a in "SN"]
+    if all(len(x) >= 2 for x in sn) and n:
+        mn = statistics.mean(n)
+        for key, label in (("cpu", "counted"), ("cw", "counted-warmup")):
+            vals = [[r["cpu"] if key == "cpu" else (r["cpu"] - r["warm"] if r["warm"] is not None else None) for r in x] for x in sn]
+            vals = [[v for v in x if v is not None] for x in vals]
+            if not all(len(x) >= 2 for x in vals):
+                continue
+            df = sum(len(x) - 1 for x in vals)
+            sp = math.sqrt(sum(statistics.variance(x) * (len(x) - 1) for x in vals) / df)
+            need = lambda hw: math.ceil(2 * (2.1 * sp / (hw * mn)) ** 2)
+            print(f"S,N pooled sd on {label}: {sp:.4f} ({100 * sp / mn:.2f}% of N); "
+                  f"runs per arm for a 95% half-width of 1%: {need(0.01)}, of 0.7%: {need(0.007)}")
 
 
 main()

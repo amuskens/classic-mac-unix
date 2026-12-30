@@ -327,16 +327,22 @@ snap)
 	;;
 mflag)
 	# The pause check of PROCEDURE.md: no Mac, a shell busy loop given with
-	# -M stands for the Mac thread.
+	# -M stands for the Mac thread. It starts computing 3 s late, as in the
+	# procedure, so that the exec's reply is out before the pause.
 	world
 	kill $(pidof macbox)
-	nohup sh -c 'i=0; while [ $i -lt 30000 ]; do i=$((i + 1)); done' >/dev/null 2>&1 &
+	nohup sh -c 'sleep 3; i=0; while [ $i -lt 30000 ]; do i=$((i + 1)); done' >/dev/null 2>&1 &
 	bp=$!
 	$X -m stop -s 6 -w 15 -M $bp -o $L/mflag.log
-	follow 9
+	follow 12
+	ts=$(sed -n 's/^@@ wifi-stop .* start \([0-9.]*\),.*/\1/p' $L/mflag.log)
+	tc=$(sed -n 's/^@@ computing at \([0-9.]*\) .*/\1/p' $L/mflag.log)
+	ok_delay=1
+	[ -n "$ts" ] && [ -n "$tc" ] && [ $(( ${tc%.*}${tc#*.} - ${ts%.*}${ts#*.} )) -ge 250 ] || { echo "mflag: the pause did not wait for the delayed loop (start $ts, computing $tc)"; ok_delay=0; }
 	showlog $L/mflag.log
 	ok=1
 	[ "$NT" -gt 0 ] || ok=0
+	[ $ok_delay = 1 ] || ok=0
 	grep -q '^@@ paused [0-9]' $L/mflag.log && grep -q '^@@ END' $L/mflag.log || ok=0
 	wstate
 	[ $S = R ] || ok=0
