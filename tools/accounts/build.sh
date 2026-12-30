@@ -14,10 +14,16 @@ set -euo pipefail
 JOBS=${JOBS:-4}
 MUSL_VERSION=1.2.5
 DOAS_VERSION=6.8.2
-# musl.libc.org does not answer from every network; the git snapshot is the
-# same tree. Pinned hashes: these become set-user-ID root programs.
-MUSL_URL=https://git.musl-libc.org/cgit/musl/snapshot/musl-$MUSL_VERSION.tar.gz
-MUSL_SHA256=83ff394502d1c334b040ea9bc66ec48bba453585e25b05f4bde3741d8245d883
+# Pinned hashes: these become set-user-ID root programs. musl comes from
+# two places, tried in order: musl.libc.org's release tarball (it does not
+# answer from every network) and git.musl-libc.org's snapshot (it answers
+# 401 since 30 December 2026). They are different archives of the same
+# tree (diff -r of the two unpacked trees showed no difference), so each
+# has its own pinned hash, and a cached copy of either is accepted.
+MUSL_URLS="https://musl.libc.org/releases/musl-$MUSL_VERSION.tar.gz
+https://git.musl-libc.org/cgit/musl/snapshot/musl-$MUSL_VERSION.tar.gz"
+MUSL_SHA256S="a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+83ff394502d1c334b040ea9bc66ec48bba453585e25b05f4bde3741d8245d883"
 DOAS_URL=https://github.com/Duncaen/OpenDoas/releases/download/v$DOAS_VERSION/opendoas-$DOAS_VERSION.tar.xz
 DOAS_SHA256=4e98828056d6266bd8f2c93e6ecf12a63a71dbfd70a5ea99ccd4ab6d0745adf0
 
@@ -26,12 +32,28 @@ get() { # url file sha256
     [ -f "$f" ] || curl -fL --retry 3 -o "$f.part" "$1" && { [ -f "$f" ] || mv "$f.part" "$f"; }
     echo "$3  $f" | sha256sum -c --quiet - || { echo "accounts: bad checksum: $f" >&2; rm -f "$f"; exit 1; }
 }
+get_pinned() { # file "urls" "sha256s": the first url whose file matches one hash
+    local f=$WORK/dl/$1 u h
+    pinned() { for h in $2; do echo "$h  $1" | sha256sum -c --quiet - >/dev/null 2>&1 && return 0; done; return 1; }
+    if [ -f "$f" ]; then
+        pinned "$f" "$3" && return 0
+        echo "accounts: bad checksum: $f" >&2; rm -f "$f"
+    fi
+    for u in $2; do
+        rm -f "$f.part"
+        curl -fL --retry 3 -o "$f.part" "$u" || continue
+        if pinned "$f.part" "$3"; then mv "$f.part" "$f"; return 0; fi
+        echo "accounts: bad checksum from $u" >&2
+    done
+    rm -f "$f.part"
+    echo "accounts: could not get $1 with a pinned checksum" >&2; exit 1
+}
 mkdir -p "$WORK/dl"
 
 # ------------------------------------------------------------------ musl
 MUSL=$WORK/musl-$MUSL_VERSION-m68k      # installed sysroot (cached)
 if [ ! -x "$MUSL/bin/musl-gcc" ]; then
-    get "$MUSL_URL" "musl-$MUSL_VERSION.tar.gz" "$MUSL_SHA256"
+    get_pinned "musl-$MUSL_VERSION.tar.gz" "$MUSL_URLS" "$MUSL_SHA256S"
     rm -rf "$WORK/musl-$MUSL_VERSION"
     tar -C "$WORK" -xf "$WORK/dl/musl-$MUSL_VERSION.tar.gz"
     cd "$WORK/musl-$MUSL_VERSION"
