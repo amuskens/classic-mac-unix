@@ -287,6 +287,13 @@ cmd_install() {
     # file's number, which Penguin's alias stores)
     status "installing system $sys_seq into $t_label: kernel"
     mkdir -p "$mnt/boot" "$mnt/root"
+    # Penguin leaves HFS mounted, and our previous install deliberately
+    # marked it dirty. As in macbox-prepare-disk, clear that marker for
+    # Linux's write, then restore it below for Mac OS's MountCheck. This
+    # changes a flag, not the filesystem's contents or consistency.
+    hfsclean "/dev/$t_dev$t_boot" > /dev/null
+    hfs_rc=$?
+    case $hfs_rc in 0|10) ;; *) die "cannot prepare Linux Boot for writing (hfsclean status $hfs_rc)";; esac
     mount -t hfs "/dev/$t_dev$t_boot" "$mnt/boot" || die "cannot mount Linux Boot of the other slot"
     [ -f "$mnt/boot/vmlinux" ] || { umount "$mnt/boot"; die "the other slot's Linux Boot has no vmlinux"; }
     old=$(stat -c %s "$mnt/boot/vmlinux")

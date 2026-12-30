@@ -1,6 +1,6 @@
 # copland-update: network updates on the Mac
 
-Status 2026-12-29: implemented and tested in QEMU q800 with two Copland
+Status 2026-12-30: implemented and tested in QEMU q800 with two Copland
 disks on one SCSI bus and a local HTTP server (see "Tested"). **No real
 Mac has run it.** The repository side is in [update-repo.md](update-repo.md);
 the reasons behind the two slots, the slot mark and the slot record are in
@@ -75,10 +75,14 @@ doas copland-update commit
    power cut from here on leaves the good slot bootable without an
    "initialize this disk?" dialog (shown in QEMU with the Quadra ROM only,
    [wifi-update.md](wifi-update.md)).
-3. **Kernel**: mounts the other slot's Linux Boot, overwrites `vmlinux` in
+3. **Kernel**: clears the other slot's Linux Boot dirty flag with
+   `hfsclean` so Linux can mount it read-write, then overwrites `vmlinux` in
    place (so the file keeps its number, which Penguin's alias stores),
    unmounts, and marks the volume for Mac OS to check (`hfsclean -d`; `conf`
    line `hfs-dirty 0` turns that off).
+   This follows `macbox-prepare-disk`: `hfsclean` changes a flag and does
+   not repair HFS damage. A failed trial can leave the flag dirty even
+   after a successful write; the next install must clear it again.
 4. **Root**: `e2fsck -p`, mount, unpack the root tree, remove what the
    previous system set's file list had and the new one lacks (nothing, on a
    root that never had an update), copy the machine's own state from the
@@ -173,14 +177,29 @@ the other).
 
 ## Tested
 
-In progress when this was written: `tools/update/qemu-test.py` (QEMU 11 q800,
-32 MB, `-kernel` boot with the test script acting as the ROM by PRAM, two
-slots at SCSI IDs 0 and 3 built from a near-main kernel and initramfs with
-this branch's files laid over, a lossy local server `tools/update/serve.py`)
-had passed its first steps: boot from slot A and `status` naming both slots.
-The install, trial, fallback and commit steps of that test had not finished.
-Host checks: `copland-sig` and `copland-slot` build for m68k with static musl
-(about 100 KB and 50 KB); `make-hda.sh` and `make-universal.sh` pass `bash -n`.
+On 30 December 2026, `tools/update/qemu-test.py` passed all 30 checks
+across five boots (QEMU q800, 32 MB, direct `-kernel` boot, the test script
+selecting the root slot from PRAM). The inputs were the portable main
+`6310bbf` build `p5da1101b`, with this branch's updater files overlaid.
+The local HTTP server dropped connections every 4,000,000 bytes with no
+added delay (`--drop-every 4000000 --delay 0`).
+
+Covered: rejection of a damaged object without touching the other slot,
+resumed download, install and read-back, preservation of machine state,
+set-user-ID and slot identity, removal of obsolete files, an uncommitted
+trial that restarts into the original slot, hiding the failed trial,
+reinstalling it, committing the next trial, waiting past its deadline,
+and rebooting into the committed slot with an up-to-date result.
+
+The first run exposed a retry bug: an install deliberately marked Linux
+Boot dirty for Mac OS, but the next install did not clear the flag before
+mounting it. Linux mounted read-only and the retry failed. The client now
+prepares that flag as `macbox-prepare-disk` does, and recognizes hfsclean's
+successful-change exit status 10. The full five-boot rerun passed.
+
+Host checks: the repository functional suite passes; `copland-sig` and
+`copland-slot` build for m68k with static musl; the client and init script
+pass `sh -n`, and image/build scripts pass `bash -n`.
 
 Not tested: any real Mac (the PRAM write, the slot mark with a real ROM,
 restart from Linux, Wi-Fi throughput, `sha256sum` and `gunzip` speed on a
