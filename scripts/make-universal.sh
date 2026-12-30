@@ -116,6 +116,10 @@ export APPSET=minimal APPBASE=${APPBASE:-${COPLAND_SYSTEM753:-out/system753}/min
 # The Duo's panel is 640x400, the IIcx's monitor is the owner's: leave
 # Display Preferences alone, so each Mac keeps the depth Monitors chose
 export SCREEN=none ROOT_MB=${ROOT_MB:-384} BUILD_ID="$build_id"
+# The IIcx and the Duo are on the small and tiny memory tiers: their 16 MB
+# swap file comes written with the image, so their first boot only runs
+# mkswap. The Quadra 610 removes it at its first boot (S07swap).
+export SWAP_MB=${SWAP_MB:-16}
 [ -z "$panic" ] || export CMDLINE_EXTRA="panic=$panic"
 [ -z "$overnight" ] || export OVERNIGHT="$overnight"
 [ -z "$remote_key" ] || export REMOTE_KEY="$remote_key"

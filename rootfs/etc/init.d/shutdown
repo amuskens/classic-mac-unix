@@ -63,8 +63,17 @@ for p in deskindex deskbench deskclock deskterm desktext deskweb desk; do
 done
 # Linux got this far: copland-report shows it beside S06bootlog's boot line
 [ -w /var/log ] && echo "shutdown $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> /var/log/boots.log
-# The swap file on small machines (S07swap): swapon keeps it open for
-# writing, which would make the read-only remount fail
+# The swap file on small machines (S07swap). A swap file still being
+# written in the background: stop its dd (the next boot goes on with what
+# it wrote), and give the writer a moment to end. Not the writer itself:
+# killed in its mkswap, it would delete a finished file. Then swapoff:
+# swapon keeps the file open for writing, which would make the read-only
+# remount fail
+w=$(cat /run/copland/swap.pid 2>/dev/null) && [ -d "/proc/$w" ] && {
+    pkill -TERM -x -P "$w" dd 2>/dev/null
+    i=0
+    while [ -d "/proc/$w" ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+}
 grep -q '^/' /proc/swaps 2>/dev/null && swapoff -a 2>/dev/null
 sync
 if awk '$2 == "/" && $1 ~ /^\/dev\// && $4 ~ /^rw/ { f = 1 } END { exit !f }' /proc/mounts; then
