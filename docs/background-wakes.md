@@ -75,8 +75,16 @@ With that the interval is 30 s. Without the watch (no inotify) it stays 6 s.
 With no Mac running and nobody at the keyboard, desk itself woke about once
 a second for the menu-bar clock, although the clock shows only hours and
 minutes. It now looks at the clock just after each minute begins
-(`wm_clock_wait_ms`, 20 ms past the minute); setting the clock in Date &
-Time reads it again at once. The Finder's preloading of snapshots, which
+(`wm_clock_wait_ms`, 20 ms past the minute). It reads the clock again at
+once when the time zone changes in Date & Time, and when anything sets the
+clock (Date & Time, `set-clock`'s NTP step after DHCP, `date -s`): desk
+keeps a wall-clock timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which the
+kernel cancels on every clock step.
+
+Signals (a child's exit, SIGTERM at shutdown, SIGUSR1) set a flag and also
+write a byte to a pipe in the poll set. Before, a signal that came while
+desk was busy outside `poll()` waited for the next wakeup, at most a second
+away; with sleeps of up to a minute it now ends the next poll at once. The Finder's preloading of snapshots, which
 used to ride on that wakeup, has its own deadline (`preload_timeout`).
 
 About This Computer was the larger cost. On the IIcx (16 MHz 68030,
@@ -86,7 +94,7 @@ one-pixel fills, and sent all 380 x 240 pixels to the screen. Now the fixed
 part is drawn once. Each line that can change keeps the text it showed, and
 only a line whose figures changed is drawn and sent. It refreshes every 2 s
 while it is in front, every 6 s behind another window, and not at all while
-the screen is off.
+the screen is off. Brought to the front, it refreshes at once.
 
 QEMU q800, 32 MB, `desktop` with no Mac, 120 s with no input
 (out/iicx-ux/idle-wakes; `idle-sample` reads `/proc`):

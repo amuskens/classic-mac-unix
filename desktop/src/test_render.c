@@ -2878,6 +2878,12 @@ int main(int argc, char **argv)
 		int wait = wm_timeout(t), want = (int)wm_clock_wait_ms(&now);
 		CHECK(wait > 0 && wait <= 60020 && wait >= want - 100 && wait <= want + 100,
 		      "a quiet desktop sleeps until the clock's minute (%d ms, want %d)", wait, want);
+		/* a new zone or a set clock: the label is read again at once */
+		wm_clock_set();
+		CHECK(wm_timeout(t) == 0, "a set clock or zone wakes the desktop now");
+		wm_tick(t);
+		wait = wm_timeout(t);
+		CHECK(wait > 0 && wait <= 60020, "then it sleeps to the minute again (%d ms)", wait);
 	}
 	/* The pointer as a watch: its hand moves with the clock, and the
 	 * arrow and what was under it come back */

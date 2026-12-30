@@ -33,6 +33,7 @@
 #include <linux/kd.h>
 #include <linux/rtc.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -3441,6 +3442,9 @@ static void about_draw(void)
 static int about_timeout(uint32_t now, int timeout)
 {
 	if (!about_win || wm_energy_level() == 2) return timeout;
+	/* brought to the front by a click while due in 6 s: refresh now */
+	if (wm_front() == about_win && (int)(about_next - now) > ABOUT_FRONT_MS)
+		about_next = now;
 	int t = (int)(about_next - now);
 	if (t < 0) t = 0;
 	return timeout < 0 || t < timeout ? t : timeout;
@@ -3837,6 +3841,8 @@ static void prefs_changed(unsigned groups)
 		if (tz) setenv("TZ", tz, 1);
 		else unsetenv("TZ");
 		tzset();
+		/* wm_prefs_changed read the clock under the old zone: again */
+		wm_clock_set();
 	}
 	struct desk_prefs p = desk_prefs;
 	p.changed = groups;
@@ -4090,11 +4096,56 @@ static void shutdown_screen(void)
 	plat_present(full);
 }
 
+/* The handler sets a flag and writes a byte here, so a signal that comes
+ * while desk is busy outside poll() still ends the next poll at once. The
+ * loop can sleep up to a minute on a quiet desktop, so without this a
+ * child's exit or a SIGTERM could wait that long. */
+static int signal_pipe[2] = { -1, -1 };
+
 static void on_signal(int sig)
 {
+	int saved = errno;
 	if (sig == SIGUSR1) dump_flag = 1;
 	else if (sig == SIGCHLD) child_flag = 1;
 	else quit_flag = 1;
+	if (signal_pipe[1] >= 0) (void)!write(signal_pipe[1], "", 1);
+	errno = saved;
+}
+
+static void signal_pipe_drain(void)
+{
+	char buf[64];
+	while (read(signal_pipe[0], buf, sizeof buf) > 0)
+		;
+}
+
+/* A timer on the wall clock that the kernel cancels when the clock is set
+ * (Date & Time, set-clock's NTP step at boot, anything calling
+ * settimeofday): the menu-bar clock then reads the time again at once,
+ * instead of at the minute it worked out from the old time. */
+#ifndef TFD_TIMER_CANCEL_ON_SET
+#define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+#endif
+static int clock_step_fd = -1;
+
+static void clock_step_arm(void)
+{
+	struct timespec wall;
+	if (clock_step_fd < 0 || clock_gettime(CLOCK_REALTIME, &wall)) return;
+	struct itimerspec its = { .it_value = { wall.tv_sec + 365L * 86400, 0 } };
+	if (timerfd_settime(clock_step_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, NULL)) {
+		close(clock_step_fd);
+		clock_step_fd = -1;
+	}
+}
+
+static void clock_step_service(void)
+{
+	uint64_t ticks;
+	if (read(clock_step_fd, &ticks, sizeof ticks) < 0 && errno == EAGAIN) return;
+	/* ECANCELED: the clock was set; a value: a year went by. Either way. */
+	wm_clock_set();
+	clock_step_arm();
 }
 
 int desk_server_main(int argc, char **argv)
@@ -4167,6 +4218,9 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
 	sigaction(SIGUSR1, &sa, NULL);
+	if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK)) signal_pipe[0] = signal_pipe[1] = -1;
+	clock_step_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+	clock_step_arm();
 	sigaction(SIGCHLD, &sa, NULL);
 	child_flag = 1; /* reap clients that exited during a desktop exec */
 	signal(SIGPIPE, SIG_IGN);
@@ -4251,7 +4305,7 @@ int desk_server_main(int argc, char **argv)
 		update_quiet_hint(0);
 		update_input_hint(0);
 		pin_trace_tick(0);
-		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
+		struct pollfd pf[4 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
 		for (int i = 0; i < ninputs; i++)
@@ -4273,7 +4327,13 @@ int desk_server_main(int argc, char **argv)
 		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
-		int r = poll(pf, n+1, timeout);
+		pf[n + 1] = (struct pollfd){ signal_pipe[0], POLLIN, 0 };
+		pf[n + 2] = (struct pollfd){ clock_step_fd, POLLIN, 0 };
+		/* a flag set since the last poll: don't sleep on it */
+		if (child_flag || quit_flag || dump_flag) timeout = 0;
+		int r = poll(pf, n + 3, timeout);
+		if (r > 0 && pf[n + 1].revents) signal_pipe_drain();
+		if (r > 0 && pf[n + 2].revents) clock_step_service();
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
