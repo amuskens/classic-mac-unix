@@ -14,7 +14,8 @@ buffer. It has three jobs:
 
 Today the default boot still runs one Mac full screen (`macbox` on the kernel
 command line, the console login). The desktop starts only with `desktop` on the
-command line. With `desktop macbox` the Bluebox starts hidden,
+command line. With `desktop macbox` the Bluebox starts hidden at login and the
+startup picture waits for it ("The Bluebox at login", below),
 and every extra Mac started with `macbox-run NAME` gets a window of its own
 (section 5, "Several Macs").
 
@@ -34,6 +35,77 @@ The session keeps the picture until Finder paints, with an eight-second
 fallback after the window manager starts. About This Computer uses the same
 emblem in the desktop palette. For a diagnostic boot use
 `console=tty0 console=ttyS0 desktop nosplash`.
+
+### The Bluebox at login
+
+When this Mac starts the Bluebox with the session, desk starts it itself
+right after login (`desk-macos`, which runs `macbox-start` through doas)
+and keeps the startup picture on the screen, with a panel under it, until
+the Bluebox is ready for applications. Then the desktop opens. This
+happens at every login: after the boot splash, after the first-password
+step, after Log In or Switch User in the login window and on a
+`nosplash` boot (there desk paints the picture itself). This
+replaces the console login's `macbox-start` (`/etc/profile`), which now
+only runs the Mac when the desktop did not start.
+
+Which Macs do this (`bluebox_login_wanted`, `desktop/src/bluebox_pref.h`;
+desk.log says which rule applied, "bluebox: starting it at login (...)" or
+"bluebox: not started at login: ..."):
+
+| Situation | At login |
+|---|---|
+| `macbox` on the kernel command line, 25 MB or more of MemTotal (Quadra, 32 MB IIci) | started, hidden; the picture waits |
+| `macbox showmac` | started and shown, at any memory size |
+| `macbox`, under 25 MB (16 MB IIcx, 20 MB) | not started: the Bluebox and app Macs do not fit at the same time (S05machine's "small" tier), so it starts from the Apple menu |
+| no `macbox` word (an image made with `MAC_ON_DEMAND=1`) | not started: on demand |
+| `/etc/desk/bluebox-login` says `on` | started, at any size that has a Bluebox at all |
+| `/etc/desk/bluebox-login` says `off` | never started at login |
+| 12 MB or less (`COPLAND_CONSOLE_RAM=0`), `copland.safe` | never |
+
+The rule is the one `/etc/profile` used before, moved into desk;
+`/etc/desk/bluebox-login` is root's file, one word.
+
+**The steps come from macbox, not from a timer.** desk counts the start of
+the supervisor and the Bluebox's window, then macbox's `DESK_LAUNCH`
+messages for that window (`deskproto.h`): the ROM is done, the extensions
+have loaded (the first process), the Finder is in front, the Finder is at
+its event loop with its menu bar, and **ready**: the Linux Toolbox agent in
+its Startup Items has registered, which is what an application in the
+Bluebox needs (`desk-main`). "Ready" goes as soon as the agent registers,
+whatever is in front. The Finder counts as running once it reached its
+event loop in front, or once another application with a menu bar is in
+front after it (a Startup Item that stays in front). macbox cannot tell
+whether the disk has the agent (`scripts/install-mac-apps.sh` puts it on
+make-hda's disks), so a disk without it counts as ready 20 of the Mac's
+seconds after the Finder runs on a 68040, 60 on a 68020 or 68030
+(`bluebox_second`, `macbox/basilisk/appmac_macbox.cpp`; macbox.log:
+"Bluebox: the Finder is running", "Bluebox: ready for applications").
+"Ready" is sent again each second until desk's socket takes it. Only the
+window of the supervisor desk started counts: desk checks that the
+window's client descends from it (`bluebox_descendant`, `server.c`). The bar is determinate, six
+steps, and creeps towards the next step so that a slow one still moves.
+Code: `desktop/src/bluebox_login.h` (state, text and drawing, host-tested
+by `test_bluebox_login`), `wm.c` (the panel on the startup picture),
+`server.c` (`bluebox_login`).
+
+**It never locks anyone out.** The pointer works on the picture, and
+**Skip** (or Escape, or Command-period) opens the desktop at once; the
+Bluebox goes on starting, hidden. The wait also ends, with a note on the
+desktop that says why, when:
+
+- the supervisor exits before "ready" (macbox-start refused, too little
+  free memory, the sandbox refused, or the Mac crashed too often: two
+  crashes on a real Mac, `MACBOX_MAX_CRASHES`); see `/var/log/macbox.log`;
+- no step comes for 2 minutes on a 68040 (`COPLAND_CPU=040`) or 4 minutes
+  on any other Mac. The Bluebox goes on starting; once its window is up,
+  Bluebox in the Apple menu shows it.
+
+A Mac that crashes while it starts is started again by its supervisor; its
+new window continues the same wait, and stays hidden. Once the wait is
+over, a Bluebox that restarts comes back shown, as before.
+
+After Switch User or Log Out, the next session waits up to 30 s for the
+last session's Bluebox to shut down before it starts its own.
 
 ### Text console
 

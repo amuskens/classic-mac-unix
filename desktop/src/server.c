@@ -69,9 +69,11 @@
 #include "mac_priority.h"
 #include "rom_note.h"
 #include "pin.h"
+#include "bluebox_pref.h"
 #include "about_mem.h"
 
 static pid_t spawn_argv(char *const argv[]);
+static int bluebox_descendant(pid_t pid);
 static int user_groups(gid_t *g, int max);
 static int user_file(const char *name, char *text, int size, int write);
 struct Client;
@@ -2337,7 +2339,16 @@ static void new_window(Client *c, struct desk_new_window *m)
 		close(fd);
 		return;
 	}
-	if (flags & WM_BOOT_MAC)
+	/* The Bluebox desk started at login (not any other Mac window without
+	 * a close box): its steps count for the login's wait. A Bluebox that
+	 * restarts while the login waits for it stays hidden too; once the
+	 * wait is over, the main loop clears hide_boot_mac (wm_bluebox_ended). */
+	if ((flags & (DESK_WF_RAW | DESK_WF_NOCLOSE | DESK_WF_APP)) == (DESK_WF_RAW | DESK_WF_NOCLOSE) &&
+	    wm_bluebox_waiting()) {
+		if (bluebox_descendant(c->pid)) wm_bluebox_window(win);
+		else LOG("bluebox: window \"%s\" of pid %d is not the Bluebox started at login", m->title, (int)c->pid);
+	}
+	if ((flags & WM_BOOT_MAC) && !wm_bluebox_waiting())
 		hide_boot_mac = 0;
 	win->buf_size = size;
 	if (use_dirty_pages && (flags & DESK_WF_POLL)) win->dirty_pages = collect_pages;
@@ -3049,9 +3060,14 @@ static void client_message(int slot)
 		m.launch.text[DESK_LAUNCH_TEXT - 1] = 0;
 		w = m.h.win ? client_win(c, m.h.win) : NULL;
 		if (c->mac) {
-			/* a Mac speaks for its own starting window only */
+			/* a Mac speaks for its own starting window only; the
+			 * Bluebox's (no close box, not an app Mac) for the login
+			 * screen's steps (bluebox_login.h) */
 			if (w && (w->flags & DESK_WF_APP) && !m.launch.token && m.launch.stage != DESK_LS_BEGIN)
 				wm_launch(&m.launch, 0, w, 0);
+			else if (w && !(w->flags & DESK_WF_APP) && !m.launch.token &&
+			         (w->flags & (DESK_WF_RAW | DESK_WF_NOCLOSE)) == (DESK_WF_RAW | DESK_WF_NOCLOSE))
+				wm_bluebox_launch(w, &m.launch);
 		} else if (w && (w->flags & DESK_WF_DESKTOP))
 			wm_launch(&m.launch, n == sizeof m.launch, NULL, 1);
 		else if (!w && m.launch.token && m.launch.stage != DESK_LS_BEGIN) {
@@ -3243,6 +3259,146 @@ static pid_t spawn(const char *cmd)
 	pid_t pid = spawn_argv(argv);
 	VLOG("started \"%s\" (pid %d)", cmd, (int)pid);
 	return pid;
+}
+
+/* ------------------------------------------------ the Bluebox at login */
+
+/* desk-macos (macbox-start's supervisor) started with the session; until
+ * then, while the last session's supervisor is still shutting its Bluebox
+ * down, the time to give up (bluebox_login.h, docs/desktop.md "The
+ * Bluebox at login"). */
+static pid_t bluebox_pid;
+static uint32_t bluebox_old_until;
+enum { BLUEBOX_OLD_MS = 30000 };
+
+/* A Bluebox supervisor runs (macbox-supervise's pid file in root's
+ * /run/macbox): the last session's, or a console login's full-screen Mac */
+static int bluebox_supervisor_running(void)
+{
+	char buf[64], path[64];
+	FILE *f = fopen("/run/macbox/supervisor.pid", "re");
+	if (!f) return 0;
+	int pid = fgets(buf, sizeof buf, f) ? atoi(buf) : 0;
+	fclose(f);
+	if (pid <= 1) return 0;
+	snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char cmd[256];
+	ssize_t n = read(fd, cmd, sizeof cmd - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	for (ssize_t i = 0; i < n; i++)
+		if (!cmd[i]) cmd[i] = ' ';
+	cmd[n] = 0;
+	return strstr(cmd, "macbox-supervise") != NULL;
+}
+
+/* How long the login waits for a step: a cold Bluebox boot on a 16 MHz
+ * 68030 takes minutes (the IIcx: 106 s from the menu to its window), and
+ * a 68020 is slower still. Only a 68040 (S05machine's COPLAND_CPU=040)
+ * gets the short limit; an unknown CPU gets the long one. */
+static uint32_t bluebox_stall_ms(void)
+{
+	FILE *f = fopen(MACBOX_ENV, "re");
+	char line[64];
+	int fast = 0;
+	while (f && fgets(line, sizeof line, f))
+		if (!strcmp(line, "COPLAND_CPU=040\n")) fast = 1;
+	if (f) fclose(f);
+	return fast ? 120000 : 240000;
+}
+
+/* Whether the client with this pid descends from the supervisor desk
+ * started at login (desk-macos, doas, macbox-start, macbox-supervise,
+ * macbox): only that Mac's window is the one the login waits for. */
+static int bluebox_descendant(pid_t pid)
+{
+	for (int depth = 0; bluebox_pid > 0 && pid > 1 && depth < 16; depth++) {
+		if (pid == bluebox_pid) return 1;
+		char path[64], buf[512];
+		snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return 0;
+		ssize_t n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0) return 0;
+		buf[n] = 0;
+		/* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+		char *p = strrchr(buf, ')');
+		if (!p || sscanf(p + 1, " %*c %d", &pid) != 1) return 0;
+	}
+	return 0;
+}
+
+static void bluebox_spawn(uint32_t now)
+{
+	bluebox_old_until = 0;
+	bluebox_pid = spawn("desk-macos");
+	if (bluebox_pid < 0) {
+		bluebox_pid = 0;
+		wm_bluebox_exited(1, 1, 0);
+		return;
+	}
+	wm_bluebox_spawned(now);
+}
+
+/* Whether this session starts the Bluebox at login (bluebox_pref.h):
+ * asked before the screen is set up, so that a session without the boot
+ * splash (Log In and Switch User from the login window, a "nosplash"
+ * boot) gets the startup picture to hold too. */
+static int bluebox_at_login(void)
+{
+	const char *why = "";
+	if (!bluebox_login_wanted(&why)) {
+		LOG("bluebox: not started at login: %s", why);
+		return 0;
+	}
+	if (access("/usr/bin/macbox", X_OK) || access("/etc/macbox/ROM", R_OK)) {
+		LOG("bluebox: not started at login: %s", access("/usr/bin/macbox", X_OK) ?
+		    "macbox is not installed" : "no ROM in /etc/macbox/ROM");
+		return 0;
+	}
+	LOG("bluebox: starting it at login (%s)", why);
+	return 1;
+}
+
+/* After the session's programs: start the Bluebox and hold the startup
+ * picture until it is ready */
+static void bluebox_login(uint32_t now)
+{
+	/* hidden unless the command line says showmac (S49desktop sets this
+	 * for "macbox"; also for /etc/desk/bluebox-login) */
+	{
+		char cmdline[1024] = "";
+		FILE *f = fopen("/proc/cmdline", "re");
+		if (f) {
+			if (!fgets(cmdline, sizeof cmdline, f)) cmdline[0] = 0;
+			fclose(f);
+		}
+		if (!bluebox_word(cmdline, "showmac")) hide_boot_mac = 1;
+	}
+	int old = bluebox_supervisor_running();
+	wm_bluebox_begin(now, bluebox_stall_ms(), old);
+	if (old) {
+		LOG("bluebox: the last Bluebox's supervisor still runs; waiting for it");
+		bluebox_old_until = now + BLUEBOX_OLD_MS;
+	} else
+		bluebox_spawn(now);
+}
+
+/* Once a second while waiting for the last session's supervisor */
+static void bluebox_login_tick(uint32_t now)
+{
+	static uint32_t checked;
+	if (!bluebox_old_until || now - checked < 1000) return;
+	checked = now;
+	if (!bluebox_supervisor_running()) bluebox_spawn(now);
+	else if ((int)(now - bluebox_old_until) >= 0) {
+		bluebox_old_until = 0;
+		LOG("bluebox: another Bluebox supervisor still runs; not starting one at login");
+		wm_bluebox_cancel();
+	}
 }
 
 static void run_session(const char *path)
@@ -4444,13 +4600,17 @@ int desk_server_main(int argc, char **argv)
 	int welcome = getenv("DESK_WELCOME") != NULL;
 	unsetenv("DESK_WELCOME");
 	if (welcome && !first) wm_welcome(sess_name);
-	if ((boot || welcome) && !first) wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
+	int bluebox_start = session && sess_uid && !first && !login && boot != 2 && bluebox_at_login();
+	if ((boot || welcome || bluebox_start) && !first)
+		wm_startup(&screen, now_ms(), getenv("DESK_SPLASH_PAINTED") != NULL);
 	else wm_init(&screen);
 	pin_hot();
 	pin_trace.on = getenv("DESK_PIN_TRACE") || access("/etc/desk/pin-trace", F_OK) == 0;
 	LOG("running, socket %s, rss %ld K", first ? "none (first password)" : sock_path, rss_kb(getpid()));
-	if (session && !first)
+	if (session && !first) {
 		run_session(session);
+		if (bluebox_start) bluebox_login(now_ms());
+	}
 
 	if (session && sess_uid && !first && access("/etc/macbox/ROM", R_OK) == 0) {
 		FILE *mounts = fopen("/proc/mounts", "re");
@@ -4494,6 +4654,7 @@ int desk_server_main(int argc, char **argv)
 		timeout = input_hint_timeout(&input_hint, now, input_hold_ms, timeout);
 		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
+		if (bluebox_old_until && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
 		pf[n + 1] = (struct pollfd){ signal_pipe[0], POLLIN, 0 };
 		pf[n + 2] = (struct pollfd){ clock_step_fd, POLLIN, 0 };
@@ -4537,6 +4698,14 @@ int desk_server_main(int argc, char **argv)
 						"SSH stopped. The backup server takes over.";
 					remote_draw();
 				}
+				if (child == bluebox_pid) {
+					bluebox_pid = 0;
+					LOG("bluebox: its supervisor (started at login) exited, status %d%s",
+					    WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status),
+					    WIFEXITED(status) ? "" : " (signal)");
+					wm_bluebox_exited(WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+					                  WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+				}
 				tcp_reaped(child, status);
 				users_reaped(child, status);
 			}
@@ -4566,6 +4735,12 @@ int desk_server_main(int argc, char **argv)
 		wm_tick(now);
 		now = input_checkpoint(pf + 1, &input_checked);
 		users_tick(now);
+		bluebox_login_tick(now);
+		{	/* the login's wait is over: the Bluebox's next window
+			 * (a restart) is shown again, as before the wait */
+			int had;
+			if (wm_bluebox_ended(&had) && had) hide_boot_mac = 0;
+		}
 		preload_tick(now);
 		tcp_tick(now);
 		sound_tick(now);

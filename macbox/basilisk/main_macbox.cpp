@@ -250,7 +250,7 @@ extern bool DeskDocumentTargetFront(void);
 extern bool DeskIdleContext(void);
 extern void DeskBusy(void);
 #include "../../desktop/src/deskproto.h"	// (DESK_LS_*, for DeskLaunchProgress)
-extern void DeskLaunchProgress(int stage, uint32 done, uint32 total);
+extern bool DeskLaunchProgress(int stage, uint32 done, uint32 total);
 extern void DeskIdleAgain(void);
 static void note_idle_point(void);
 static inline void desk_busy_check(void);

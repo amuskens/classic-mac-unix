@@ -3080,6 +3080,90 @@ static void test_power_screen(const char *dir)
 	wm_private_panel(NULL, (Rect){0});
 }
 
+/* The Bluebox at login (bluebox_login.h, wm.c): the startup picture waits
+ * for the window the server bound and for its "ready", Skip (Escape) ends
+ * it at once, and a supervisor that exits ends it with a note. The end is
+ * reported once (wm_bluebox_ended), so that the server shows the
+ * Bluebox's next window again (hide_boot_mac). */
+static Win *find_note(const char *title)
+{
+	for (int i = 0; i < wm_nwins; i++)
+		if (wm_wins[i]->kind == WK_NOTE && !strcmp(wm_wins[i]->title, title)) return wm_wins[i];
+	return NULL;
+}
+
+static void test_bluebox_wait(const char *dir, uint32_t *clock)
+{
+	uint32_t t = *clock;
+	static uint8_t buf[160 * 90];
+	struct desk_launch m;
+	int had = -1;
+	memset(buf, C_WHITE, sizeof buf);
+	CHECK(!wm_bluebox_ended(&had), "no Bluebox wait yet");
+	/* ready */
+	wm_startup(&scr, t, 0);
+	wm_bluebox_begin(t, 120000, 0);
+	CHECK(wm_bluebox_waiting(), "the login waits for the Bluebox");
+	wm_tick(t += 9000);
+	CHECK(scr.pix[0] == C_WHITE, "the picture outlasts its own 8 s while the Bluebox starts");
+	CHECK(wm_timeout(t) >= 0 && wm_timeout(t) <= 500, "the creeping bar wakes the loop at most twice a second");
+	Win *other = wm_create(160, 90, 60, 75, "Other", DESK_WF_RAW | DESK_WF_NOCLOSE | WM_BOOT_MAC,
+	                       buf, 160, (struct Client *)21, WK_CLIENT);
+	Win *bb = wm_create(160, 90, 60, 75, "Bluebox", DESK_WF_RAW | DESK_WF_NOCLOSE | WM_BOOT_MAC,
+	                    buf, 160, (struct Client *)22, WK_CLIENT);
+	wm_bluebox_window(bb);	/* (the server bound this one, not "other") */
+	memset(&m, 0, sizeof m);
+	m.stage = DESK_LS_READY;
+	wm_bluebox_launch(other, &m);
+	CHECK(wm_bluebox_waiting(), "another Mac window's \"ready\" does not end the wait");
+	m.stage = DESK_LS_BOOT;
+	m.done = DESK_BOOT_SYSTEM;
+	wm_bluebox_launch(bb, &m);
+	shot(dir, "00-bluebox-wait");
+	m.stage = DESK_LS_READY;
+	m.done = 0;
+	wm_bluebox_launch(bb, &m);
+	CHECK(!wm_bluebox_waiting(), "the Bluebox's \"ready\" ends the wait");
+	CHECK(wm_bluebox_ended(&had) && had == 1 && !wm_bluebox_ended(&had), "the end is reported once, with its window");
+	wm_tick(t += 3000);
+	wm_tick(t += 1);
+	CHECK(scr.pix[0] == C_BLACK, "the desktop comes after \"ready\"");
+	CHECK(!find_note("Bluebox"), "no note after \"ready\"");
+	wm_destroy(other);
+	wm_destroy(bb);
+	/* Skip: Escape on the picture */
+	wm_startup(&scr, t, 0);
+	wm_bluebox_begin(t, 120000, 0);
+	wm_tick(t += 1000);
+	wm_key(1, 1, 0, 0, ++t);
+	CHECK(!wm_bluebox_waiting() && wm_bluebox_ended(&had) && had == 0, "Escape skips the wait");
+	wm_tick(t += 1);
+	CHECK(scr.pix[0] == C_BLACK && !find_note("Bluebox"), "Skip opens the desktop at once, without a note");
+	/* the supervisor exits before "ready" */
+	wm_startup(&scr, t, 0);
+	wm_bluebox_begin(t, 120000, 0);
+	wm_tick(t += 1000);
+	wm_bluebox_exited(1, 0, 0);
+	CHECK(!wm_bluebox_waiting() && wm_bluebox_ended(&had), "a supervisor that exits ends the wait");
+	wm_tick(t += 1);
+	Win *note = find_note("Bluebox");
+	CHECK(scr.pix[0] == C_BLACK && note, "the desktop comes with a note that says why");
+	shot(dir, "00-bluebox-failed");
+	if (note) wm_destroy(note);
+	/* nothing for the stall time */
+	wm_startup(&scr, t, 0);
+	wm_bluebox_begin(t, 120000, 0);
+	wm_tick(t += 119000);
+	CHECK(wm_bluebox_waiting(), "still waiting before the stall time");
+	wm_tick(t += 1000);
+	CHECK(!wm_bluebox_waiting(), "the stall time ends the wait");
+	wm_tick(t += 1);
+	note = find_note("Bluebox");
+	CHECK(scr.pix[0] == C_BLACK && note && wm_bluebox_ended(&had), "a stalled Bluebox: the desktop and a note");
+	if (note) wm_destroy(note);
+	*clock = t;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : ".";
@@ -4686,6 +4770,7 @@ int main(int argc, char **argv)
 	printf("poll: %u polls, %u us average (host)\n", mac->polls, mac->poll_us / mac->polls);
 	(void)t0;
 	test_minimise_start(&t);
+	test_bluebox_wait(dir, &t);
 	printf("%s (%d failures)\n", fails ? "FAILED" : "ok", fails);
 	return fails != 0;
 }

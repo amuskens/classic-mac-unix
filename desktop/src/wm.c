@@ -8,6 +8,7 @@
  * LC II) and nothing flickers. Windows are moved Mac-style: a dotted outline
  * follows the pointer and the window moves when the button is released.
  */
+#include <stdarg.h>
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include "deskdirty.h"
 #include "sync_row.h"
 #include "launch_progress.h"
+#include "bluebox_login.h"
 
 Win *wm_wins[MAX_WINDOWS];
 int wm_nwins;
@@ -582,6 +584,15 @@ static const char *cur_shape[CURSOR_H];	/* arrow or watch */
 static struct { int on, frame; uint32_t next; } waiting;
 static struct { char name[32]; int on, frame; uint32_t next; } welcome;
 enum { WELCOME_MS = 100 };
+/* The Bluebox at login (bluebox_login.h): the startup picture waits for
+ * it. skip_down: Skip is held; startup_cut: end the picture now (Skip, or
+ * the wait failed); note: the failure, said once the desktop is up. */
+static BlueboxLogin bluebox;
+static int bluebox_skip_down, startup_cut, bluebox_drawn;
+/* the wait has ended (wm_bluebox_ended); had: with a Bluebox window up */
+static int bluebox_over, bluebox_over_had;
+static char bluebox_note[BL_WHY];
+static int bluebox_shown(void) { return startup && bl_active(&bluebox); }
 static int screen_nest, cur_need_redraw;
 
 static Rect screen_rect(void) { return rect_make(0, 0, wm_screen->w, wm_screen->h); }
@@ -713,7 +724,7 @@ static void cursor_erase(void)
 
 static void cursor_draw(void)
 {
-	if (startup || magnified || cur_drawn || cur_hidden)
+	if ((startup && !bluebox_shown()) || magnified || cur_drawn || cur_hidden)
 		return;
 	cur_rect = rect_make(wm_ptr_x - 1, wm_ptr_y - 1, CURSOR_W, CURSOR_H);
 	Rect r = rect_isect(cur_rect, screen_rect());
@@ -1802,6 +1813,150 @@ void wm_init(Surface *screen)
 	plat_present(cur_rect);
 }
 
+/* ------------------------------------------------- the Bluebox at login */
+
+/* (desk.log's format, server.c logf_: the uptime, for timing a boot) */
+static void bluebox_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void bluebox_log(const char *fmt, ...)
+{
+	va_list ap;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	fprintf(stderr, "desk %5ld.%03ld: bluebox: ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+
+static Rect bluebox_rect(void)
+{
+	int top, bottom;
+	startup_art_rows(wm_screen, &top, &bottom);
+	return bl_rect(wm_screen->w, wm_screen->h, top, bottom);
+}
+
+/* The panel, if it looks different (bl_changed); everything after a step */
+static void bluebox_paint(uint32_t now)
+{
+	int bar_only;
+	if (!startup || !bl_changed(&bluebox, now, &bar_only)) return;
+	if (!bluebox_drawn) bar_only = 0;
+	Rect r = bluebox_rect(), d = bar_only ? rect_inset(bl_bar(r), 1) : r;
+	Rect clip = wm_screen->clip;
+	gfx_set_clip(wm_screen, screen_rect());
+	screen_begin(d);
+	if (bar_only) bl_draw_bar(wm_screen, r, &bluebox, now);
+	else bl_draw(wm_screen, r, &bluebox, now, bluebox_skip_down);
+	screen_end(d);
+	wm_screen->clip = clip;
+	bluebox_drawn = 1;
+}
+
+/* The wait is over: the desktop comes now (skipped: the Bluebox goes on
+ * starting, hidden), or once the picture's own time is up (ready). */
+static void bluebox_end_wait(int skipped)
+{
+	if (skipped) {
+		bl_skip(&bluebox);
+		bluebox_log("skipped at login after %u s; it goes on starting",
+		    (unsigned)((plat_now_ms() - bluebox.t_begin) / 1000));
+	}
+	if (bluebox.state == BL_FAILED) {
+		bluebox_log("%s", bluebox.why);
+		snprintf(bluebox_note, sizeof bluebox_note, "%s", bluebox.why);
+	}
+	bluebox_over = 1;
+	bluebox_over_had = bluebox.win != 0;
+	if (bluebox.state != BL_READY) startup_cut = 1;
+	else bluebox_log("ready %u s after login", (unsigned)((plat_now_ms() - bluebox.t_begin) / 1000));
+	bluebox_skip_down = 0;
+	cursor_erase();
+}
+
+/* After a step, or the end of the wait (ready, failed, cancelled) */
+static void bluebox_changed(void)
+{
+	if (bl_active(&bluebox)) {
+		bluebox_paint(plat_now_ms());
+		return;
+	}
+	if (bluebox.state == BL_OFF) return;
+	bluebox_paint(plat_now_ms());
+	bluebox_end_wait(0);
+	bluebox.state = BL_OFF;
+}
+
+static void bluebox_click(int down)
+{
+	Rect skip = rect_inset(bl_skip_rect(bluebox_rect()), -2);
+	int in = rect_contains(skip, wm_ptr_x, wm_ptr_y);
+	if (down) {
+		if (!in) return;
+		bluebox_skip_down = 1;
+		bluebox.drawn_state = -1;
+		bluebox_paint(plat_now_ms());
+		return;
+	}
+	if (!bluebox_skip_down) return;
+	bluebox_skip_down = 0;
+	if (in) bluebox_end_wait(1);
+	else {
+		bluebox.drawn_state = -1;
+		bluebox_paint(plat_now_ms());
+	}
+}
+
+void wm_bluebox_begin(uint32_t now, uint32_t stall_ms, int waiting_old)
+{
+	if (!startup) return;	/* (no startup picture: nothing to hold) */
+	bl_begin(&bluebox, now, stall_ms, waiting_old);
+	bluebox_drawn = 0;
+	bluebox_log("waiting for it at login (no progress for %u s ends the wait)", (unsigned)(stall_ms / 1000));
+	bluebox_paint(now);
+	cursor_draw();
+	plat_present(cur_rect);
+}
+
+void wm_bluebox_spawned(uint32_t now)
+{
+	if (bluebox.state != BL_WAIT_OLD) return;
+	bl_spawned(&bluebox, now);
+	bluebox_changed();
+}
+
+int wm_bluebox_waiting(void) { return bl_active(&bluebox); }
+
+int wm_bluebox_ended(int *had_window)
+{
+	if (!bluebox_over) return 0;
+	bluebox_over = 0;
+	*had_window = bluebox_over_had;
+	return 1;
+}
+
+void wm_bluebox_window(Win *w)
+{
+	if (w && bl_window(&bluebox, w->id, plat_now_ms())) bluebox_changed();
+}
+
+void wm_bluebox_launch(Win *w, const struct desk_launch *m)
+{
+	if (w && bl_message(&bluebox, w->id, m, plat_now_ms())) bluebox_changed();
+}
+
+void wm_bluebox_exited(int exited, int code, int sig)
+{
+	if (bl_exited(&bluebox, exited, code, sig)) bluebox_changed();
+}
+
+void wm_bluebox_cancel(void)
+{
+	if (!bl_active(&bluebox)) return;
+	bluebox.state = BL_SKIPPED;
+	bluebox_changed();
+}
+
 /* Let Finder start while the artwork is on screen. The timeout keeps
  * the desktop usable even if Finder fails to connect. */
 void wm_startup(Surface *screen, uint32_t now, int painted)
@@ -1822,6 +1977,11 @@ void wm_startup(Surface *screen, uint32_t now, int painted)
 
 static int startup_left(uint32_t now)
 {
+	if (startup_cut) return 0;
+	if (bl_active(&bluebox)) {
+		int d = bl_due(&bluebox, now);
+		return d <= 0 ? 1 : d;
+	}
 	uint32_t elapsed = now - startup_time;
 	unsigned limit = desktop_ready ? welcome.on ? 2500 : 1500 : 8000;
 	return elapsed < limit ? limit - elapsed : 0;
@@ -2269,6 +2429,7 @@ void wm_launch_space(Win *w)
 
 void wm_destroy(Win *w)
 {
+	if (bl_window_gone(&bluebox, w->id, plat_now_ms())) bluebox_changed();
 	int was_front = w == wm_front();
 	if (overview) ov_forget(w->id);
 	int redraw = fullscreen == w || (w->exclusive && was_front && !overview);
@@ -3644,6 +3805,10 @@ void wm_mouse_abs(int x, int y, uint32_t now)
 		return;
 	wm_ptr_x = x;
 	wm_ptr_y = y;
+	if (bluebox_shown()) {
+		cursor_update();
+		return;
+	}
 	if (private_panel) {
 		cursor_update();
 		if (force_active) force_event(DESK_EV_MOUSE_MOVE, 0, 0, 0);
@@ -4189,6 +4354,10 @@ void wm_button(int button, int down, uint32_t now)
 		if (!button) force_event(down ? DESK_EV_MOUSE_DOWN : DESK_EV_MOUSE_UP, 0, 0, 0);
 		return;
 	}
+	if (bluebox_shown() && !button) {
+		bluebox_click(down);
+		return;
+	}
 	if (startup || (tracking == TR_CONTENT && button != content_button)) return;
 	if (motion.expand_id && down) motion_finish();
 	if (fullscreen) {
@@ -4483,7 +4652,12 @@ void wm_key(int code, int value, int ch, int mods, uint32_t now)
 {
 	event_now = now;
 	shown_track();
-	if (startup) return;
+	if (startup) {
+		/* Escape or Command-period: Skip */
+		if (bluebox_shown() && value == 1 && ((code == 1 && !mods) || (code == 52 && mods == DESK_MOD_META)))
+			bluebox_end_wait(1);
+		return;
+	}
 	if (mods != key_mods) {
 		key_mods = mods;
 		/* Option and Command change a Finder drag's badge at once. */
@@ -5345,7 +5519,7 @@ static int timeout(uint32_t now)
 	if (private_panel) return 250;
 	if (startup) {
 		int left = startup_left(now), w = (int)(welcome.next - now);
-		return welcome.on && w < left ? w < 0 ? 0 : w : left;
+		return welcome.on && !bluebox_drawn && w < left ? w < 0 ? 0 : w : left;
 	}
 	/* A Space covers the native menu clock and launch animation. Keep
 	 * the existing ceiling and all input and guest display deadlines. */
@@ -5485,7 +5659,12 @@ void wm_tick(uint32_t now)
 	}
 	if (private_panel) return;
 	if (startup) {
+		if (bl_active(&bluebox)) {
+			if (bl_tick(&bluebox, now)) bluebox_changed();
+			else bluebox_paint(now);
+		}
 		if (startup_left(now)) {
+			if (bluebox_drawn) return;
 			if (welcome.on && (int)(now - welcome.next) >= 0) {
 				plat_present(startup_welcome(wm_screen, welcome.name, ++welcome.frame));
 				welcome.next = now + WELCOME_MS;
@@ -5493,10 +5672,15 @@ void wm_tick(uint32_t now)
 			return;
 		}
 		startup = 0;
+		startup_cut = 0;
 		plat_startup_palette(NULL);
 		wm_redraw_all();
 		cursor_draw();
 		plat_present(cur_rect);
+		if (bluebox_note[0]) {
+			wm_note("Bluebox", bluebox_note, 360, 96, -1, -1);
+			bluebox_note[0] = 0;
+		}
 		/* The new desktop opens from the middle of the screen. */
 		if (welcome.on)
 			motion_start(rect_make(wm_screen->w/2 - 20, wm_screen->h/2 - 15, 40, 30), screen_rect(), 0);
