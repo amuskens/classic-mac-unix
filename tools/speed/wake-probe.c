@@ -8,11 +8,19 @@
  * desk and the Wi-Fi worker wait. The waker runs either as a second
  * thread of this process (same mm: two switches per wake, no switch_mm)
  * or in a forked process (adds switch_mm and the ATC flush it brings).
- * A control arm runs the same work with no waker. Arms are interleaved,
- * so slow drift in the background (the tick, daemons) hits all of them.
+ * A control arm runs the same work with no waker. Each round runs
+ * control, thread T..., control, proc T..., control, and every waker arm
+ * is compared with the straight line between the controls before and
+ * after it in the same round, so slow drift in the background (the tick,
+ * the Wi-Fi poll ramp, daemons) cancels to first order.
  *
- *   loss share = (wall with waker - wall of control) / wall with waker
- *   cost per wake = (wall with waker - wall of control) / wakes in the arm
+ *   loss share = (wall with waker - control at that arm) / wall with waker
+ *   cost per wake = (wall with waker - control at that arm) / wakes in the arm
+ *
+ * The summary also fits, for each load and waker kind, the time lost
+ * against the wake count over all T and rounds: the slope is the cost of
+ * one wake, and it is less sensitive than any single T to a fixed cost
+ * per arm.
  *
  * Two loads:
  *   reg    the 3-cycle register loop of speedprobe and the kernel's delay:
@@ -29,7 +37,7 @@
  * outside the timed part.
  *
  * usage: wake-probe [-t MS,MS,..] [-m thread,proc] [-l reg,cache]
- *                   [-d SECS] [-r ROUNDS] [-W KB] [-M MHZ] [-q]
+ *                   [-d SECS] [-r ROUNDS] [-W KB] [-P PAGES] [-M MHZ] [-q]
  *   -t   waker timeouts in ms (default 100,35,20)
  *   -m   waker kinds (default thread,proc)
  *   -l   loads (default reg,cache)
@@ -37,10 +45,16 @@
  *   -r   rounds (default 3); every round runs every arm once
  *   -W   KB the waker reads per wake from its own 64 KB buffer, at a
  *        moving offset, to stand in for a shape scan (default 0)
+ *   -P   pages the waker touches per wake: one word in each of PAGES
+ *        pages of its own buffer (at most 512), to bound what a scan
+ *        that spans many pages costs in ATC misses and table walks; the
+ *        040's ATCs hold 64 entries each (default 0)
  *   -M   CPU clock in MHz for the cycle column (default /proc/cpuinfo)
  *   -q   quick function check: -d 1 -r 1
  *
  * Needs no privileges. Run it alone: nothing else should compute.
+ * It sets an alarm at twice its expected run time plus 2 minutes, so a
+ * bad calibration cannot leave a busy loop running for long.
  *
  * Build (static m68k, as tools/speed/tsamp.c):
  *   m68k-linux-gnu-gcc -m68040 -O2 -static -s -pthread -Wall \
@@ -112,7 +126,9 @@ struct shared {
 	volatile unsigned long sink;
 };
 static struct shared *sh;
-static int waker_ms, waker_kb;
+static int waker_ms, waker_kb, waker_pages;
+static char *page_buf;
+static long page_size = 4096;
 
 static void *waker(void *arg)
 {
@@ -128,6 +144,13 @@ static void *waker(void *arg)
 			for (i = 0; i < n; i += 4)
 				sum += *(volatile unsigned *)(waker_buf + ((off + i) & (sizeof waker_buf - 4)));
 			off += n;
+		}
+		if (waker_pages) {
+			unsigned at = (unsigned)(sh->wakes * 16) & (page_size - 4);
+			int pg;
+
+			for (pg = 0; pg < waker_pages; pg++)
+				sum += *(volatile unsigned *)(page_buf + pg * page_size + at);
 		}
 	}
 	sh->sink = sum;
@@ -316,7 +339,7 @@ int main(int argc, char **argv)
 	char *p;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	while ((opt = getopt(argc, argv, "t:m:l:d:r:W:M:q")) != -1) {
+	while ((opt = getopt(argc, argv, "t:m:l:d:r:W:P:M:q")) != -1) {
 		switch (opt) {
 		case 't':
 			nt = 0;
@@ -334,17 +357,21 @@ int main(int argc, char **argv)
 		case 'd': secs = atof(optarg); break;
 		case 'r': rounds = atoi(optarg); break;
 		case 'W': waker_kb = atoi(optarg); break;
+		case 'P': waker_pages = atoi(optarg); break;
 		case 'M': mhz = atof(optarg); set_mhz = 0; break;
 		case 'q': secs = 1; rounds = 1; break;
 		default:
 			fprintf(stderr, "usage: %s [-t MS,..] [-m thread,proc] [-l reg,cache] "
-				"[-d SECS] [-r ROUNDS] [-W KB] [-M MHZ] [-q]\n", argv[0]);
+				"[-d SECS] [-r ROUNDS] [-W KB] [-P PAGES] [-M MHZ] [-q]\n", argv[0]);
 			return 2;
 		}
 	}
 	if (rounds < 1) rounds = 1;
 	if (rounds > MAXR) rounds = MAXR;
 	if (waker_kb > 64) waker_kb = 64;
+	if (waker_kb < 0) waker_kb = 0;
+	if (waker_pages > 512) waker_pages = 512;
+	if (waker_pages < 0) waker_pages = 0;
 	if (!nt || !(use_thread || use_proc) || !(use_reg || use_cache) || secs <= 0) {
 		fprintf(stderr, "%s: nothing to run\n", argv[0]);
 		return 2;
@@ -359,8 +386,15 @@ int main(int argc, char **argv)
 	if (sh == MAP_FAILED) { perror("mmap"); return 1; }
 	memset(cache_data, 1, sizeof cache_data);
 	memset(waker_buf, 2, sizeof waker_buf);
+	if (sysconf(_SC_PAGESIZE) > 0) page_size = sysconf(_SC_PAGESIZE);
+	if (waker_pages) {
+		page_buf = mmap(NULL, waker_pages * page_size, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (page_buf == MAP_FAILED) { perror("mmap"); return 1; }
+		memset(page_buf, 3, waker_pages * page_size);
+	}
 
-	/* arms: control, thread T..., control, proc T... */
+	/* arms: control, thread T..., control, proc T..., control */
 	int kinds[2 * MAXT + 2], tms[2 * MAXT + 2], na = 0;
 
 	kinds[na] = CTRL; tms[na++] = 0;
@@ -370,6 +404,7 @@ int main(int argc, char **argv)
 		if (use_thread) { kinds[na] = CTRL; tms[na++] = 0; }
 		for (ti = 0; ti < nt; ti++) { kinds[na] = PROC; tms[na++] = ts[ti]; }
 	}
+	kinds[na] = CTRL; tms[na++] = 0;
 	static const char *const kname[] = { "control", "thread", "proc" };
 
 	struct load loads[2];
@@ -385,8 +420,17 @@ int main(int argc, char **argv)
 		if (!uname(&u))
 			printf("uname %s %s %s\n", u.release, u.version, u.machine);
 	}
-	printf("wake-probe: %.1f MHz, %d rounds, %.1f s of work per arm, waker reads %d KB per wake\n",
-	       mhz, rounds, secs, waker_kb);
+	printf("wake-probe: %.1f MHz, %d rounds, %.1f s of work per arm, waker reads %d KB"
+	       " and touches %d pages of %ld bytes per wake\n",
+	       mhz, rounds, secs, waker_kb, waker_pages, page_size);
+	{
+		/* each arm: its work, its settle poll, the waker's start and stop */
+		double est = 10 + rounds * nl * na * (secs * 1.1 + 0.5);
+
+		alarm((unsigned)(2 * est + 120));
+		printf("guard: alarm after %u s (expected run about %.0f s)\n",
+		       (unsigned)(2 * est + 120), est);
+	}
 	for (li = 0; li < nl; li++)
 		printf("load %-5s %lu calls of %lu %s\n", loads[li].name, loads[li].calls,
 		       loads[li].per_call, loads[li].fn == (kern_fn)k_reg ? "iterations" : "passes");
@@ -409,11 +453,13 @@ int main(int argc, char **argv)
 				       r->wakes / r->wall, r->nivcsw, r->nvcsw, r->timer_hz, r->irq_hz);
 			}
 
-	/* Summary. Each arm is paired with the controls of its own round
-	 * (the mean of that round's controls), and the median over rounds
-	 * is printed with the smallest and largest round. */
+	/* Summary. Each arm is compared with the straight line between the
+	 * controls before and after it in its own round, and the median over
+	 * rounds is printed with the smallest and largest round. The control
+	 * line shows the median over rounds of each round's mean control. */
 	printf("\nsummary: loss = share of the loop's wall time lost to the waker; cost per wake from"
-	       " the wall time\nagainst the same round's control (median over rounds, [min..max])\n");
+	       " the wall time\nagainst the controls on either side in the same round"
+	       " (median over rounds, [min..max])\n");
 	printf("%-5s %-7s %4s %8s %8s %-17s %8s %-19s %7s\n", "load", "waker", "T", "wakes/s",
 	       "loss %", "  [range]", "us/wake", "  [range]", "cycles");
 	for (li = 0; li < nl; li++) {
@@ -444,13 +490,24 @@ int main(int argc, char **argv)
 		printf("%-5s %-7s %4s %8s %8s   control %.4f s, controls spread %.2f%%%s\n",
 		       loads[li].name, "control", "-", "-", "0", median(cw, rounds), spread,
 		       spread > 0.5 ? " (NOISY: a loss under this is noise)" : "");
+		double fx[3] = { 0 }, fy[3] = { 0 }, fxx[3] = { 0 }, fxy[3] = { 0 };
+		int fn[3] = { 0 };
+
 		for (ki = 0; ki < na; ki++) {
 			double loss[MAXR], us[MAXR], rate[MAXR], lo_l = 1e9, hi_l = -1e9, lo_u = 1e9, hi_u = -1e9;
+			int pc, qc, k = kinds[ki];
 
-			if (kinds[ki] == CTRL) continue;
+			if (k == CTRL) continue;
+			/* the controls before and after this arm (the first and last arms are controls) */
+			for (pc = ki; kinds[pc] != CTRL; pc--) ;
+			for (qc = ki; kinds[qc] != CTRL; qc++) ;
 			for (ri = 0; ri < rounds; ri++) {
 				struct result *r = &res[li][ki][ri];
-				double d = r->wall - cw[ri];
+				double c0 = res[li][pc][ri].wall, c1 = res[li][qc][ri].wall;
+				double d = r->wall - (c0 + (c1 - c0) * (ki - pc) / (qc - pc));
+
+				fx[k] += r->wakes; fy[k] += d; fxx[k] += (double)r->wakes * r->wakes;
+				fxy[k] += r->wakes * d; fn[k]++;
 
 				loss[ri] = 100 * d / r->wall;
 				us[ri] = r->wakes ? d * 1e6 / r->wakes : 0;
@@ -467,6 +524,15 @@ int main(int argc, char **argv)
 			printf("%-5s %-7s %4d %8.2f %8.2f %-17s %8.0f %-19s %7.0f\n", loads[li].name,
 			       kname[kinds[ki]], tms[ki], median(rate, rounds), median(loss, rounds), a,
 			       median(us, rounds), b, median(us, rounds) * mhz);
+		}
+		for (ki = THREAD; ki <= PROC; ki++) {
+			double den = fn[ki] * fxx[ki] - fx[ki] * fx[ki], slope, icpt;
+
+			if (fn[ki] < 3 || den <= 0) continue;
+			slope = (fn[ki] * fxy[ki] - fx[ki] * fy[ki]) / den;
+			icpt = (fy[ki] - slope * fx[ki]) / fn[ki];
+			printf("%-5s %-7s  fit: lost time = %.1f ms + %.0f us x wakes (%d points), %.0f cycles per wake\n",
+			       loads[li].name, kname[ki], icpt * 1e3, slope * 1e6, fn[ki], slope * 1e6 * mhz);
 		}
 	}
 	printf("\nA wake in the same process costs a computing thread its switches and the"
