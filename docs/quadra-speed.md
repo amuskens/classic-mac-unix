@@ -862,7 +862,9 @@ Not done:
   the bus, the startup disk included. It has not been compiled or
   booted and is not in `patches/kernel`.
 * `DisableStatusLED=1` under `[SCSI]` in each board's `bluescsi.ini`
-  should remove the selection wait at its source. Not tried.
+  should remove the selection wait at its source. Not tried. Only the
+  owner edits it: the same file holds the Wi-Fi credentials, so agents
+  do not touch it. Measure it as its own arm, after the quiet ramp.
 
 #### Measuring it again
 
@@ -996,6 +998,40 @@ Once, a SIGUSR2 sent just before Return crashed macbox (SIGSEGV at host
 pc c5b60000 while the Mac thread was in the IRQ EmulOp; log kept in
 `out/q/crash/`), so `USR=1` is for diagnosis only.
 
+Snapshot order (30 December 2026). Up to then `speedometer-cpu.sh` read
+`/proc/uptime` first and `/proc/interrupts` and `/proc/m68k_atc` only
+after walking every `/proc/PID/status` and `stat`, more than a second
+later. Rates taken over a window against the uptime were therefore off
+by the difference between the two walks. The timer read 94-102/s at
+100 Hz and 57-60/s at 60 Hz, which looked like lost ticks. Most likely
+it was that difference (m-4 read 102.3/s at 100 Hz and n3 60.08/s at 60 Hz,
+above the nominal rate, which lost ticks cannot do), but only QEMU has
+run the new order so far (99.66-99.80/s old, 100.00/s new): the `hz=`
+of the first new-order runs on the Quadra will confirm it or not.
+The snapshot now reads the clock and every counter together, then marks
+`snap-fast` and `snap-walk` with the uptime around the slow walk. The
+first snapshot also moved from just before Return to before the Cmd-R
+step (`SNAP0=late` keeps the old place), because the counted runs had
+scored about 1% below the launch warm-ups. With the new place the window
+from `.0` to `.1` also holds about 7 s of opening the dialog, so rates
+over the window and `mac_user` compare only between runs with the same
+`snap0=`; the `.marks` file gives the build machine's time of each
+snapshot and of Return. `PRE=` does not quiet
+bluescsi-wifi, because the RFB connection that sends Return is network
+traffic too. The validity check now needs 3 s of Mac-thread samples at
+the measured tick rate, not 300, so 60 Hz runs no longer show INVALID.
+A run with enough Mac CPU time but no score is marked LOST,
+as in the validity fix from the 60 Hz draft; insufficient CPU time still
+means INVALID, as does a score containing unrecognised glyphs. This check
+does not require changing the kernel's tick rate.
+Before each run the harness now syncs the Quadra and waits `SETTLE`
+seconds (default 10), before either snapshot order opens the dialog.
+The Wi-Fi experiment found launch writeback taking about 6 s of 040 CPU
+and spoiling both arms. Ten seconds is a starting point, not a measured
+settling bound; check the disk activity on the real machine. `SETTLE=0`
+still syncs. Host regression coverage is
+`python3 tools/speed/speedometer-cpu-test.py`.
+
 ### Quiet host
 
 The Linux services that wake on a timer while a Mac computes. Each wake
@@ -1012,6 +1048,7 @@ one-session plan for the Quadra is in
 | desk's quiet hint | none | `/run/desk/quiet` while a Mac is the active window or runs behind the bare desktop; held 3 s through an overview, panel or animation; cleared at once for another application; remade if removed | `/etc/desk/no-quiet-hint`, `DESK_NO_QUIET_HINT`; `/etc/desk/quiet-hint-front-only` or `DESK_QUIET_HOLD_MS=0` for the first version (active Mac only, no hold) |
 | Finder idle checks | every 1.5 s | every 30 s under the hint (6 s without inotify), at once when it goes ([background wakes](background-wakes.md)) | `DESK_FINDER_QUIET_MS=1500`; `DESK_FINDER_QUIET_MS=6000` or `/etc/desk/no-quiet-wakes` for the first version |
 | BlueSCSI Wi-Fi idle reads | 250 ms ceiling, 1 s on standby, status every 3 s | 1 s and 10 s under the hint, a standby spare's status every 10 s ([networking](networking.md#idle-polling)) | `BLUESCSI_WIFI_QUIET_MS=0`; `BLUESCSI_WIFI_QUIET_STANDBY_MS=5000` for the first version |
+| BlueSCSI Wi-Fi climb after a frame | 10 then 25 ms a read: 1 s after 44 reads, about 20 s | unchanged by default; with `BLUESCSI_WIFI_QUIET_RAMP=150` or `/etc/bluescsi-wifi-quiet-ramp`, under the hint with the Mac busy (`/run/desk/busy`), half again a read: 1 s after 10 reads, about 2.3 s; 16 or 17 reads in a 5 s CPU test instead of 23 (host test) ([networking](networking.md#idle-polling), the quiet ramp). Not measured on the Quadra yet | `echo 0 > /etc/bluescsi-wifi-quiet-ramp` (within 3 s) |
 
 On the Quadra 610 (overnight 2026-12-22) the hint made by hand halved
 interrupt time (4.6% to 1.7%) and gave Speedometer CPU 0.584 visible,

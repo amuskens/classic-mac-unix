@@ -50,9 +50,10 @@ exit 0
 EOF
 chmod 755 "$H/bin/ssh"
 export FAKE_SSH_DIR=$H/rec
+export SETTLE=0
 cpu() { mkdir -p "$FAKE_SSH_DIR"; PATH=$H/bin:$PATH sh "$H/speedometer-cpu.sh" sock ctl "$H/out" "$@"; }
 
-for bad in "WIFI=stop:minimised" "WIFI=stop WIFI_S=41:visible" "WIFI=pause:visible" "WIFI=watch WIFI_S=x:visible"; do
+for bad in "WIFI=stop:minimised" "WIFI=stop WIFI_S=41:visible" "WIFI=pause:visible" "WIFI=watch WIFI_S=x:visible" "WIFI=stop SNAP0=early:visible"; do
 	envs=${bad%%:*} mode=${bad#*:}
 	rm -rf "$FAKE_SSH_DIR"
 	if env $envs sh -c 'PATH=$0/bin:$PATH sh "$0/speedometer-cpu.sh" sock ctl "$0/out" T '"$mode" "$H" >/dev/null 2>&1; then
@@ -70,7 +71,7 @@ s0=$(grep -l "W='stop'" "$FAKE_SSH_DIR"/cmd.* | head -1)
 s1=$(grep -l '@@ END' "$FAKE_SSH_DIR"/cmd.* | head -1)
 line=$(tail -1 "$H/out/scores.txt")
 if [ -n "$s0" ] && [ -n "$s1" ] && grep -q "WL='/var/tmp/wifi-stop/S1-1-visible.log'" "$s0" && grep -q "WS='8'" "$s0" &&
-	grep -q "WW='30'" "$s0" && ! grep -q "W='stop'" "$FAKE_SSH_DIR/cmd.2" && grep -q '^@@ END' "$H/out/S1-1-visible.wifi" &&
+	grep -q "WW='30'" "$s0" && [ "$(grep -l "W='stop'" "$FAKE_SSH_DIR"/cmd.* | wc -l | tr -d ' ')" = 1 ] && grep -q '^@@ END' "$H/out/S1-1-visible.wifi" &&
 	echo "$line" | grep -q ' S1 1 visible cpu=0.800 .* wifi=stop pre=0$'; then
 	res stop-run PASS "only the first snapshot starts the job (stop, 8 s, wait 30 s), the report is fetched, score line: $line"
 else
@@ -92,8 +93,8 @@ fi
 rm -rf "$FAKE_SSH_DIR"
 cpu B1 visible >"$H/bare.out" 2>&1
 line=$(tail -1 "$H/out/scores.txt")
-if grep -q "W='';" "$FAKE_SSH_DIR/cmd.1" && ! grep -l '@@ END' "$FAKE_SSH_DIR"/cmd.* >/dev/null 2>&1 &&
-	echo "$line" | grep -q ' B1 1 visible cpu=0.800 mac_user=0 INVALID$'; then
+if grep -q "W='';" "$FAKE_SSH_DIR/cmd.2" && ! grep -l '@@ END' "$FAKE_SSH_DIR"/cmd.* >/dev/null 2>&1 &&
+	echo "$line" | grep -q ' B1 1 visible cpu=0.800 mac_user=- utime=0 hz=100 INVALID snap0=early$'; then
 	res bare-run PASS "no WIFI: no job, no fetch, score line unchanged: $line"
 else
 	res bare-run FAIL "line=$line"
@@ -140,7 +141,7 @@ ab() { o=$1; shift; FAKE_SSH_DIR=$H/abrec FAKE_TREE=$R PATH=$H/abbin:$PATH D=$H 
 ab "$H/ab1" S N P B >"$H/ab1.out" 2>&1
 abrc=$?
 sc=$(cut -d' ' -f2- "$H/ab1/scores.txt" | tr '\n' '|')
-want='S1 1 visible cpu=0.800 mac_user=0 INVALID wifi=stop pre=0|N2 1 visible cpu=0.800 mac_user=0 INVALID wifi=watch pre=0|P3 1 visible cpu=0.800 mac_user=0 INVALID wifi=watch pre=1|B4 1 visible cpu=0.800 mac_user=0 INVALID|'
+want='S1 1 visible cpu=0.800 mac_user=- utime=0 hz=100 INVALID snap0=late wifi=stop pre=0|N2 1 visible cpu=0.800 mac_user=- utime=0 hz=100 INVALID snap0=late wifi=watch pre=0|P3 1 visible cpu=0.800 mac_user=- utime=0 hz=100 INVALID snap0=late wifi=watch pre=1|B4 1 visible cpu=0.800 mac_user=- utime=0 hz=100 INVALID snap0=late|'
 nw=$(grep -c '^launch warm-up' "$H/ab1/warmups.txt")
 if [ $abrc = 0 ] && [ "$sc" = "$want" ] && [ "$nw" = 4 ] && grep -q 'launches done' "$H/ab1.out" && ! grep -q WARNING "$H/ab1.out"; then
 	res driver PASS "S N P B: four launches, each arm's settings in its score line, four warm-ups"
@@ -166,6 +167,13 @@ if [ $abrc != 0 ] && grep -q 'copy it first' "$H/ab3.out" && [ ! -e "$H/ab3/scor
 	res driver-sha PASS "a Quadra copy of wifi-stop.sh that differs from the checkout's stops the driver before any launch"
 else
 	res driver-sha FAIL "rc=$abrc; see $H/ab3.out"
+fi
+
+# HOST_ONLY reruns the command-generation fixtures without booting QEMU.
+if [ "${HOST_ONLY:-0}" = 1 ]; then
+    echo "host tests: $fails failures"
+    [ "$fails" = 0 ]
+    exit $?
 fi
 
 # ------------------------------------------------------- QEMU side

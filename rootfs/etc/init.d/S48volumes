@@ -133,6 +133,12 @@ volume() {
 }
 for disk in /sys/block/sd[a-z]; do
     [ -d "$disk" ] && [ "${disk##*/}" != "$root" ] || continue
+    # Another Copland slot (docs/update-client.md): copland-update writes
+    # it, so it is never mounted here, not even read-only.
+    if grep -qs '^PARTNAME=Copland-' "$disk"/sd*[0-9]/uevent; then
+        echo "Volumes: ${disk##*/} is another Copland slot; not mounted"
+        continue
+    fi
     set -- "$disk"/sd*[0-9]
     if [ -d "$1" ]; then
         for part do

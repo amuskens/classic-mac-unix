@@ -45,6 +45,9 @@ q() { ssh -S "$D/q.ctl" quadra "$@"; }
 for arm in "$@"; do
 	case $arm in S | N | P | B) ;; *) echo "wifi-ab: unknown arm $arm (S N P B)" >&2; exit 2 ;; esac
 done
+SNAP0=${SNAP0:-late}
+[ "$SNAP0" = late ] || { echo "wifi-ab: all arms require SNAP0=late" >&2; exit 2; }
+export SNAP0
 mkdir -p "$O"
 cd "$repo" || exit 1
 
@@ -69,14 +72,7 @@ for arm in "$@"; do
 	python3 tools/speed/rfb.py "$D/screen.sock" click 400 330 wait 1 >/dev/null
 	APPX=${APPX:-312} APPY=${APPY:-117} sh tools/speed/speedometer-start.sh "$D/screen.sock" "$O/launch-$tag.png" || { echo "STOP: launch $tag failed"; exit 1; }
 	echo "launch warm-up $tag $(python3 tools/speed/score-read.py "$O/launch-$tag.png" | awk '{print $2}')" | tee -a "$O/warmups.txt"
-	# Write back the launch's dirty data now, in every arm, and let the
-	# disk settle before Cmd-R. On the Quadra that write-back costs the
-	# kworker (flush-8:16) about 6 s of the 040 over the polled BlueSCSI
-	# path; in run 1 the job's own sync started it during the test and
-	# took a counted run from about 0.77 to 0.44. SETTLE (default 10 s)
-	# is the wait after sync returns.
-	q 'sync' || { echo "STOP: sync failed before $tag"; exit 1; }
-	sleep "${SETTLE:-10}"
+	# speedometer-cpu.sh performs sync/settle once before each counted run.
 	case $arm in
 	S) WIFI=stop sh tools/speed/speedometer-cpu.sh "$D/screen.sock" "$D/q.ctl" "$O" "$tag" visible | tail -1 ;;
 	N) WIFI=watch sh tools/speed/speedometer-cpu.sh "$D/screen.sock" "$D/q.ctl" "$O" "$tag" visible | tail -1 ;;
