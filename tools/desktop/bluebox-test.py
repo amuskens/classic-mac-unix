@@ -22,6 +22,10 @@ and the app base disk on sdb (SimpleText in its System Folder).
   5. an installer opened with DESK_ROUTE=bluebox runs in the Bluebox:
      desk-local takes the Bluebox's catalog, has its Finder open the
      installer, and keeps watching the catalog
+  6. as a 68030 with room for the Bluebox and app Macs (S05machine's file
+     changed to say so), an application in Mac with nothing saved runs in
+     the Bluebox, while a staged copy and a profile keep their own MacBox;
+     with 13 to 24 MB it keeps its own MacBox
 """
 import argparse, os, shutil, subprocess, sys, tarfile, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "appmacs"))
@@ -149,6 +153,30 @@ try:
          f"agent launches {before} -> {agent_lines()}; desk-local watching {watching}; catalog {catalog}; "
          + sh("cat /tmp/install-launch; ls /home/mac/Mac/Applications 2>&1"))
     sh("pkill -f 'desk-local' ; true")
+
+    # 6. a 68030 with room for both prefers the Bluebox (bluebox_pref.h).
+    # QEMU's q800 is a 68040: S05machine's file is changed to say 68030.
+    env = "/run/copland/macbox.env"
+    sh(f"cp {env} /tmp/macbox.env.orig && "
+       f"sed -e 's/^COPLAND_CPU=.*/COPLAND_CPU=030/' -e 's/^COPLAND_MEM_TIER=.*/COPLAND_MEM_TIER=normal/' "
+       f"/tmp/macbox.env.orig > {env}")
+    note("== as a 68030:\n" + sh(f"grep -E 'CPU|TIER|CONSOLE' {env}"))
+    key = "i-" + sh("printf '%s' '/home/mac/Mac/Setup/Install Test' | sha256sum | cut -c1-16").strip()
+    sh(f"rm -f /var/lib/macbox-settings/$(id -u mac)-{key}")
+    mac_app = as_mac(f"desk box-route {key}; echo rc=$?").split()
+    staged = as_mac(f"desk box-route {key} saved; echo rc=$?").split()
+    profile = as_mac("desk box-route p-SimpleText; echo rc=$?").split()
+    step("as a 68030: an application in Mac with nothing saved runs in the Bluebox; "
+         "a staged copy (\"saved\") and a profile keep their own MacBox",
+         mac_app[-2:] == ["main", "rc=0"] and staged[-2:] == ["private", "rc=0"] and
+         profile[-2:] == ["private", "rc=0"],
+         f"Mac app {mac_app} staged {staged} profile {profile}")
+    sh(f"sed 's/^COPLAND_MEM_TIER=.*/COPLAND_MEM_TIER=small/' /tmp/macbox.env.orig | "
+       f"sed 's/^COPLAND_CPU=.*/COPLAND_CPU=030/' > {env}")
+    small = as_mac(f"desk box-route {key}; echo rc=$?").split()
+    step("as a 68030 with 13 to 24 MB (the Bluebox or app Macs, not both): its own MacBox",
+         small[-2:] == ["private", "rc=0"], str(small))
+    sh(f"cat /tmp/macbox.env.orig > {env}")
     rc = 0 if all(ok for _, ok in d.results) else 1
 finally:
     d.finish()
