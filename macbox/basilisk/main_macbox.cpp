@@ -376,7 +376,7 @@ extern "C" void macbox_emulop(uint32 opcode, M68kRegisters *r)
 	snapshot_emulop_depth--;
 	if ((uint16)opcode == M68K_EMUL_OP_IDLE_TIME && snapshot_emulop_depth == 0) {
 		note_idle_point();
-		diag_idle_inject(r);	// DIAGNOSTIC: MACBOX_DIAG_TEST only
+		diag_idle_inject(r);	// DIAGNOSTIC: ladder end, MACBOX_DIAG_TEST
 		appmac_idle();		// app Macs: the startup application is running
 		if (desk_color_pending && DeskStartColor(r)) return;
 		snapshot_emulop_done((uint16)opcode, r);
@@ -1415,8 +1415,10 @@ static void trace_dump(void)
 	close(fd);
 }
 
+static inline void diag_irq_seen(const greg_t *g);	// DIAGNOSTIC (diag/illegal-2f08)
 static void sigirq_handler(int sig, siginfo_t *si, void *uc)
 {
+	diag_irq_seen(GREGS(uc));	// DIAGNOSTIC (diag/illegal-2f08)
 	if (si->si_code == SI_TIMER && tick_signal)
 		tick_signal_post(si->si_overrun);
 	// The kernel may already have delivered this IRQ on a trap or IPL
@@ -1551,42 +1553,65 @@ static bool guest_trap(greg_t *g, int si_code)
  *  a legal MOVE.L A0,-(SP). This code classifies such a fault and tries to
  *  heal it one step at a time before giving up (out/stale-icache/diag):
  *
- *  (a) illegal_diag logs si_code, si_addr, the kernel's format/vector word,
- *      the PC, SR, A7, Ticks, the 32 data-side words around the PC, the 16
- *      watched words and the kernel's MacBox and kflush counters.
- *  (b) For a format 0 frame at the first such PC of a launch (or another PC
- *      in the same page), one step per fault at that PC, each followed by a
- *      plain return so the CPU runs the instruction again:
- *        0  nothing (control: the signal round trip alone)
+ *  (a) illegal_diag records si_code, si_addr, the kernel's format/vector
+ *      word, the PC, SR, A0-A7/D0-D7, Ticks, the 32 data-side words around
+ *      the PC, the 16 watched words and macbox's and the kernel's counters
+ *      that live in memory (interrupts, virq, tick, heartbeat, A-traps).
+ *  (b) For a format 0 frame, one step per fault at that PC, each followed
+ *      by a plain return so the CPU runs the instruction again:
+ *        0  nothing (control: the bare signal round trip)
  *        A  cacheflush LINE INSN on pc&~15, 16 bytes   (CPUSHL IC)
  *        B  cacheflush LINE DATA, then LINE INSN        (CPUSHL DC, CPUSHL IC)
  *        C  FlushCodeCache(NULL, 0)                     (CPUSHA BC)
- *        D  mprotect the page R+X and back to R+W+X     (PFLUSH, ATC),
- *           then a page cacheflush over all Mac RAM: 0 shows that Mac RAM
- *           is one mapping again (FlushCodeCache needs that)
+ *        D  mprotect the page R+X and back to R+W+X     (PFLUSH, ATC)
  *        E  deliver Mac vector $10 as before
- *      No new fault at that PC within 1 s after a step: that step healed it.
  *      Step B invalidates the I line after the push: A has already refilled
  *      the I line from memory, so a push alone would leave it stale and the
  *      fault would only heal at C.
+ *
+ *      Nothing runs between a fault and its retry but this bookkeeping in
+ *      static memory and, last, the step's own cacheflush or mprotect: no
+ *      write(), no /proc, no clock_gettime, no snprintf (any kernel or
+ *      libc code there could evict the stale I line or push the dirty D
+ *      line by itself and credit the wrong step). The records are written
+ *      out only at a safe point, where no retry is pending: the Mac's idle
+ *      EmulOp, a SIGUSR2 sample, step E, or a fault that is delivered at
+ *      once. The /proc counters and step D's mapping check (a cacheflush
+ *      over all Mac RAM, which the kernel promotes to CPUSHA BC) run there
+ *      too.
+ *
+ *      A fault at the same PC with the same registers (D0-D7, A0-A7, CCR,
+ *      EmulatedSR), no new A-trap and less than 2 kernel heartbeats
+ *      (16.6 ms each) after the previous one is the retry failing: the
+ *      next step. A fault at the same PC after the Mac made progress, a
+ *      fault elsewhere, the idle EmulOp or a sample that did not interrupt
+ *      the PC itself ends the ladder: the last step healed it, and the
+ *      record says how the ladder ended and what moved since that step.
+ *      Each step line carries the counter deltas since the previous fault,
+ *      and how many SIG_IRQ and SIGUSR2 handlers ran at the PC before a
+ *      retry. There is no microsecond clock without a system call, so time
+ *      is in heartbeats and Ticks.
+ *
+ *      Ladders at PCs in the watched page have their own budget of 8;
+ *      other pages share another 8, all in the page of the first of them.
  *  (c) The SIGUSR2 sampler prints the 16 words at 0x3e8130 and which changed.
  *  (d) DiskPrime logs every read whose buffer overlaps 0x3e8000-0x3e8fff.
  *
  *  MACBOX_DIAG_PAGE=hex moves the watched page (tests). MACBOX_DIAG_TEST=1
  *  checks the ladder: each SIGUSR2 arms a test, and the Mac's next idle
  *  EmulOp, or SIGILL from Mac code with a format 0 frame (FSAVE, FRESTORE),
- *  returns through a stub that holds ILLEGAL ($4AFC) and then jumps back. The k-th injection
- *  replaces the ILLEGAL by a NOP at step k-1 (0, A, B, C, D, then again
- *  from 0), as a healing flush would. It also logs the first 20 disk reads.
- *  MACBOX_DIAG_TEST=2 puts the stub at the watched page + 0x800 in Mac RAM
- *  and never heals it: the ladder ends at E and Mac OS gets vector 4.
+ *  returns through a stub that holds ILLEGAL ($4AFC) and then jumps back.
+ *  The k-th injection replaces the ILLEGAL by a NOP at step k-1 (0, A, B,
+ *  C, D, then again from 0), as a healing flush would. It also logs the
+ *  first 20 disk reads. MACBOX_DIAG_TEST=2 puts the stub at the watched
+ *  page + 0x800 in Mac RAM and never heals it: the ladder ends at E and
+ *  Mac OS gets vector 4. MACBOX_DIAG_TEST=3 puts two ILLEGALs in the stub,
+ *  each healed at step 0: the second fault ends the first ladder.
  */
 static uint32 diag_page = 0x3e8000;		// watched page (MACBOX_DIAG_PAGE)
-static bool diag_active;			// a ladder is running at diag_pc
-static uint32 diag_pc, diag_ladder_page = ~0u;
-static int diag_step;				// last step taken (0 .. 5 = E)
-static int64 diag_t;				// when it was taken
-static unsigned diag_ladders, diag_faults;
+static uint32 diag_other_page = ~0u;		// page of the first ladder elsewhere
+static unsigned diag_ladders_watched, diag_ladders_other;
+static unsigned diag_faults, diag_noladder;
 static uint16 diag_snap[16];			// watched words at the last sample
 static bool diag_snap_valid;
 static unsigned diag_disk_reads, diag_disk_hits;
@@ -1596,14 +1621,75 @@ static volatile bool diag_test_armed;
 static uint16 diag_stub[2048] __attribute__((aligned(4096)));	// own page (step D)
 static const char diag_step_name[] = "0ABCDE";
 
+// Counters that live in memory: read at each fault without a system call.
+enum { DC_IRQ, DC_KIRQ, DC_VIRQ, DC_FALLBACK, DC_TFRAME, DC_TCOUNTED, DC_TSIGNAL,
+       DC_HEARTBEAT, DC_TICKS, DC_ATRAPS, DC_N };
+static const char *const diag_ctr_name[DC_N] = {
+	"irq", "kirq", "virq", "fallback", "tframe", "tcounted", "tsignal", "heartbeat", "Ticks", "atraps" };
+
+static void diag_ctrs(uint32 *c)
+{
+	c[DC_IRQ] = stat_irq;
+	c[DC_KIRQ] = macbox_vcpu.n_irq;
+	c[DC_VIRQ] = __atomic_load_n(&macbox_virq.n_virq, __ATOMIC_RELAXED);
+	c[DC_FALLBACK] = __atomic_load_n(&macbox_virq.n_fallback, __ATOMIC_RELAXED);
+	c[DC_TFRAME] = __atomic_load_n(&macbox_tick.n_frame, __ATOMIC_RELAXED);
+	c[DC_TCOUNTED] = __atomic_load_n(&macbox_tick.n_counted, __ATOMIC_RELAXED);
+	c[DC_TSIGNAL] = __atomic_load_n(&macbox_tick.n_signal, __ATOMIC_RELAXED);
+	c[DC_HEARTBEAT] = tick_heartbeat;
+	c[DC_TICKS] = ReadMacInt32(0x16a);
+	c[DC_ATRAPS] = stat_atrap + macbox_vcpu.n_aline;
+}
+
+static uint32 diag_regsum(const greg_t *g)
+{
+	uint32 s = (g[R_PS] & 0xff) ^ ((uint32)EmulatedSR << 8);
+	for (int i = R_D0; i <= R_A7; i++)
+		s = ((s << 5) | (s >> 27)) ^ (uint32)g[i];
+	return s;
+}
+
+struct diag_steprec {
+	int step;			// 0 .. 5 (E)
+	int si_code;
+	uint16 fv, dataword;
+	uint32 regsum;
+	uint32 ctr[DC_N];		// at the fault that took this step
+	unsigned irq_at_pc, samples_at_pc;	// handlers at the PC before this fault
+	unsigned fault_no;
+	long r[3];			// the step's system call results
+};
+struct diag_ladder_t {
+	bool active, written, step_d;
+	unsigned num, fault_no;
+	uint32 pc, fault_addr, sr, emulsr, regs[16];
+	int si_code;
+	uint16 fv, opcode, changed;
+	bool snap_valid;
+	uint16 words[32], watched[16];
+	int nsteps;
+	diag_steprec steps[6];
+	unsigned irq_at_pc, samples_at_pc;	// SIG_IRQ / SIGUSR2 at pc, running totals
+	bool test_healed;
+	// how it ended
+	const char *end_reason;
+	uint32 end_pc;
+	uint32 end_ctr[DC_N];
+	bool end_same_regs;
+};
+#define DIAG_LADDERS 16
+static diag_ladder_t diag_lad[DIAG_LADDERS];
+static unsigned diag_nlad;
+static diag_ladder_t *diag_cur;			// the active ladder, or NULL
+
 static void diag_init(void)
 {
 	if (const char *p = getenv("MACBOX_DIAG_PAGE"))
 		diag_page = strtoul(p, NULL, 16) & ~4095u;
 	if (const char *t = getenv("MACBOX_DIAG_TEST"))
 		diag_test = atoi(t);
-	char buf[128];
-	int n = snprintf(buf, sizeof buf, "macbox: DIAGNOSTIC build (diag/illegal-2f08): watch %08x, test %d\n",
+	char buf[160];
+	int n = snprintf(buf, sizeof buf, "macbox: DIAGNOSTIC build (diag/illegal-2f08, syscall-free ladder): watch %08x, test %d\n",
 	                 (unsigned)diag_page, diag_test);
 	write(2, buf, n);
 }
@@ -1657,40 +1743,51 @@ static void diag_counters(const char *tag)
 	write(2, buf, n);
 }
 
-// The 16 words at diag_page + 0x130, and which changed since the last sample.
-static void diag_bytes(const char *tag, bool update)
+static void diag_watched(uint16 *w)
 {
 	uint32 at = diag_page + 0x130;
-	if (at + 32 > RAMSize) return;
-	char buf[256];
-	uint16 w[16], changed = 0;
-	for (int i = 0; i < 16; i++) {
-		w[i] = ReadMacInt16(at + 2 * i);
-		if (diag_snap_valid && w[i] != diag_snap[i]) changed |= 0x8000 >> i;
-	}
-	int n = snprintf(buf, sizeof buf, "  diag bytes %s %08x:", tag, (unsigned)at);
 	for (int i = 0; i < 16; i++)
-		n += snprintf(buf + n, sizeof buf - n, " %04x", w[i]);
-	n += snprintf(buf + n, sizeof buf - n, " changed %s%04x ticks %u t %llu ms\n",
-	              diag_snap_valid ? "" : "(first) ", changed, (unsigned)ReadMacInt32(0x16a),
-	              (unsigned long long)(mono_ns() / 1000000));
-	write(2, buf, n);
-	if (update) {
-		memcpy(diag_snap, w, sizeof w);
-		diag_snap_valid = true;
-	}
+		w[i] = at + 2 * i + 1 < RAMSize ? ReadMacInt16(at + 2 * i) : 0xdead;
 }
 
-// A ladder whose last step was not followed by a new fault within 1 s.
-static void diag_ladder_check(int64 now)
+static uint16 diag_changed(const uint16 *w)
 {
-	if (!diag_active || now - diag_t < 1000000000LL) return;
-	char buf[160];
-	int n = snprintf(buf, sizeof buf, "macbox: diag ladder at pc %08x: no new fault there for %lld ms"
-	                 " after step %c: step %c healed it\n", (unsigned)diag_pc,
-	                 (long long)((now - diag_t) / 1000000), diag_step_name[diag_step], diag_step_name[diag_step]);
+	uint16 changed = 0;
+	for (int i = 0; i < 16; i++)
+		if (diag_snap_valid && w[i] != diag_snap[i]) changed |= 0x8000 >> i;
+	return changed;
+}
+
+static int diag_fmt_bytes(char *buf, int size, const char *tag, const uint16 *w, uint16 changed, bool valid)
+{
+	int n = snprintf(buf, size, "  diag bytes %s %08x:", tag, (unsigned)(diag_page + 0x130));
+	for (int i = 0; i < 16; i++)
+		n += snprintf(buf + n, size - n, " %04x", w[i]);
+	n += snprintf(buf + n, size - n, " changed %s%04x", valid ? "" : "(first) ", changed);
+	return n;
+}
+
+// (c) The 16 words at diag_page + 0x130, and which changed since the last sample.
+static void diag_bytes_sample(void)
+{
+	if (diag_page + 0x130 + 32 > RAMSize) return;
+	char buf[256];
+	uint16 w[16];
+	diag_watched(w);
+	int n = diag_fmt_bytes(buf, sizeof buf, "sample", w, diag_changed(w), diag_snap_valid);
+	n += snprintf(buf + n, sizeof buf - n, " ticks %u t %llu ms\n", (unsigned)ReadMacInt32(0x16a),
+	              (unsigned long long)(mono_ns() / 1000000));
 	write(2, buf, n);
-	diag_active = false;
+	memcpy(diag_snap, w, sizeof w);
+	diag_snap_valid = true;
+}
+
+static int diag_fmt_deltas(char *buf, int size, const uint32 *now, const uint32 *then)
+{
+	int n = 0;
+	for (int i = 0; i < DC_N; i++)
+		n += snprintf(buf + n, size - n, "%s%s +%u", i ? " " : "", diag_ctr_name[i], (unsigned)(now[i] - then[i]));
+	return n;
 }
 
 static long diag_cacheflush(uint32 addr, int scope, int cache, uint32 len)
@@ -1714,121 +1811,293 @@ static long diag_mprotect(uint32 addr, uint32 len, int prot)
 	return d0;
 }
 
+static const char *diag_step_text(int step)
+{
+	return step == 0 ? "retry without a flush" :
+	       step == 1 ? "cacheflush line insn (CPUSHL IC)" :
+	       step == 2 ? "cacheflush line data then insn (CPUSHL DC, IC)" :
+	       step == 3 ? "FlushCodeCache(NULL, 0) (CPUSHA BC)" :
+	       step == 4 ? "mprotect r-x then rwx (PFLUSH only; the mapping check runs when the ladder is written)" :
+	                   "delivering Mac vector as before";
+}
+
+// End the active ladder (memory only: it is written at the next safe point).
+static void diag_end(const char *reason, uint32 pc, const uint32 *c, bool same_regs)
+{
+	diag_ladder_t *L = diag_cur;
+	if (!L) return;
+	L->active = false;
+	L->end_reason = reason;
+	L->end_pc = pc;
+	memcpy(L->end_ctr, c, sizeof L->end_ctr);
+	L->end_same_regs = same_regs;
+	diag_cur = NULL;
+}
+
+// Write a finished ladder. Only at a safe point: no retry is pending.
+static void diag_write_ladder(diag_ladder_t *L)
+{
+	char buf[640];
+	int n;
+	L->written = true;
+	n = snprintf(buf, sizeof buf,
+	             "macbox: illegal_diag #%u (ladder %u): si_code %d si_addr %08x fv %04x (format %x vector offset %03x)"
+	             " pc %08x sr %04x emulsr %04x a7 %08x ticks %u heartbeat %u opcode %04x cacr n/a (supervisor only)\n",
+	             L->fault_no, L->num, L->si_code, (unsigned)L->fault_addr, L->fv, (unsigned)(L->fv >> 12) & 15,
+	             (unsigned)L->fv & 0xfff, (unsigned)L->pc, (unsigned)L->sr, (unsigned)L->emulsr,
+	             (unsigned)L->regs[R_A7], (unsigned)L->steps[0].ctr[DC_TICKS],
+	             (unsigned)L->steps[0].ctr[DC_HEARTBEAT], L->opcode);
+	write(2, buf, n);
+	n = snprintf(buf, sizeof buf, "  diag regs:");
+	for (int i = 0; i < 16; i++)
+		n += snprintf(buf + n, sizeof buf - n, " %c%d %08x", i < 8 ? 'd' : 'a', i & 7, (unsigned)L->regs[i]);
+	buf[n++] = '\n';
+	write(2, buf, n);
+	for (int row = 0; row < 2; row++) {
+		uint32 at = L->pc - 32 + 32 * row;
+		n = snprintf(buf, sizeof buf, "  diag words %08x:", (unsigned)at);
+		for (int i = 0; i < 16; i++)
+			n += snprintf(buf + n, sizeof buf - n, "%s%04x", at + 2 * i == L->pc ? " >" : " ", L->words[16 * row + i]);
+		buf[n++] = '\n';
+		write(2, buf, n);
+	}
+	n = diag_fmt_bytes(buf, sizeof buf, "at fault", L->watched, L->changed, L->snap_valid);
+	buf[n++] = '\n';
+	write(2, buf, n);
+	n = snprintf(buf, sizeof buf, "  diag at fault memory counters:");
+	for (int i = 0; i < DC_N; i++)
+		n += snprintf(buf + n, sizeof buf - n, " %s %u", diag_ctr_name[i], (unsigned)L->steps[0].ctr[i]);
+	buf[n++] = '\n';
+	write(2, buf, n);
+	for (int k = 0; k < L->nsteps; k++) {
+		diag_steprec &s = L->steps[k];
+		n = snprintf(buf, sizeof buf, "macbox: diag step %c at pc %08x (ladder %u, fault %u, si_code %d fv %04x,"
+		             " data word %04x): %s, results %ld %ld %ld", diag_step_name[s.step], (unsigned)L->pc,
+		             L->num, s.fault_no, s.si_code, s.fv, s.dataword, diag_step_text(s.step), s.r[0], s.r[1], s.r[2]);
+		if (k) {
+			n += snprintf(buf + n, sizeof buf - n, "; since step %c: ", diag_step_name[L->steps[k - 1].step]);
+			n += diag_fmt_deltas(buf + n, sizeof buf - n, s.ctr, L->steps[k - 1].ctr);
+			n += snprintf(buf + n, sizeof buf - n, " sigirq-at-pc +%u sample-at-pc +%u regs %s",
+			              s.irq_at_pc - L->steps[k - 1].irq_at_pc, s.samples_at_pc - L->steps[k - 1].samples_at_pc,
+			              s.regsum == L->steps[k - 1].regsum ? "same" : "CHANGED");
+		}
+		if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
+		buf[n++] = '\n';
+		write(2, buf, n);
+	}
+	diag_steprec &last = L->steps[L->nsteps - 1];
+	if (last.step >= 5)
+		n = snprintf(buf, sizeof buf, "macbox: diag ladder %u at pc %08x: no step healed it; vector delivered",
+		             L->num, (unsigned)L->pc);
+	else {
+		n = snprintf(buf, sizeof buf, "macbox: diag ladder %u at pc %08x: step %c healed it (ended by %s at %08x%s)"
+		             "; since step %c: ", L->num, (unsigned)L->pc, diag_step_name[last.step], L->end_reason,
+		             (unsigned)L->end_pc, L->end_same_regs ? ", same registers" : "", diag_step_name[last.step]);
+		n += diag_fmt_deltas(buf + n, sizeof buf - n, L->end_ctr, last.ctr);
+		n += snprintf(buf + n, sizeof buf - n, " sigirq-at-pc +%u sample-at-pc +%u%s",
+		              L->irq_at_pc - last.irq_at_pc, L->samples_at_pc - last.samples_at_pc,
+		              L->irq_at_pc != last.irq_at_pc || L->samples_at_pc != last.samples_at_pc ?
+		              " (a handler ran at the pc before the retry: the heal is not clean)" : "");
+		if (L->test_healed)
+			n += snprintf(buf + n, sizeof buf - n, " [test: ILLEGAL was replaced by NOP at this step]");
+	}
+	n += snprintf(buf + n, sizeof buf - n, "; written t %llu ms\n", (unsigned long long)(mono_ns() / 1000000));
+	if (n > (int)sizeof buf) n = sizeof buf;
+	write(2, buf, n);
+	if (L->step_d && !macbox_tt_size) {
+		// Mac RAM must be one mapping again, or FlushCodeCache's ranged
+		// cacheflush calls fail (EINVAL). The kernel promotes this to
+		// CPUSHA BC (len >= 10 pages), so it runs here, after the retry.
+		long r = diag_cacheflush(0, FLUSH_SCOPE_PAGE, FLUSH_CACHE_BOTH, RAMSize);
+		n = snprintf(buf, sizeof buf, "  diag ladder %u step D mapping check: cacheflush over Mac RAM = %ld\n", L->num, r);
+		write(2, buf, n);
+	}
+	diag_counters("ladder end");
+}
+
+// A safe point: write every ladder that has ended.
+static void diag_flush_out(void)
+{
+	for (unsigned i = 0; i < diag_nlad; i++)
+		if (!diag_lad[i].active && !diag_lad[i].written)
+			diag_write_ladder(&diag_lad[i]);
+}
+
+// A fault delivered at once (no ladder): written now, there is no retry.
+static void diag_write_noladder(greg_t *g, siginfo_t *si, uint32 fv, uint16 opcode, const char *why)
+{
+	diag_flush_out();
+	if (++diag_noladder > 40) return;
+	uint32 pc = g[R_PC];
+	char buf[512];
+	int n = snprintf(buf, sizeof buf,
+	                 "macbox: illegal_diag #%u: no ladder (%s): si_code %d si_addr %08x fv %04x (format %x vector offset %03x)"
+	                 " pc %08x sr %04x emulsr %04x a7 %08x ticks %u t %llu ms opcode %04x\n",
+	                 diag_faults, why, si->si_code, (unsigned)(uintptr_t)si->si_addr, (unsigned)fv & 0xffff,
+	                 (unsigned)(fv >> 12) & 15, (unsigned)fv & 0xfff, (unsigned)pc, (unsigned)g[R_PS],
+	                 EmulatedSR, (unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
+	                 (unsigned long long)(mono_ns() / 1000000), opcode);
+	write(2, buf, n);
+	for (int row = 0; row < 2; row++) {
+		uint32 at = pc - 32 + 32 * row;
+		n = snprintf(buf, sizeof buf, "  diag words %08x:", (unsigned)at);
+		for (int i = 0; i < 16; i++)
+			n += snprintf(buf + n, sizeof buf - n, "%s%04x", at + 2 * i == pc ? " >" : " ", diag_word(at + 2 * i));
+		buf[n++] = '\n';
+		write(2, buf, n);
+	}
+	diag_counters("no-ladder fault");
+}
+
 // (a) and (b). Returns true when the handler should return without
-// delivering anything, so that the instruction runs again.
+// delivering anything, so that the instruction runs again. Until the
+// step's flush, which comes last, this touches only static memory.
 static bool illegal_diag(greg_t *g, siginfo_t *si, ucontext_t *uc, uint16 opcode)
 {
 	uint32 pc = g[R_PC];
 	uint32 fv = uc->__glibc_reserved1[mac_format_slot];
-	int64 now = mono_ns();
-	char buf[512];
-	int n;
+	uint32 c[DC_N];
+	diag_ctrs(c);
+	uint32 rs = diag_regsum(g);
 	diag_faults++;
-	bool again = diag_active && pc == diag_pc && now - diag_t < 1000000000LL;
-	if (!again) {
-		diag_ladder_check(now);
-		if (diag_active) {		// a fault at another pc within 1 s
-			n = snprintf(buf, sizeof buf, "macbox: diag ladder at pc %08x ended by a fault at %08x"
-			             " %lld ms after step %c\n", (unsigned)diag_pc, (unsigned)pc,
-			             (long long)((now - diag_t) / 1000000), diag_step_name[diag_step]);
-			write(2, buf, n);
-			diag_active = false;
-		}
-		if (diag_faults <= 40) {
-			n = snprintf(buf, sizeof buf,
-			             "macbox: illegal_diag #%u: si_code %d si_addr %08x fv %04x (format %x vector offset %03x)"
-			             " pc %08x sr %04x emulsr %04x a7 %08x ticks %u t %llu ms opcode %04x cacr n/a (supervisor only)\n",
-			             diag_faults, si->si_code, (unsigned)(uintptr_t)si->si_addr, (unsigned)fv & 0xffff,
-			             (unsigned)(fv >> 12) & 15, (unsigned)fv & 0xfff, (unsigned)pc, (unsigned)g[R_PS],
-			             EmulatedSR, (unsigned)g[R_A7], (unsigned)ReadMacInt32(0x16a),
-			             (unsigned long long)(now / 1000000), opcode);
-			write(2, buf, n);
-			for (int row = 0; row < 2; row++) {
-				uint32 at = pc - 32 + 32 * row;
-				n = snprintf(buf, sizeof buf, "  diag words %08x:", (unsigned)at);
-				for (int i = 0; i < 16; i++)
-					n += snprintf(buf + n, sizeof buf - n, "%s%04x", at + 2 * i == pc ? " >" : " ",
-					              diag_word(at + 2 * i));
-				buf[n++] = '\n';
-				write(2, buf, n);
-			}
-			diag_bytes("at fault", false);
-			diag_counters("at fault");
-		}
-		bool eligible = ((fv >> 12) & 15) == 0 && diag_ladders < 8 &&
-		                (diag_ladder_page == ~0u || (pc & ~4095u) == diag_ladder_page);
-		if (!eligible) {
-			n = snprintf(buf, sizeof buf, "macbox: diag: no ladder for pc %08x (format %x, ladders %u, page %08x)\n",
-			             (unsigned)pc, (unsigned)(fv >> 12) & 15, diag_ladders, (unsigned)diag_ladder_page);
-			write(2, buf, n);
+	diag_ladder_t *L = diag_cur;
+	if (L) {
+		diag_steprec &last = L->steps[L->nsteps - 1];
+		bool same_regs = rs == last.regsum;
+		if (pc == L->pc && same_regs && c[DC_ATRAPS] == last.ctr[DC_ATRAPS] &&
+		    c[DC_HEARTBEAT] - last.ctr[DC_HEARTBEAT] < 2 && L->nsteps < 6)
+			goto step;		// the retry failed: the next step
+		diag_end(pc == L->pc ? "a fault at the same pc after progress" : "a fault at another pc", pc, c, same_regs);
+	}
+	{
+		uint32 page = pc & ~4095u;
+		bool watched = page == diag_page;
+		const char *why = NULL;
+		if (((fv >> 12) & 15) != 0)
+			why = "not format 0";
+		else if (diag_nlad >= DIAG_LADDERS)
+			why = "no ladder records left";
+		else if (watched ? diag_ladders_watched >= 8 : diag_ladders_other >= 8)
+			why = "8 ladders used";
+		else if (!watched && diag_other_page != ~0u && page != diag_other_page)
+			why = "another page than the first ladder outside the watched page";
+		if (why) {
+			diag_write_noladder(g, si, fv, opcode, why);
 			return false;
 		}
-		diag_active = true;
-		diag_pc = pc;
-		diag_ladder_page = pc & ~4095u;
-		diag_ladders++;
-		diag_step = 0;
-	} else
-		diag_step++;
-	diag_t = now;
-	long r1 = 0, r2 = 0, r3 = 0;
-	uint32 line = pc & ~15u, page = pc & ~4095u;
-	switch (diag_step) {
-	case 1: r1 = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_INSN, 16); break;
-	case 2: r1 = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_DATA, 16);
-	        r2 = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_INSN, 16); break;
-	case 3: FlushCodeCache(NULL, 0); break;
-	case 4: r1 = diag_mprotect(page, 4096, PROT_READ | PROT_EXEC);
-	        r2 = diag_mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
-	        // MACBOX_DIAG_TEST: the stub is not in Mac RAM; do the same to
-	        // the watched Mac page, so the test covers Mac RAM's mapping too
-	        if (diag_test && page == (uint32)(uintptr_t)diag_stub) {
-	        	r1 |= diag_mprotect(diag_page, 4096, PROT_READ | PROT_EXEC);
-	        	r2 |= diag_mprotect(diag_page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
-	        }
-	        // Mac RAM must be one mapping again, or FlushCodeCache's ranged
-	        // cacheflush calls would fail from now on (EINVAL)
-	        if (!macbox_tt_size)
-	        	r3 = diag_cacheflush(0, FLUSH_SCOPE_PAGE, FLUSH_CACHE_BOTH, RAMSize);
-	        break;
+		if (watched) diag_ladders_watched++;
+		else { diag_ladders_other++; diag_other_page = page; }
+		L = &diag_lad[diag_nlad++];
+		memset(L, 0, sizeof *L);
+		L->active = true;
+		L->num = diag_nlad;
+		L->fault_no = diag_faults;
+		L->pc = pc;
+		L->fault_addr = (uint32)(uintptr_t)si->si_addr;
+		L->si_code = si->si_code;
+		L->fv = fv;
+		L->opcode = opcode;
+		L->sr = g[R_PS];
+		L->emulsr = EmulatedSR;
+		for (int i = 0; i < 16; i++) L->regs[i] = g[i];
+		for (int i = 0; i < 32; i++) L->words[i] = diag_word(pc - 32 + 2 * i);
+		diag_watched(L->watched);
+		L->changed = diag_changed(L->watched);
+		L->snap_valid = diag_snap_valid;
+		diag_cur = L;
 	}
-	n = snprintf(buf, sizeof buf, "macbox: diag step %c at pc %08x (ladder %u, fault %u, si_code %d fv %04x,"
-	             " data word %04x): %s, results %ld %ld %ld\n", diag_step_name[diag_step], (unsigned)pc,
-	             diag_ladders, diag_faults, si->si_code, (unsigned)fv & 0xffff, diag_word(pc),
-	             diag_step == 0 ? "retry without a flush" :
-	             diag_step == 1 ? "cacheflush line insn (CPUSHL IC)" :
-	             diag_step == 2 ? "cacheflush line data then insn (CPUSHL DC, IC)" :
-	             diag_step == 3 ? "FlushCodeCache(NULL, 0) (CPUSHA BC)" :
-	             diag_step == 4 ? "mprotect r-x then rwx (PFLUSH), then a cacheflush over Mac RAM as a mapping check" : "delivering Mac vector as before",
-	             r1, r2, r3);
-	write(2, buf, n);
-	if (diag_step >= 5) {
-		diag_active = false;
+step:
+	diag_steprec &s = L->steps[L->nsteps];
+	s.step = L->nsteps++;
+	s.si_code = si->si_code;
+	s.fv = fv;
+	s.dataword = diag_word(pc);
+	s.regsum = rs;
+	memcpy(s.ctr, c, sizeof s.ctr);
+	s.irq_at_pc = L->irq_at_pc;
+	s.samples_at_pc = L->samples_at_pc;
+	s.fault_no = diag_faults;
+	if (s.step >= 5) {		// E: deliver; a safe point (no retry follows)
+		diag_end("step E", pc, c, true);
+		diag_flush_out();
 		return false;
 	}
 	// MACBOX_DIAG_TEST: the k-th injection heals at step (k-1) % 5.
 	if (diag_test == 1 && pc == (uint32)(uintptr_t)diag_stub &&
-	    diag_step == (int)((diag_injections - 1) % 5)) {
+	    s.step == (int)((diag_injections - 1) % 5)) {
 		diag_stub[0] = 0x4e71;
 		FlushCodeCache(diag_stub, 8);
-		write(2, "macbox: diag test: ILLEGAL replaced by NOP\n", 43);
+		L->test_healed = true;
+	}
+	if (diag_test == 3 && pc - (uint32)(uintptr_t)diag_stub < 4 && s.step == 0) {
+		diag_stub[(pc - (uint32)(uintptr_t)diag_stub) / 2] = 0x4e71;
+		FlushCodeCache(diag_stub, 12);
+		L->test_healed = true;
+	}
+	uint32 line = pc & ~15u, page = pc & ~4095u;
+	// The step's flush comes last: nothing but its result store follows.
+	switch (s.step) {
+	case 1: s.r[0] = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_INSN, 16); break;
+	case 2: s.r[0] = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_DATA, 16);
+	        s.r[1] = diag_cacheflush(line, FLUSH_SCOPE_LINE, FLUSH_CACHE_INSN, 16); break;
+	case 3: FlushCodeCache(NULL, 0); break;
+	case 4: L->step_d = true;
+	        // MACBOX_DIAG_TEST: the stub is not in Mac RAM; do the same to
+	        // the watched Mac page first, so the test covers Mac RAM's mapping
+	        if (diag_test && page == (uint32)(uintptr_t)diag_stub) {
+	        	s.r[2] = diag_mprotect(diag_page, 4096, PROT_READ | PROT_EXEC);
+	        	s.r[2] |= diag_mprotect(diag_page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+	        }
+	        s.r[0] = diag_mprotect(page, 4096, PROT_READ | PROT_EXEC);
+	        s.r[1] = diag_mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+	        break;
 	}
 	return true;
 }
 
-// (c), in the SIGUSR2 sampler, and the MACBOX_DIAG_TEST injection.
-static void diag_sample(void)
+// From sigirq_handler: a SIG_IRQ that arrived at the ladder's PC before
+// its retry ran (pending while the SIGILL handler ran).
+static inline void diag_irq_seen(const greg_t *g)
 {
-	diag_ladder_check(mono_ns());
-	diag_bytes("sample", true);
+	if (diag_cur && (uint32)g[R_PC] == diag_cur->pc)
+		diag_cur->irq_at_pc++;
+}
+
+// From the Mac's idle EmulOp at depth 0: the Mac has made progress.
+static void diag_idle(void)
+{
+	if (diag_cur) {
+		uint32 c[DC_N];
+		diag_ctrs(c);
+		diag_end("the idle EmulOp", 0, c, false);
+	}
+	diag_flush_out();
+}
+
+// (c), in the SIGUSR2 sampler, and the MACBOX_DIAG_TEST injection.
+static void diag_sample(greg_t *g)
+{
+	if (diag_cur) {
+		diag_steprec &last = diag_cur->steps[diag_cur->nsteps - 1];
+		if ((uint32)g[R_PC] == diag_cur->pc && diag_regsum(g) == last.regsum) {
+			// before the retry: write nothing, it would disturb the caches
+			diag_cur->samples_at_pc++;
+			return;
+		}
+		uint32 c[DC_N];
+		diag_ctrs(c);
+		diag_end("a SIGUSR2 sample elsewhere", g[R_PC], c, false);
+	}
+	diag_flush_out();
+	diag_bytes_sample();
 	char buf[256];
-	int n = snprintf(buf, sizeof buf, "  diag state: faults %u ladders %u active %d pc %08x last step %c,"
-	                 " disk reads %u overlapping %08x %u, injections %u\n", diag_faults, diag_ladders,
-	                 diag_active, (unsigned)diag_pc, diag_step_name[diag_step], diag_disk_reads,
-	                 (unsigned)diag_page, diag_disk_hits, diag_injections);
+	int n = snprintf(buf, sizeof buf, "  diag state: faults %u ladders %u (watched %u, other %u in %08x) no-ladder %u,"
+	                 " disk reads %u overlapping %08x %u, injections %u\n", diag_faults, diag_nlad,
+	                 diag_ladders_watched, diag_ladders_other, (unsigned)diag_other_page, diag_noladder,
+	                 diag_disk_reads, (unsigned)diag_page, diag_disk_hits, diag_injections);
 	write(2, buf, n);
 	diag_counters("sample");
-	if (diag_test && !diag_active && !diag_test_armed) {
+	if (diag_test && !diag_test_armed) {
 		diag_test_armed = true;
 		write(2, "macbox: diag test: armed for the next SIGILL from Mac code\n", 59);
 	}
@@ -1843,15 +2112,20 @@ static uint32 diag_stub_setup(uint32 ret, const char *how)
 	// heals, so the ladder reaches step E and Mac OS gets vector 4, as on
 	// the Quadra (a system error: the last test of a QEMU run)
 	uint16 *stub = diag_test == 2 ? (uint16 *)(uintptr_t)(diag_page + 0x800) : diag_stub;
-	stub[0] = 0x4afc;			// ILLEGAL
-	stub[1] = 0x4ef9;			// JMP (ret).L
-	stub[2] = ret >> 16;
-	stub[3] = ret;
-	FlushCodeCache(stub, 8);
+	// MACBOX_DIAG_TEST=3: two ILLEGALs, each healed at step 0, so the
+	// second ends the first ladder as "a fault at another pc" while its
+	// record is still unwritten
+	int k = 0;
+	stub[k++] = 0x4afc;			// ILLEGAL
+	if (diag_test == 3) stub[k++] = 0x4afc;
+	stub[k++] = 0x4ef9;			// JMP (ret).L
+	stub[k++] = ret >> 16;
+	stub[k++] = ret;
+	FlushCodeCache(stub, 2 * k);
 	char buf[160];
 	int n = snprintf(buf, sizeof buf, "macbox: diag test: injection %u (%s): return to %08x via stub %08x, heals at step %c\n",
 	                 diag_injections, how, (unsigned)ret, (unsigned)(uintptr_t)stub,
-	                 diag_test == 2 ? 'E' : diag_step_name[(diag_injections - 1) % 5]);
+	                 diag_test == 2 ? 'E' : diag_test == 3 ? '0' : diag_step_name[(diag_injections - 1) % 5]);
 	write(2, buf, n);
 	return (uint32)(uintptr_t)stub;
 }
@@ -1872,7 +2146,8 @@ static bool diag_test_inject(greg_t *g, ucontext_t *uc)
 // the stub (the saved PC at r + 66, as in opendoc_macbox.cpp).
 static void diag_idle_inject(M68kRegisters *r)
 {
-	if (!diag_test_armed || diag_active) return;
+	diag_idle();			// the Mac made progress: end a ladder, write it
+	if (!diag_test_armed || diag_cur) return;
 	uint32 pc_addr = (uint32)r + 66;
 	WriteMacInt32(pc_addr, diag_stub_setup(ReadMacInt32(pc_addr), "idle"));
 }
@@ -2519,7 +2794,7 @@ static void sigusr2_handler(int sig, siginfo_t *si, void *uc)
 		}
 		write(2, "\n", 1);
 	}
-	diag_sample();	// DIAGNOSTIC (diag/illegal-2f08)
+	diag_sample(g);	// DIAGNOSTIC (diag/illegal-2f08)
 	if (sample_requested)
 		sample_requested = false;	// macbox's own request: no injection
 	else
