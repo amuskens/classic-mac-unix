@@ -5,12 +5,86 @@
 # "cardreport" on the kernel command line also writes the full report to
 # /var/log/nubus-report.txt and a copy into the console user's ~/Mac (the
 # Mac's "Unix" volume in macbox), so it can be read or copied from the Mac.
-[ -x /usr/bin/nubus-report ] || exit 0
-/usr/bin/nubus-report --boot
+#
+# nubus-report --boot is a shell script that starts about 30 programs, 18 s
+# of a IIcx's boot. What it prints follows from the kernel, the cards,
+# their drivers and the screen, so its lines are kept in
+# /var/lib/copland/cards.boot together with all it reads for them (the
+# kernel's version line, /proc/bus/nubus/devices, /proc/nubus, /proc/fb,
+# fb0's depth and size, the slots that have a driver, and the macfb and
+# NuBus kernel lines without their times and macfb's virtual address). It
+# runs again only when one of those differs from the boot that wrote the
+# file.
+# COPLAND_TEST_ROOT=DIR, NUBUS_REPORT=PROGRAM and COPLAND_TEST_DMESG=PROGRAM:
+# paths below DIR, another report and another dmesg
+# (tools/cards/test-s10cards.sh, on the build host).
+T=${COPLAND_TEST_ROOT:-}
+report=${NUBUS_REPORT:-/usr/bin/nubus-report}
+[ -x "$report" ] || exit 0
+. $T/usr/share/copland/cmdline.sh
 # The macfb/NuBus kernel lines, for nubus-report runs after they have left
 # the (small) kernel log buffer
-dmesg 2>/dev/null | grep -E 'macfb|nubus|NuBus|Slot [0-9A-F]' > /var/log/nubus-boot.dmesg 2>/dev/null
-if grep -qw cardreport /proc/cmdline; then
+klines=$(${COPLAND_TEST_DMESG:-dmesg} 2>/dev/null | grep -E 'macfb|nubus|NuBus|Slot [0-9A-F]')
+{ [ -z "$klines" ] || printf '%s\n' "$klines"; } > $T/var/log/nubus-boot.dmesg 2>/dev/null
+nl='
+'
+key= # what the report's lines follow from, a newline after each line
+add() { key=$key$1$nl; }
+add_file() { # file: "== file" and its lines, or "-- file" if it cannot be read
+    if [ -r "$1" ]; then
+        add "== $1"
+        while IFS= read -r l || [ -n "$l" ]; do add "$l"; done < "$1"
+    else
+        add "-- $1"
+    fi
+}
+add_file $T/proc/version
+add_file $T/proc/bus/nubus/devices
+add_file $T/proc/nubus
+add_file $T/proc/fb
+add_file $T/sys/class/graphics/fb0/bits_per_pixel
+add_file $T/sys/class/graphics/fb0/virtual_size
+for d in $T/sys/bus/nubus/devices/slot.*; do
+    [ ! -e "$d/driver" ] || add "driver ${d##*/}"
+done
+add "== kernel lines"
+rest=$klines
+while [ -n "$rest" ]; do
+    l=${rest%%"$nl"*}
+    case $rest in *"$nl"*) rest=${rest#*"$nl"};; *) rest=;; esac
+    l=${l#\[*\] }
+    # (macfb prints its virtual address as a hashed pointer, a new one
+    # at every boot; nubus-report reads only the physical one)
+    case $l in *", mapped to 0x"*)
+        r=${l#*", mapped to 0x"}
+        case $r in *,*) l="${l%%", mapped to 0x"*},${r#*,}";; *) l=${l%%", mapped to 0x"*};; esac;;
+    esac
+    add "$l"
+done
+cache=$T/var/lib/copland/cards.boot
+mark="=== nubus-report --boot"
+old= out= part=
+if [ -r "$cache" ]; then
+    part=key
+    while IFS= read -r l || [ -n "$l" ]; do
+        if [ "$part" = key ]; then
+            if [ "$l" = "$mark" ]; then part=out; else old=$old$l$nl; fi
+        else
+            out=$out$l$nl
+        fi
+    done < "$cache"
+fi
+if [ "$part" = out ] && [ "$old" = "$key" ]; then
+    printf '%s' "$out"
+else
+    out=$("$report" --boot)
+    [ -z "$out" ] || printf '%s\n' "$out"
+    {
+        { printf '%s' "$key"; echo "$mark"; [ -z "$out" ] || printf '%s\n' "$out"; } > "$cache.new" &&
+            mv -f "$cache.new" "$cache"
+    } 2>/dev/null
+fi
+if cmdline_word cardreport; then
     /usr/bin/nubus-report --full -o /var/log/nubus-report.txt &&
         echo "  cards: full report in /var/log/nubus-report.txt"
     # ~/Mac (the share, docs/sandbox.md) belongs to the user, who could

@@ -45,27 +45,51 @@ case "$#:$1$2" in
 esac
 set --
 rcs_note "rcS start"
+# Every program rcS starts costs about 0.4 s on a 16 MHz IIcx (a fork and
+# an exec of the static BusyBox, read over its polled SCSI): what the
+# shell can do itself, it does with read, case and echo. The command line
+# is read once (cmdline_word: as "grep -qw" would find a word).
+. /usr/share/copland/cmdline.sh
+rcs_cmdline=" $copland_cmdline "
 # The text console in Monaco 9 from the Mac ROM, black on white ("nomacfont"
 # keeps the kernel's font and colours; docs/desktop.md, "Text console").
-case " $(cat /proc/cmdline) " in
+case $rcs_cmdline in
     *" nomacfont "*) ;;
-    *) [ -x /usr/bin/desk ] && /usr/bin/desk console-font;;
+    *) [ -x /usr/bin/desk ] && /usr/bin/desk console-font && rcs_note "rcS console font";;
 esac
 # Paint before starting services. Keep recovery and text logins visible.
 unset DESK_SPLASH_PAINTED
-case " $(cat /proc/cmdline) " in
+case $rcs_cmdline in
     *" nosplash "*|*" copland.safe "*) ;;
     *" desktop "*)
         if [ -s /etc/autologin ] && [ -c /dev/fb0 ] && [ -x /usr/bin/desk ]; then
-            /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1
+            /usr/bin/desk -B && export DESK_SPLASH_PAINTED=1 && rcs_note "rcS splash"
         fi;;
 esac
 # The computer name from the Sharing control panel, else the default.
 hostname -F /etc/hostname 2>/dev/null || hostname copland
 echo
-echo "  Copland OS - booted on $(uname -m), kernel $(uname -r) $(uname -v | cut -d" " -f1)"
-grep -E '^(CPU|MMU|FPU|Model|System Memory)' /proc/hardware 2>/dev/null | sed 's/^/  /'
-echo "  $(free -k | awk '/Mem:/ {printf "RAM: %d KB total, %d KB free", $2, $4}')"
+# (uname prints the release, the version and the machine in that order;
+# the version's first word is its build ID, "#" and a hash)
+set -f
+set -- $(uname -r -v -m)
+set +f
+rcs_rel=${1:-?} rcs_build=${2:-?} rcs_machine=?
+[ $# -lt 3 ] || eval "rcs_machine=\${$#}"
+set --
+echo "  Copland OS - booted on $rcs_machine, kernel $rcs_rel $rcs_build"
+# /proc/hardware's CPU, MMU, FPU, model and memory lines, and the RAM line
+# that free printed, from /proc/meminfo
+if [ -r /proc/hardware ]; then
+    while IFS= read -r rcs_line; do
+        case $rcs_line in CPU:*|MMU:*|FPU:*|Model:*|"System Memory"*) echo "  $rcs_line";; esac
+    done < /proc/hardware
+fi
+rcs_total= rcs_free=
+while read -r rcs_k rcs_v rcs_unit; do
+    case $rcs_k in MemTotal:) rcs_total=$rcs_v;; MemFree:) rcs_free=$rcs_v; break;; esac
+done < /proc/meminfo
+echo "  RAM: ${rcs_total:-0} KB total, ${rcs_free:-0} KB free"
 echo
 # vm.mmap_min_addr stays at the kernel default (4096): ordinary programs
 # cannot map page 0. macbox maps Mac RAM at 0 while it is still root
@@ -82,7 +106,10 @@ done
 # names under /run/macbox (pid files, the log FIFOs, locks, the Remote
 # Toolbox folders), so it is made now, root's, before anybody can log in.
 chown 0:0 /run && chmod 0755 /run
-mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
+# (a /run/macbox that mkdir just made is root's and 0755 already)
+if ! mkdir -m 0755 /run/macbox 2>/dev/null; then
+    mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
+fi
 # Mac OS's time zone as /etc/localtime (-> /run/localtime), now that the
 # kernel keeps its clock in UTC (patch 0212; usr/sbin/mac-localtime).
 /usr/sbin/mac-localtime
@@ -95,12 +122,29 @@ mkdir -p -m 0755 /run/macbox && chown 0:0 /run/macbox && chmod 0755 /run/macbox
 # A few diagnostic words that testers type into Penguin's prefs (the card
 # report, pseudo-DMA off, macfb's vidtest, the serial console, safe mode) do
 # not count as a change: boot-cmdline check holds the list.
+# (The same words in the same order, the usual boot, is what boot-cmdline
+# check accepts with nothing to say; the shell compares those itself, and
+# the check, a script and an awk, runs only when they differ.)
+rcs_words() { # file: rcs_w = its words with one space between them
+    rcs_w=
+    [ -r "$1" ] || return 1
+    while IFS= read -r rcs_l || [ -n "$rcs_l" ]; do rcs_w="$rcs_w $rcs_l"; done < "$1"
+    set -f
+    set -- $rcs_w
+    set +f
+    rcs_w="$*"
+}
 if [ -f /etc/boot-cmdline ]; then
-    want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')
-    have=$(tr -s ' \t\n' '   ' < /proc/cmdline | sed 's/^ //; s/ $//')
-    if diag=$(/usr/sbin/boot-cmdline check /etc/boot-cmdline /proc/cmdline); then
+    rcs_want=
+    rcs_words /etc/boot-cmdline && rcs_want=$rcs_w
+    if [ -n "$rcs_want" ] && rcs_words /proc/cmdline && [ "$rcs_w" = "$rcs_want" ]; then
+        :
+    elif diag=$(/usr/sbin/boot-cmdline check /etc/boot-cmdline /proc/cmdline); then
         [ -z "$diag" ] || echo "  rcS: diagnostic words on the command line (trusted): $diag"
     else
+        # (both lines with their runs of blanks as one space, for the message)
+        want=$(tr -s ' \t\n' '   ' < /etc/boot-cmdline | sed 's/^ //; s/ $//')
+        have=$(tr -s ' \t\n' '   ' < /proc/cmdline | sed 's/^ //; s/ $//')
         [ -z "$DESK_SPLASH_PAINTED" ] || /usr/bin/desk -R
         : > /run/cmdline-untrusted
         for t in /dev/console /dev/tty1; do
@@ -120,7 +164,7 @@ if [ -f /etc/boot-cmdline ]; then
 fi
 # Safe mode ("copland.safe"): the text console and its login only, for a
 # Mac whose desktop or MacBox hangs. S49desktop and macbox-start stay off.
-case " $(cat /proc/cmdline) " in
+case $rcs_cmdline in
     *" copland.safe "*)
         echo "  rcS: safe mode (copland.safe): no desktop and no Mac this boot";;
 esac
@@ -130,7 +174,7 @@ echo "  rcS: lo up"
 # Network comes up in the background so a slow or missing DHCP server never
 # holds up the desktop. "nodhcp" on the kernel command line skips it (tests
 # of macbox starting before Linux has a lease, tools/nettest).
-if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
+if ! cmdline_word nodhcp && ifconfig eth0 >/dev/null 2>&1; then
     (
         ifconfig eth0 up
         if udhcpc -i eth0 -q -n -t 3 -s /etc/udhcpc.script >/dev/null 2>&1; then
@@ -141,14 +185,35 @@ if ifconfig eth0 >/dev/null 2>&1 && ! grep -qw nodhcp /proc/cmdline; then
     ) &
 fi
 echo "  rcS: starting services"
+rcs_note "rcS services"
 # Only plain names, as run-parts does: a copy kept beside a script while
 # it is replaced by hand (S49desktop.before-main, S07swap.orig, S10cards~)
 # keeps its mode, and running it too would start a second desk or a second
 # set of services.
+rcs_run() { # script: if it is a plain name and executable
+    case "${1##*/}" in *.*|*~) return;; esac
+    [ -x "$1" ] && rcs_step "$1"
+}
+# These wait until S49desktop has started the desktop, then run in their
+# order: nothing before the desktop needs them (swap, AppleTalk, the print
+# service, the SCSI volumes, which the Finder shows once they are mounted),
+# and on a IIcx they took about 43 s before it. None of them writes where
+# the session's user can write, which the user's programs, started by the
+# desktop, could then race; S10cards and S11report write into the user's
+# ~/Mac and stay before it. The console login, and with it the Bluebox,
+# still waits for all of rcS.
+rcs_late=" S07swap S46appletalk S47macprint S48volumes "
 for s in /etc/init.d/S*; do
-    case "${s##*/}" in *.*|*~) continue;; esac
-    [ -x "$s" ] && rcs_step "$s"
+    n=${s##*/}
+    case $rcs_late in *" $n "*) continue;; esac
+    rcs_run "$s"
+    if [ "$n" = S49desktop ]; then
+        for n in $rcs_late; do rcs_run "/etc/init.d/$n"; done
+        rcs_late=
+    fi
 done
+# (no S49desktop: they run at the end)
+for n in $rcs_late; do rcs_run "/etc/init.d/$n"; done
 if [ -n "$DESK_SPLASH_PAINTED" ] && [ ! -S /run/desk/socket ]; then
     /usr/bin/desk -R
 fi

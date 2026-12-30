@@ -8,7 +8,12 @@
 # read-only.
 [ -x /usr/bin/macprintd ] || exit 0
 # Too little RAM for any Mac (S05machine, docs/universal-image.md)
-if grep -qx 'COPLAND_MAC_SERVICES=0' /run/copland/macbox.env 2>/dev/null; then
+# (read, not grep: each program costs about 0.4 s on a IIcx at boot)
+services=1
+if [ -r /run/copland/macbox.env ]; then
+    while IFS= read -r l; do [ "$l" != COPLAND_MAC_SERVICES=0 ] || services=0; done < /run/copland/macbox.env
+fi
+if [ "$services" = 0 ]; then
     echo "  macprint: not started: this Mac has too little RAM for a Mac"
     exit 0
 fi

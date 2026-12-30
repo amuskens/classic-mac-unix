@@ -2,8 +2,9 @@
 # Find out which Mac this disk booted on and adapt to it (docs/universal-image.md).
 #
 # One universal image boots the Quadra 610, the IIcx and the PowerBook Duo
-# 230. Nothing here is cached across boots: a card moved to another Mac is
-# detected again. Every boot writes
+# 230. The detection is never cached across boots: a card moved to another
+# Mac is detected again (only the ROM's checksum is kept, below). Every
+# boot writes
 #   /run/copland/machine      KEY=value: class, model, CPU, FPU, RAM, screen
 #   /run/copland/macbox.env   MacBox RAM caps for this machine (macbox-start,
 #                             macbox-app read it with awk, never source it)
@@ -19,6 +20,13 @@
 # COPLAND_TEST_ROOT=DIR: read and write every path below DIR instead of /,
 # and leave the hostname alone (tools/overnight/test-s05.sh, on the build
 # host). Anyone who can set it at boot already controls the command line.
+#
+# Every program this starts costs about 0.4 s on a 16 MHz IIcx at boot (a
+# fork and an exec of BusyBox over its polled SCSI; the step took 28 s
+# there with about 45 of them). The files in /proc and /sys are read with
+# the shell's own read and case instead of awk, sed, cat and tr; the ROM's
+# checksum is kept with the ROM's inode, size and times and computed again
+# only when one of them changes.
 umask 022
 T=${COPLAND_TEST_ROOT:-}
 run=$T/run/copland
@@ -27,18 +35,69 @@ mkdir -p -m 0755 "$run" 2>/dev/null
 mkdir -p -m 0755 "$var" 2>/dev/null
 log=$var/s05.log
 [ -w "$var" ] || log=$run/s05.log
-note() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$log" 2>/dev/null; }
-cmdline=" $(cat $T/proc/cmdline) "
+note() { read -r n_up n_idle < /proc/uptime; echo "$n_up $*" >> "$log" 2>/dev/null; }
+rawcmd=
+{ read -r rawcmd < $T/proc/cmdline; } 2>/dev/null
+cmdline=" $rawcmd "
+# clean NAME KEEP: NAME's value with every byte that is not in the bracket
+# expression KEEP as "_" (what tr -c KEEP _ prints). Bytes, not
+# characters: BusyBox's shell takes "?" for a whole UTF-8 character
+# unless LC_ALL is C.
+LC_ALL=C
+export LC_ALL
+clean() {
+    eval "c_in=\$$1"
+    c_out=
+    while [ -n "$c_in" ]; do
+        c_ch=${c_in%"${c_in#?}"}
+        c_in=${c_in#?}
+        case $c_ch in $2) c_out=$c_out$c_ch;; *) c_out=${c_out}_;; esac
+    done
+    eval "$1=\$c_out"
+}
 
 # ------------------------------------------------------------- 1. detect
-model=$(sed -n 's/^Model:[[:space:]]*//p' $T/proc/hardware 2>/dev/null | head -1)
-cpu=$(awk '/^CPU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
-fpu=$(awk -F'\t+' '/^FPU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
-mmu=$(awk '/^MMU:/ {print $2; exit}' $T/proc/cpuinfo 2>/dev/null)
-mem=$(awk '/^MemTotal:/ {print int($2 / 1024); exit}' $T/proc/meminfo)
-fbsize=$(cat $T/sys/class/graphics/fb0/virtual_size 2>/dev/null | tr , x)
-fbbpp=$(cat $T/sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
-fbname=$(cat $T/sys/class/graphics/fb0/name 2>/dev/null)
+# (each value as the awk, sed and cat this used before found it: the
+# first such line; CPU and MMU its first word; FPU what follows the tabs,
+# up to the next tab; MemTotal in whole MB; the screen's width x height)
+model= cpu= fpu= mmu= mem= fbsize= fbbpp= fbname=
+tab='	' # (a tab)
+if [ -r $T/proc/hardware ]; then
+    while IFS= read -r l; do
+        case $l in Model:*)
+            model=${l#Model:}
+            model=${model#"${model%%[![:space:]]*}"}
+            break;;
+        esac
+    done < $T/proc/hardware
+fi
+seen_cpu= seen_mmu= seen_fpu=
+if [ -r $T/proc/cpuinfo ]; then
+    while IFS= read -r l; do
+        case $l in
+            CPU:*) [ -z "$seen_cpu" ] || continue; seen_cpu=1; set -f; set -- $l; set +f; cpu=${2:-};;
+            MMU:*) [ -z "$seen_mmu" ] || continue; seen_mmu=1; set -f; set -- $l; set +f; mmu=${2:-};;
+            FPU:*)
+                [ -z "$seen_fpu" ] || continue; seen_fpu=1
+                v=${l#FPU:}
+                case $v in
+                    "$tab"*) v=${v#"${v%%[!$tab]*}"}; fpu=${v%%"$tab"*};;
+                    *) fpu=;;
+                esac;;
+        esac
+    done < $T/proc/cpuinfo
+    set --
+fi
+if [ -r $T/proc/meminfo ]; then
+    while read -r k v rest; do
+        case $k in MemTotal:) case $v in ''|*[!0-9]*) ;; *) mem=$((v / 1024));; esac; break;; esac
+    done < $T/proc/meminfo
+fi
+g=$T/sys/class/graphics/fb0
+[ ! -r $g/virtual_size ] || read -r fbsize < $g/virtual_size
+case $fbsize in *,*) fbsize=${fbsize%%,*}x${fbsize#*,};; esac
+[ ! -r $g/bits_per_pixel ] || read -r fbbpp < $g/bits_per_pixel
+[ ! -r $g/name ] || read -r fbname < $g/name
 case $model in
     *"Quadra 610"*|*"Centris 610"*) class=q610;;
     *IIcx*)                         class=iicx;;
@@ -48,7 +107,12 @@ case $model in
 esac
 case $cpu in 68030) cpuclass=030;; 68040) cpuclass=040;; *) cpuclass=unknown;; esac
 case $fpu in none*|'') hasfpu=no;; *) hasfpu=yes;; esac
-card=$(sed -n 's/^card=//p' $T/etc/copland/card 2>/dev/null | head -1)
+card=
+if [ -r $T/etc/copland/card ]; then
+    while IFS= read -r l; do
+        case $l in card=*) card=${l#card=}; break;; esac
+    done < $T/etc/copland/card
+fi
 case $card in ''|*[!A-Za-z0-9_-]*) card=x;; esac
 
 # RAM caps by MemTotal, which is about 3.5 to 4 MB less than the RAM
@@ -81,22 +145,27 @@ elif [ "$mem" -le 56 ]; then console_ram=6
 else idle_prepare=1
 fi
 
-write_run() { # name: atomically replace $run/name with stdin
-    cat > "$run/.$1.new" && mv -f "$run/.$1.new" "$run/$1"
+write_run() { # name: atomically replace $run/name with $run/.name.new
+    mv -f "$run/.$1.new" "$run/$1"
 }
-{
+model_c=$model fpu_c=$fpu fbname_c=$fbname
+clean model_c '[A-Za-z0-9 ./_-]'
+clean fpu_c '[A-Za-z0-9()_]'
+clean fbname_c '[A-Za-z0-9_]'
+machine_rec() {
     echo "CLASS=$class"
-    echo "MODEL=$(printf %s "$model" | tr -c 'A-Za-z0-9 ./_-' '_')"
+    echo "MODEL=$model_c"
     echo "CPU=$cpuclass"
     echo "MMU=$mmu"
     echo "FPU=$hasfpu"
-    echo "FPU_TYPE=$(printf %s "$fpu" | tr -c 'A-Za-z0-9()_' '_')"
+    echo "FPU_TYPE=$fpu_c"
     echo "MEM_MB=$mem"
     echo "FB=$fbsize"
     echo "FB_BPP=$fbbpp"
-    echo "FB_NAME=$(printf %s "$fbname" | tr -c 'A-Za-z0-9_' '_')"
+    echo "FB_NAME=$fbname_c"
     echo "CARD=$card"
-} | write_run machine || note "cannot write $run/machine"
+}
+{ machine_rec > "$run/.machine.new"; } 2>/dev/null && write_run machine || note "cannot write $run/machine"
 {
     echo "COPLAND_CLASS=$class"
     echo "COPLAND_CPU=$cpuclass"
@@ -110,7 +179,7 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_MEM_RESERVE=$mem_reserve"
     echo "COPLAND_INDEX_PAUSE=$index_pause"
     echo "COPLAND_SWAP_MB=$swap_mb"
-} | write_run macbox.env || note "cannot write $run/macbox.env"
+} > "$run/.macbox.env.new" 2>/dev/null && write_run macbox.env || note "cannot write $run/macbox.env"
 # Grey panels: macfb never sets the grayscale flag, so without
 # DESK_GRAYSCALE=1 the desktop uses the colour palette there and shows
 # scrambled shades (docs/duo-230.md, "Screen"). macfb names screens by
@@ -146,20 +215,47 @@ fi
 {
     [ -z "$grays" ] || echo "DESK_GRAYSCALE=1"
     [ "$desk_index" = 1 ] || echo "DESK_NO_INDEX=1"
-} | write_run desk.env || note "cannot write $run/desk.env"
+} > "$run/.desk.env.new" 2>/dev/null && write_run desk.env || note "cannot write $run/desk.env"
 echo "  machine: $class ($model), $cpu, FPU $hasfpu, ${mem} MB ($tier), screen ${fbsize:-none}x${fbbpp:-?} ${fbname:-}"
 
-# Everything below writes the disk; with a read-only root there is nothing to do.
-if ! touch "$var/.rw" 2>/dev/null; then
+# Everything below writes the disk; with a read-only root there is nothing
+# to do. (machine.txt.new is the test: a file the shell itself cannot
+# create. With "true", not ":", whose failed redirection would end the
+# script.)
+if ! { true > "$var/machine.txt.new"; } 2>/dev/null; then
     note "root is read-only: detection only"
     exit 0
 fi
-rm -f "$var/.rw"
+# The ROM's checksum, "CRC/size" as cksum prints them, kept in rom.cksum
+# with the ROM's device, inode, size, mtime and ctime: reading the 1 MB
+# ROM over a IIcx's polled SCSI and summing it took seconds at every boot.
+# A ROM installed or replaced since (macrom-import writes a new file)
+# changes the line, and it is summed again.
+romsum=
+rom=$T/etc/macbox/ROM
+if [ -f "$rom" ]; then
+    romid=$(stat -L -c '%d:%i:%s:%Y:%Z' "$rom" 2>/dev/null)
+    k= v=
+    [ ! -r "$var/rom.cksum" ] || read -r k v < "$var/rom.cksum"
+    if [ -n "$romid" ] && [ "$k" = "$romid" ] && [ -n "$v" ]; then
+        romsum=$v
+    else
+        set -- $(cksum < "$rom" 2>/dev/null)
+        if [ $# -ge 2 ]; then
+            romsum=$1/$2
+            [ -z "$romid" ] || { echo "$romid $romsum" > "$var/rom.cksum.new" && mv -f "$var/rom.cksum.new" "$var/rom.cksum"; } 2>/dev/null
+        fi
+        set --
+    fi
+fi
+# (the release as uname -r prints it: /proc/version's third word)
+krel=
+{ read -r k v krel rest < /proc/version; } 2>/dev/null
 {
-    cat "$run/machine"
-    echo "KERNEL=$(uname -r)"
-    echo "CMDLINE=$(cat $T/proc/cmdline)"
-    echo "ROM_CKSUM=$(cksum < $T/etc/macbox/ROM 2>/dev/null | awk '{print $1 "/" $2}')"
+    machine_rec
+    echo "KERNEL=$krel"
+    echo "CMDLINE=$rawcmd"
+    echo "ROM_CKSUM=$romsum"
 } > "$var/machine.txt.new" 2>/dev/null && mv -f "$var/machine.txt.new" "$var/machine.txt" ||
     note "cannot write machine.txt"
 
@@ -171,8 +267,10 @@ case $cmdline in *" copland.noprovision "*) note "copland.noprovision: skipping 
 # card to another Mac; a name the owner chose stays.
 name=$class-$card
 [ "$class" = other ] && name=copland-$card
-cur=$(cat $T/etc/hostname 2>/dev/null)
-if [ -z "$cur" ] || { [ "$cur" = "$(cat "$var/hostname.auto" 2>/dev/null)" ] && [ "$cur" != "$name" ]; }; then
+cur= auto=
+[ ! -r $T/etc/hostname ] || read -r cur < $T/etc/hostname
+[ -z "$cur" ] || [ "$cur" = "$name" ] || [ ! -r "$var/hostname.auto" ] || read -r auto < "$var/hostname.auto"
+if [ -z "$cur" ] || { [ "$cur" = "$auto" ] && [ "$cur" != "$name" ]; }; then
     echo "$name" > $T/etc/hostname.new && mv -f $T/etc/hostname.new $T/etc/hostname &&
         echo "$name" > "$var/hostname.auto" &&
         { [ -n "$T" ] || hostname "$name"; } && note "hostname $name" || note "cannot set hostname"
@@ -209,13 +307,21 @@ keyfp() { /usr/sbin/dropbearkey -y -f "$1" 2>/dev/null | grep -i fingerprint | h
 # A power cut soon after a key was made can leave a file of the right size
 # with blocks that never reached the disk. dropbear cannot load it, and
 # desk-ssh never replaces a non-empty key: SSH would stay off for good.
-# Reading the key back is cheap (no key generation); a bad one is moved
-# aside so a new one is made.
-if [ -z "$T" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ] && [ -z "$(keyfp /etc/remote/hostkey)" ]; then
+# Reading the key back needs no key generation, but it is three programs
+# and the Ed25519 public key on a 68030: seconds on a IIcx. It is skipped
+# when hostkey.fp is newer than the key, since that file is written only
+# after the key in place was synced and read back (below); a key made or
+# replaced later is newer than it, and a missing key removes it. A bad key
+# is moved aside so a new one is made.
+fp_ok=
+[ ! -s "$var/hostkey.fp" ] || [ ! "$var/hostkey.fp" -nt /etc/remote/hostkey ] || fp_ok=1
+if [ -z "$T" ] && [ -z "$fp_ok" ] && [ -x /usr/sbin/dropbearkey ] && [ -s /etc/remote/hostkey ] && [ -z "$(keyfp /etc/remote/hostkey)" ]; then
     mv -f /etc/remote/hostkey /etc/remote/hostkey.bad && rm -f /etc/remote/hostkey.pub "$var/hostkey.fp" &&
         note "host key unreadable (power cut?): moved to /etc/remote/hostkey.bad, making a new one"
 fi
 if [ -z "$T" ] && [ -d /etc/remote ] && [ -x /usr/sbin/dropbearkey ] && [ ! -s /etc/remote/hostkey ]; then
+    # (a fingerprint left from a key that is gone would vouch for the next one)
+    [ ! -e "$var/hostkey.fp" ] || rm -f "$var/hostkey.fp"
     (
         cd /etc/remote || exit 0
         umask 077
