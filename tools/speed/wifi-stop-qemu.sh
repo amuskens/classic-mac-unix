@@ -12,6 +12,9 @@
 #    worktree without them, of the main checkout): tools/speed/wifi-stop-guest.sh runs wifi-stop.sh against
 #    stand-in processes named bluescsi-wifi and macbox, and runs the
 #    recorded first-snapshot command as user mac through doas -n.
+#    RAM defaults to 128 MB so the full current initramfs fits; use
+#    RAM=32 only with a smaller initramfs. This tests the pause protocol,
+#    not a real Mac's memory budget or timing.
 #
 # Prints one RESULT line per test; exits 1 if any failed.
 set -u
@@ -181,7 +184,7 @@ for d in "$repo" "$main"; do
 	[ -n "${INITRD:-}" ] || [ ! -f "$d/out/initramfs.cpio.gz" ] || INITRD=$d/out/initramfs.cpio.gz
 done
 echo "QEMU kernel ${KERNEL:?no out/vmlinux}, initrd ${INITRD:?no out/initramfs.cpio.gz}"
-python3 scripts/qemu-test.py --kernel "$KERNEL" --initrd "$INITRD" --out "$O/qemu" --disk "$O/disk.raw" --append rootshell --timeout 240 \
+python3 scripts/qemu-test.py --ram "${RAM:-128}" --kernel "$KERNEL" --initrd "$INITRD" --out "$O/qemu" --disk "$O/disk.raw" --append rootshell --timeout 240 \
 	-c 'mkdir -p /tmp/w && tar -xf /dev/sda -C /tmp/w && ls /tmp/w && uname -a' \
 	-c 'echo "permit nopass mac as root" >>/etc/doas.conf; su mac -s /bin/sh -c "doas -n true" && echo doas-ok' \
 	-c 'grep -E "timer|ESP" /proc/interrupts; busybox | head -1' \
