@@ -26,7 +26,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DIRNAME "/var/lib/macbox-settings"
+/* A host test (test_boxsettings.c) puts the folder in its work folder */
+#ifndef DIRNAME
+#define DIRNAME_PARENT "/var/lib"
+#define DIRNAME DIRNAME_PARENT "/macbox-settings"
+#define DIRNAME_OWNER 0
+#endif
 typedef struct {
 	int ram, depth, shared, priority;
 	int finder;	/* a private MacBox boots the Finder (docs/app-macs.md) */
@@ -43,13 +48,13 @@ static int valid_ram(int n) { return n >= 2 && n <= 128; }
 static int valid_depth(int n) { return n == 8 || n == 16 || n == 32; }
 int settings_directory(void)
 {
-	if (mkdir("/var/lib", 0755) && errno != EEXIST)
+	if (mkdir(DIRNAME_PARENT, 0755) && errno != EEXIST)
 		return -1;
 	if (mkdir(DIRNAME, 0700) && errno != EEXIST)
 		return -1;
 	int fd = open(DIRNAME, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	struct stat st;
-	if (fd >= 0 && (fstat(fd, &st) || st.st_uid || (st.st_mode & 022))) {
+	if (fd >= 0 && (fstat(fd, &st) || st.st_uid != (uid_t)(DIRNAME_OWNER) || (st.st_mode & 022))) {
 		close(fd);
 		return -1;
 	}
@@ -440,7 +445,8 @@ int box_request(int argc, char **argv)
 		req.preferred_mb = p.preferred;
 		req.minimum_mb = p.minimum;
 		req.legacy_ram = atoi(argv[3]);
-		req.shareable = !strcmp(argv[4], "yes");
+		req.shareable = !strcmp(argv[4], "yes")      ? BOX_SHARE_YES
+		              : !strcmp(argv[4], "staged") ? BOX_SHARE_STAGED : BOX_SHARE_NO;
 	}
 	if (send(c.fd, &req, sizeof req, MSG_NOSIGNAL) != sizeof req)
 		return 1;
@@ -983,8 +989,9 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 	typing = undo = selected = 0;
 	error = NULL;
 	panel_defaults();
-	/* Where the default is the Bluebox (load_app): the hint, Use Defaults */
-	prefer_bluebox = req && bluebox_default(req->key);
+	/* Where the default is the Bluebox (load_app): the hint, Use Defaults.
+	 * Not for a staged copy, whose launch runs as saved (desk-local). */
+	prefer_bluebox = req && req->shareable != BOX_SHARE_STAGED && bluebox_default(req->key);
 	if (req) {
 		snprintf(file, sizeof file, "%u-%s", uid, req->key);
 		snprintf(label, sizeof label, "%s", req->name);
@@ -995,7 +1002,8 @@ void box_open(unsigned uid, const struct desk_box_settings *req, int admin)
 		base = 48;
 		minimum = 4;
 	}
-	edit = req ? load_app(uid, req->key, req->legacy_ram) : load(file, 0);
+	edit = !req ? load(file, 0)
+	     : prefer_bluebox ? load_app(uid, req->key, req->legacy_ram) : load(file, req->legacy_ram);
 	if (req)
 		scanner_load(file, scanner_saved, sizeof scanner_saved);
 	else

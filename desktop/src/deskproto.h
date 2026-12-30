@@ -332,6 +332,11 @@ struct desk_dock_item {
 };
 #define DESK_PIN_ROUTE 1	/* a Mac application that can run in the Bluebox or its own MacBox */
 
+/* In DESK_BOX_SETTINGS, shareable is 0 for a shortcut to a private disk,
+ * BOX_SHARE_YES, or BOX_SHARE_STAGED for an application outside the Mac
+ * folder: it runs from a staged copy (desk-import), which keeps its own
+ * MacBox unless saved otherwise, whatever this Mac's default. */
+enum { BOX_SHARE_NO, BOX_SHARE_YES, BOX_SHARE_STAGED };
 struct desk_box_settings {
 	struct desk_hdr h;
 	char key[20], name[DESK_TITLE_LEN];
