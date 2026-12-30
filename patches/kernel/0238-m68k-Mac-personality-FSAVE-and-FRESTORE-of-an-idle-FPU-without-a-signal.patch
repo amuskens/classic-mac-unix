@@ -103,15 +103,15 @@ flag does nothing.
 +	btst	#MACOS_F_FPUIDLE_BIT,%d1
 +	jeq	.Lmac_c_restore
 +	movel	#0x41000000,%d4		| 68040 idle frame, size 0
-+.Lmf21:	movesl	%d4,%a0@-
-+.Lmf21n: MF_SYNC
++.Lmfs1:	movesl	%d4,%a0@-
++.Lmfs1n: MF_SYNC
 +	movel	%a0,%usp		| commit
 +	addql	#2,%sp@(MF_PC)
 +	jra	.Lmac_count_priv
 +.Lmac_frestore:
 +	btst	#MACOS_F_FPUIDLE_BIT,%d1
 +	jeq	.Lmac_c_restore
-+.Lmf22:	movesl	%a0@+,%d4
++.Lmfs2:	movesl	%a0@+,%d4
 +	tstl	%d4			| null frame
 +	jeq	1f
 +	cmpil	#0x41000000,%d4		| idle frame
@@ -127,9 +127,9 @@ flag does nothing.
  	.long	.Lmf18,.Lmac_c_restore
  	.long	.Lmf19,.Lmac_c_restore
  	.long	.Lmf20,.Lmac_c_restore
-+	.long	.Lmf21,.Lmac_c_restore
-+	.long	.Lmf21n,.Lmac_c_restore
-+	.long	.Lmf22,.Lmac_c_restore
++	.long	.Lmfs1,.Lmac_c_restore
++	.long	.Lmfs1n,.Lmac_c_restore
++	.long	.Lmfs2,.Lmac_c_restore
  	.long	.Lmf6,.Lmac_c_restore
  	.long	.Lmf7,.Lmac_c_restore
  	.long	.Lmf8,.Lmac_c_restore

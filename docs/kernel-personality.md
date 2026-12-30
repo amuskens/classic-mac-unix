@@ -697,8 +697,12 @@ plan below, plus:
 - `FSAVE -(SP)`/`FRESTORE (SP)+` (`F_FPUIDLE`, patch 0238): SIGILL with
   `ILL_PRVOPC` and A7 kept without the flag; with it, the idle frame pushed and
   idle or null frames popped with no signal, a `$1F180000` frame declined,
-  1000 pairs; `[mf21]`/`[mf22]` with the guest stack read-only, unreadable or
-  cut by a page end, declined with A7 kept.
+  1000 pairs; `[mfs1]`/`[mfs2]` with the guest stack read-only, unreadable or
+  cut by a page end, declined with A7 kept; `[mfs3]` with the vcpu block's vbr,
+  alt_sp and counters on an unreadable page, as `[mf11]`: handled with no
+  signal by the assembly path (which needs only the flags and the SR word) and
+  SIGILL on the C path (which reads vbr for every trap), so a `.Lmac_fsave` or
+  `.Lmac_frestore` that declined everything to C would fail the asm run.
 
 Not done from the original plan: the munmap/mprotect fault injection on the
 vcpu block, ptrace/gdb `stepi` over an A-line, two parallel instances, the

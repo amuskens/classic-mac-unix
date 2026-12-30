@@ -1905,11 +1905,11 @@ static void fault_tests(void)
 	segv_resume = 0;
 	munmap(pg, 8192);
 
-	/* [.Lmf21] FSAVE -(SP) with A7 at the start of a writable page and
-	 * the page below read-only; [.Lmf22] FRESTORE (SP)+ from an
+	/* [.Lmfs1] FSAVE -(SP) with A7 at the start of a writable page and
+	 * the page below read-only; [.Lmfs2] FRESTORE (SP)+ from an
 	 * unreadable page, and of a frame that runs into an unmapped page */
 	if (!has_fpu()) {
-		printf("  (no FPU: FSAVE is an F-line trap, [mf21]/[mf22] skipped)\n");
+		printf("  (no FPU: FSAVE is an F-line trap, [mfs1]/[mfs2] skipped)\n");
 	} else if (macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu,
 			       fl | M68K_MACOS_F_FPUIDLE) != 0) {
 		printf("  (F_FPUIDLE refused; kernel without 0238, skipped)\n");
@@ -1923,7 +1923,7 @@ static void fault_tests(void)
 		sp = fsave_on((uint32_t)pg + 4096);
 		check(fault_sigills == fs + 1 && fault_sp == (uint32_t)pg + 4096 &&
 		      sp == fault_sp && macos_vcpu.n_priv == a0,
-		      "[mf21] FSAVE -(SP), the page below read-only: SIGILL, A7 kept");
+		      "[mfs1] FSAVE -(SP), the page below read-only: SIGILL, A7 kept");
 		expected_slow++;
 		munmap(pg, 8192);
 		pg = map2(PROT_NONE, -1);
@@ -1931,7 +1931,7 @@ static void fault_tests(void)
 		sp = frestore_on((uint32_t)pg + 2048);
 		check(fault_sigills == fs + 2 && fault_sp == (uint32_t)pg + 2048 &&
 		      sp == fault_sp && macos_vcpu.n_priv == a0,
-		      "[mf22] FRESTORE (SP)+, stack unreadable: SIGILL, A7 kept");
+		      "[mfs2] FRESTORE (SP)+, stack unreadable: SIGILL, A7 kept");
 		expected_slow++;
 		munmap(pg, 8192);
 		pg = map2(-1, PROT_NONE);
@@ -1940,8 +1940,47 @@ static void fault_tests(void)
 		sp = frestore_on((uint32_t)pg + 4094);
 		check(fault_sigills == fs + 3 && fault_sp == (uint32_t)pg + 4094 &&
 		      sp == fault_sp && macos_vcpu.n_priv == a0,
-		      "[mf22] FRESTORE (SP)+ of a frame cut by the page end: SIGILL");
+		      "[mfs2] FRESTORE (SP)+ of a frame cut by the page end: SIGILL");
 		expected_slow++;
+		fault_resume = 0;
+		munmap(pg, 8192);
+
+		/* [mfs3] the vcpu block as in [mf11]: the SR word on page 0,
+		 * vbr, alt_sp and the counters on an unreadable page 1.  This
+		 * tells the paths apart: mac_fast() reads vbr and alt_sp for
+		 * every trap and declines (SIGILL), while .Lmac_fsave and
+		 * .Lmac_frestore need only the flags and the SR word and skip
+		 * the counters.  If the assembly path declined these to C,
+		 * the asm-mode checks here would fail. */
+		pg = map2(-1, -1);
+		t = vcpu_on(pg, 4096 - 4, fl | M68K_MACOS_F_FPUIDLE, -1, PROT_NONE);
+		fs = fault_sigills;
+		*(uint32_t *)(top - 4) = 0xdeadbeef;
+		fault_resume = (uint32_t)fsave_back;
+		sp = fsave_on(top);
+		if (asm_mode)
+			check(t && fault_sigills == fs && sp == top - 4 &&
+			      *(uint32_t *)(top - 4) == 0x41000000,
+			      "[mfs3] FSAVE -(SP), counters unreadable: handled by the assembly path");
+		else
+			check(t && fault_sigills == fs + 1 && fault_sp == top && sp == top &&
+			      *(uint32_t *)(top - 4) == 0xdeadbeef,
+			      "FSAVE -(SP), vbr unreadable: SIGILL, A7 kept (C path)");
+		*(uint32_t *)(top - 4) = 0x41000000;
+		fault_resume = (uint32_t)frestore_back;
+		sp = frestore_on(top - 4);
+		if (asm_mode)
+			check(fault_sigills == fs && sp == top,
+			      "[mfs3] FRESTORE (SP)+, counters unreadable: handled by the assembly path");
+		else
+			check(fault_sigills == fs + 2 && fault_sp == top - 4 && sp == top - 4,
+			      "FRESTORE (SP)+, vbr unreadable: SIGILL, A7 kept (C path)");
+		/* a frame the kernel never pushes: declined on both paths */
+		*(uint32_t *)(top - 4) = 0x12345678;
+		fault_resume = (uint32_t)frestore_back;	/* one-shot: re-arm */
+		sp = frestore_on(top - 4);
+		check(fault_sigills == fs + (asm_mode ? 1 : 3) && sp == top - 4,
+		      "[mfs3] FRESTORE (SP)+ of a $12345678 frame, counters unreadable: SIGILL");
 		fault_resume = 0;
 		munmap(pg, 8192);
 		macos_prctl(PR_M68K_MACOS_ENABLE, (unsigned long)&macos_vcpu, fl);
