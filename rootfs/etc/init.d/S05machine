@@ -106,6 +106,7 @@ write_run() { # name: atomically replace $run/name with stdin
     echo "COPLAND_MACS_MAX=$macs_max"
     echo "COPLAND_MAC_SERVICES=$mac_services"
     echo "COPLAND_MEM_TIER=$tier"
+    echo "COPLAND_MEM_MB=$mem"
     echo "COPLAND_MEM_RESERVE=$mem_reserve"
     echo "COPLAND_INDEX_PAUSE=$index_pause"
     echo "COPLAND_SWAP_MB=$swap_mb"
