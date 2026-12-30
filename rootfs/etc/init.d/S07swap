@@ -32,7 +32,14 @@ f=/var/lib/copland/swapfile
 # (COPLAND_SWAP_FG: other seconds in the foreground, for tests)
 fg=${COPLAND_SWAP_FG:-15}
 case $fg in ''|*[!0-9]*) fg=15;; esac
-mb=$(awk -F= '$1 == "COPLAND_SWAP_MB" { print $2; exit }' /run/copland/macbox.env 2>/dev/null)
+# (the shell's own read, case and test where they do: each program started
+# costs about 0.4 s on a IIcx at boot)
+mb=
+if [ -r /run/copland/macbox.env ]; then
+    while IFS== read -r k v; do
+        [ "$k" = COPLAND_SWAP_MB ] && { mb=$v; break; }
+    done < /run/copland/macbox.env
+fi
 if [ -s /etc/copland/swap-mb ]; then
     own=$(head -c 8 /etc/copland/swap-mb | tr -cd 0-9)
     [ -n "$own" ] && [ "$own" -ge 4 ] && [ "$own" -le 64 ] && [ "${mb:-0}" != 0 ] && mb=$own
@@ -47,15 +54,22 @@ if [ -e /etc/copland/no-swap ] || [ "$mb" = 0 ]; then
 fi
 [ -e /proc/swaps ] || exit 0
 command -v swapon > /dev/null 2>&1 && command -v mkswap > /dev/null 2>&1 || exit 0
-grep -q "^$f " /proc/swaps 2>/dev/null && exit 0
+while read -r k v; do
+    [ "$k" != "$f" ] || exit 0
+done < /proc/swaps
 umask 077
 want=$((mb * 1048576)) nb=$((mb * 16))
 # uid:size:blocks of a plain file (not a link), else nothing
 info() { [ -f "$1" ] && [ ! -L "$1" ] && stat -c %u:%s:%b "$1" 2>/dev/null; }
-i=$(info "$f")
+# (info's uid:size:blocks, and the mode before it)
+i= imode=
+if [ -f "$f" ] && [ ! -L "$f" ]; then
+    i=$(stat -c '%a %u:%s:%b' "$f" 2>/dev/null)
+    imode=${i%% *} i=${i#* }
+fi
 # The right size and root's: swap on
 if [ "${i%:*}" = "0:$want" ]; then
-    chmod 0600 "$f"
+    [ "$imode" = 600 ] || chmod 0600 "$f"
     if swapon "$f" 2>/dev/null; then
         echo "  swap: $mb MB ($f)"
         [ ! -e "$f.new" ] || rm -f "$f.new" 2>/dev/null

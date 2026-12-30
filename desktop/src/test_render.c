@@ -2980,6 +2980,46 @@ static void test_about_memory(const char *dir)
 	about_window(pix2, booting, 3);
 	CHECK(about_count(pix2, AW, 116 - 8, 116, 163, AW - 13, C_BAR) == 0,
 	      "an unknown size draws an empty bar, not a full one");
+	/* about_draw redraws a row only when its about_row_key changed (#243's
+	 * incremental refresh): a change in any one figure a row shows, and
+	 * nothing else, has to change the key, and the row drawn again has to
+	 * differ only inside its own lines */
+	{
+		AboutRow was = rows[1];
+		char k0[160], k1[160];
+		about_row_key(&was, k0, sizeof k0);
+		AboutRow same = was;
+		about_row_key(&same, k1, sizeof k1);
+		CHECK(!strcmp(k0, k1), "an unchanged row keeps its key");
+		AboutRow ch[4] = { was, was, was, was };
+		ch[0].swap_kb = 700;	/* only what is swapped out */
+		ch[1].mac_mb = 8;	/* only the RAM size */
+		ch[2].starting = 1;	/* only "Starting" */
+		ch[3].kb = 3121;	/* only the resident figure */
+		static const char *what[] = { "swapped-out", "RAM size", "Starting", "resident" };
+		for (int i = 0; i < 4; i++) {
+			about_row_key(&ch[i], k1, sizeof k1);
+			CHECK(strcmp(k0, k1), "a change in only the %s figure changes the row's key", what[i]);
+		}
+		static uint8_t a[AW * AH], b[AW * AH];
+		Surface sa, sb;
+		surface_init(&sa, a, AW, AH, AW);
+		surface_init(&sb, b, AW, AH, AW);
+		gfx_fill(&sa, (Rect){ 0, 0, AW, AH }, C_WHITE);
+		gfx_fill(&sb, (Rect){ 0, 0, AW, AH }, C_WHITE);
+		int na = about_row_draw(&sa, &was, 15864, 116, AW, AH - 8);
+		int nb = about_row_draw(&sb, &ch[0], 15864, 116, AW, AH - 8);
+		CHECK(na == 116 + 29 && nb == na && about_row_next(&was, 116, AH - 8) == na,
+		      "a Mac's row with its note is 29 pixels (%d, %d)", na, nb);
+		CHECK(about_row_next(&rows[0], 100, AH - 8) == 116, "a row without a note is 16 pixels");
+		int in = 0, out = 0;
+		for (int y = 0; y < AH; y++)
+			for (int x = 0; x < AW; x++)
+				if (a[y * AW + x] != b[y * AW + x])
+					*(y >= 116 - 11 && y < na - 11 ? &in : &out) += 1;
+		CHECK(in > 0 && out == 0, "only the swapped-out figure changed: the row's note "
+		      "differs (%d pixels), nothing outside it (%d)", in, out);
+	}
 	/* a row bigger than the total (shared pages) stays inside its bar */
 	AboutRow huge = { "Bluebox", 40000, 0, ABOUT_BLUEBOX, 32, 0 };
 	about_window(pix2, &huge, 1);
@@ -3079,6 +3119,21 @@ int main(int argc, char **argv)
 	wm_tick(t += 6000);
 	CHECK(pix[0] == C_BLACK, "startup timeout restores the menu bar");
 	shot(dir, "01-empty");
+	{	/* the menu-bar clock wakes the desktop once a minute, not every second */
+		struct timespec a = {120, 0}, b = {179, 999000000}, c = {150, 500000000}, now;
+		CHECK(wm_clock_wait_ms(&a) == 60020 && wm_clock_wait_ms(&b) == 21 && wm_clock_wait_ms(&c) == 29520,
+		      "the clock's next look is just past the next minute");
+		clock_gettime(CLOCK_REALTIME, &now);
+		int wait = wm_timeout(t), want = (int)wm_clock_wait_ms(&now);
+		CHECK(wait > 0 && wait <= 60020 && wait >= want - 100 && wait <= want + 100,
+		      "a quiet desktop sleeps until the clock's minute (%d ms, want %d)", wait, want);
+		/* a new zone or a set clock: the label is read again at once */
+		wm_clock_set();
+		CHECK(wm_timeout(t) == 0, "a set clock or zone wakes the desktop now");
+		wm_tick(t);
+		wait = wm_timeout(t);
+		CHECK(wait > 0 && wait <= 60020, "then it sleeps to the minute again (%d ms)", wait);
+	}
 	/* The pointer as a watch: its hand moves with the clock, and the
 	 * arrow and what was under it come back */
 	{

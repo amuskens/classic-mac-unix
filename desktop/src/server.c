@@ -33,6 +33,7 @@
 #include <linux/kd.h>
 #include <linux/rtc.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -3426,35 +3427,58 @@ static void bluebox_starting(AboutRow *r, pid_t mac)
 
 #define ABOUT_W 380
 #define ABOUT_H 240
+/* About This Computer refreshes its figures while it is open. Drawing it
+ * whole each time (the emblem is about 4,200 one-pixel fills) and sending
+ * all 380x240 pixels to the screen took about 500 ms of a 16 MHz 68030
+ * every 2 s, a quarter of the machine with nothing else happening (out/
+ * iicx-ux/measure). The fixed part is drawn once; then each line that can
+ * change is kept with everything it showed (for a program's row,
+ * about_row_key: its memory, and for a Mac its RAM size, what is swapped
+ * out and "Starting"), and only a line that changed is drawn again and
+ * sent. When the lines move (a program starts or ends, a note comes or
+ * goes) everything below the rule is drawn again. */
+#define ABOUT_FRONT_MS 2000	/* refresh while About is in front */
+#define ABOUT_BACK_MS 6000	/* and while another window is */
+#define ABOUT_LINES 24
+#define ABOUT_ROWS_BOTTOM (ABOUT_H - 8)
+enum { ABOUT_AVAIL, ABOUT_ROW, ABOUT_POLL };
+typedef struct {
+	int kind, y;		/* y: the text's baseline */
+	int next;		/* ABOUT_ROW: the next row's baseline (about_row_next) */
+	AboutRow row;		/* ABOUT_ROW */
+	char text[96];		/* ABOUT_AVAIL, ABOUT_POLL */
+	char key[192];		/* everything the line shows */
+} AboutLine;
+static AboutLine about_line[ABOUT_LINES];
+static int about_nlines = -1;	/* -1: draw the whole window next time */
+static long about_total;
 
-static void about_draw(void)
+static Rect about_line_rect(const AboutLine *l)
 {
-	Surface s;
-	surface_init(&s, about_win->buf, ABOUT_W, ABOUT_H, ABOUT_W);
-	gfx_fill(&s, rect_make(0, 0, ABOUT_W, ABOUT_H), C_WHITE);
-	struct utsname u;
-	uname(&u);
-	char cpu[48], line[96];
-	cpu_name(cpu, sizeof cpu);
-	long total = meminfo_kb("MemTotal"), avail = meminfo_kb("MemAvailable");
-	about_emblem(&s, 12, 10);
-	gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
-	gfx_text(&s, ABOUT_W - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
-	snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
-	gfx_text(&s, 90, 37, line, C_BLACK, 0);
-	snprintf(line, sizeof line, "Built-in Memory: %ld K", total);
-	gfx_text(&s, 90, 56, line, C_BLACK, 0);
-	snprintf(line, sizeof line, "Available: %ld K", avail);
-	gfx_text(&s, 90, 72, line, C_BLACK, 0);
-	gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
-	/* one row per program, as "About This Macintosh" lists applications:
-	 * the desktop, then the Macs (so the bottom cuts off other programs
-	 * first; four Macs fit), then the rest (about_mem.h says what a Mac's row counts) */
-	AboutRow rows[MAX_CLIENTS + 2];
+	if (l->kind == ABOUT_AVAIL) return (Rect){ 90, l->y - 11, ABOUT_W - 4, l->y + 5 };
+	if (l->kind == ABOUT_ROW) return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->next - 11 };	/* with its note */
+	return (Rect){ 4, l->y - 11, ABOUT_W - 4, l->y + 3 };	/* poll lines are 14 apart */
+}
+
+static void about_line_draw(Surface *s, const AboutLine *l)
+{
+	gfx_fill(s, about_line_rect(l), C_WHITE);
+	if (l->kind == ABOUT_ROW)
+		about_row_draw(s, &l->row, about_total, l->y, ABOUT_W, ABOUT_ROWS_BOTTOM);
+	else
+		gfx_text(s, l->kind == ABOUT_AVAIL ? 90 : 12, l->y, l->text, l->kind == ABOUT_AVAIL ? C_BLACK : C_GRAY5, 0);
+}
+
+/* One row per program, as "About This Macintosh" lists applications: the
+ * desktop, then the Macs (so the bottom cuts off other programs first;
+ * four Macs fit), then the rest (about_mem.h says what a Mac's row
+ * counts). Returns how many. */
+static int about_rows(AboutRow *rows)
+{
 	int n = 0, bluebox = 0;
 	pid_t bb_mac;
 	int bb_runs = bluebox_proc(&bb_mac);
-	memset(rows, 0, sizeof rows);
+	memset(rows, 0, (MAX_CLIENTS + 2) * sizeof rows[0]);
 	snprintf(rows[n].name, sizeof rows[n].name, "Desktop");
 	about_proc_mem(getpid(), &rows[n++]);
 	for (int pass = 0; pass < 2; pass++)
@@ -3488,31 +3512,124 @@ static void about_draw(void)
 		}
 	/* the Bluebox before it connects: macbox-supervise's Mac, which on a
 	 * 68030 boots for a minute or more before its window opens */
-	AboutRow boot;
 	if (!bluebox && bb_runs) {
+		AboutRow boot;
 		bluebox_starting(&boot, bb_mac);
 		/* after the desktop, with the other Macs */
 		memmove(&rows[2], &rows[1], (n - 1) * sizeof rows[0]);
 		rows[1] = boot;
 		n++;
 	}
-	int y = about_rows_draw(&s, rows, n, total, 100, ABOUT_W, ABOUT_H - 8);
+	return n;
+}
+
+/* The lines that can change, as they read now. Returns how many. */
+static int about_lines(AboutLine *out)
+{
+	int n = 0;
+	AboutLine *l = &out[n++];
+	memset(out, 0, ABOUT_LINES * sizeof out[0]);
+	l->kind = ABOUT_AVAIL, l->y = 72;
+	snprintf(l->text, sizeof l->text, "Available: %ld K", meminfo_kb("MemAvailable"));
+	AboutRow rows[MAX_CLIENTS + 2];
+	int nrows = about_rows(rows), y = 100;
+	for (int i = 0; i < nrows && n < ABOUT_LINES && y < ABOUT_ROWS_BOTTOM; i++) {
+		l = &out[n++];
+		l->kind = ABOUT_ROW, l->y = y;
+		l->row = rows[i];
+		y = l->next = about_row_next(&rows[i], y, ABOUT_ROWS_BOTTOM);
+	}
 	/* polling cost of Mac windows, the main CPU cost of the desktop */
-	for (int i = 0; i < wm_nwins; i++) {
+	for (int i = 0; i < wm_nwins && n < ABOUT_LINES; i++) {
 		Win *w = wm_wins[i];
 		if (!(w->flags & DESK_WF_POLL) || !w->polls || y >= ABOUT_H - 4)
 			continue;
-		snprintf(line, sizeof line, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
-		gfx_text(&s, 12, y + 4, line, C_GRAY5, 0);
+		l = &out[n++];
+		l->kind = ABOUT_POLL, l->y = y + 4;
+		snprintf(l->text, sizeof l->text, "%s window: %u polls, %u us avg", w->title, w->polls, w->poll_us / w->polls);
 		y += 14;
 	}
-	wm_damage(about_win, rect_make(0, 0, ABOUT_W, ABOUT_H));
+	for (int i = 0; i < n; i++) {
+		char row[160] = "";
+		if (out[i].kind == ABOUT_ROW)
+			about_row_key(&out[i].row, row, sizeof row);
+		snprintf(out[i].key, sizeof out[i].key, "%d %d %d %s%s", out[i].kind, out[i].y, out[i].next,
+		         row, out[i].kind == ABOUT_ROW ? "" : out[i].text);
+	}
+	return n;
+}
+
+static void about_draw(void)
+{
+	Surface s;
+	surface_init(&s, about_win->buf, ABOUT_W, ABOUT_H, ABOUT_W);
+	AboutLine now[ABOUT_LINES];
+	int full = about_nlines < 0;
+	if (full) {
+		gfx_fill(&s, rect_make(0, 0, ABOUT_W, ABOUT_H), C_WHITE);
+		struct utsname u;
+		uname(&u);
+		char cpu[48], line[96];
+		cpu_name(cpu, sizeof cpu);
+		about_total = meminfo_kb("MemTotal");
+		about_emblem(&s, 12, 10);
+		gfx_text(&s, 90, 21, "Copland OS", C_BLACK, 1);
+		gfx_text(&s, ABOUT_W - 12 - gfx_text_width(COPLAND_CREDIT, 0), 21, COPLAND_CREDIT, C_BLACK, 0);
+		snprintf(line, sizeof line, "Linux %.32s, %.40s", u.release, cpu);
+		gfx_text(&s, 90, 37, line, C_BLACK, 0);
+		snprintf(line, sizeof line, "Built-in Memory: %ld K", about_total);
+		gfx_text(&s, 90, 56, line, C_BLACK, 0);
+		gfx_hline(&s, 8, ABOUT_W - 8, 84, C_GRAY3);
+	}
+	int n = about_lines(now);
+	/* Lines that moved, came or went, or a row whose note came or went:
+	 * draw everything below the rule. */
+	int moved = !full && n != about_nlines;
+	for (int i = 1; i < n && !moved; i++)
+		moved = now[i].kind != about_line[i].kind || now[i].y != about_line[i].y ||
+			now[i].next != about_line[i].next;
+	if (moved) gfx_fill(&s, (Rect){ 0, 86, ABOUT_W, ABOUT_H }, C_WHITE);
+	Rect dirty = { 0, 0, 0, 0 };
+	int any = 0;
+	for (int i = 0; i < n; i++) {
+		if (!full && !moved && !strcmp(now[i].key, about_line[i].key)) continue;
+		about_line_draw(&s, &now[i]);
+		Rect r = about_line_rect(&now[i]);
+		dirty = any ? rect_union(dirty, r) : r;
+		any = 1;
+	}
+	memcpy(about_line, now, n * sizeof now[0]);
+	about_nlines = n;
+	if (full) wm_damage(about_win, rect_make(0, 0, ABOUT_W, ABOUT_H));
+	else if (moved) wm_damage(about_win, (Rect){ 0, about_line_rect(&now[0]).y0, ABOUT_W, ABOUT_H });
+	else if (any) wm_damage(about_win, dirty);
+}
+
+/* When About is next due, from NOW. Nothing while the screen is off: the
+ * first refresh after it comes back on is due at once. */
+static int about_timeout(uint32_t now, int timeout)
+{
+	if (!about_win || wm_energy_level() == 2) return timeout;
+	/* brought to the front by a click while due in 6 s: refresh now */
+	if (wm_front() == about_win && (int)(about_next - now) > ABOUT_FRONT_MS)
+		about_next = now;
+	int t = (int)(about_next - now);
+	if (t < 0) t = 0;
+	return timeout < 0 || t < timeout ? t : timeout;
+}
+
+static void about_tick(uint32_t now)
+{
+	if (!about_win || wm_energy_level() == 2 || (int)(now - about_next) < 0) return;
+	about_draw();
+	about_next = now + (wm_front() == about_win ? ABOUT_FRONT_MS : ABOUT_BACK_MS);
 }
 
 static void about_open(void)
 {
 	if (about_win) {
 		wm_select(about_win);
+		about_next = now_ms();	/* in front now: the figures of now */
 		return;
 	}
 	uint8_t *buf = calloc(ABOUT_W, ABOUT_H);
@@ -3524,8 +3641,9 @@ static void about_open(void)
 		free(buf);
 		return;
 	}
+	about_nlines = -1;
 	about_draw();
-	about_next = now_ms() + 2000;
+	about_next = now_ms() + ABOUT_FRONT_MS;
 }
 
 /* The Macs among the windows: raw-input windows are macbox's (one per Mac).
@@ -3632,6 +3750,7 @@ static int set_clock(time_t when)
 {
 	struct timeval tv = {when, 0};
 	if (settimeofday(&tv, NULL)) return -1;
+	wm_clock_set();	/* the menu bar's next minute moved */
 	int fd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
 	if (fd < 0) fd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
 	if (fd >= 0) {
@@ -3869,6 +3988,9 @@ void plat_energy(int level)
 /* Apply what the server owns, then tell every client to repaint. */
 static void prefs_changed(unsigned groups)
 {
+	/* About: its colours may have changed; draw it whole now */
+	about_nlines = -1;
+	about_next = now_ms();
 	if (groups & DESK_PREFS_KEYBOARD) {
 		int delay = prefs_delay_ms[desk_prefs.v[P_REPEAT_DELAY]];
 		unsigned rep[2] = {delay ? delay : 250, prefs_repeat_ms[desk_prefs.v[P_REPEAT_RATE]]};
@@ -3887,6 +4009,8 @@ static void prefs_changed(unsigned groups)
 		if (tz) setenv("TZ", tz, 1);
 		else unsetenv("TZ");
 		tzset();
+		/* wm_prefs_changed read the clock under the old zone: again */
+		wm_clock_set();
 	}
 	struct desk_prefs p = desk_prefs;
 	p.changed = groups;
@@ -4070,6 +4194,16 @@ static void preload_tick(uint32_t now)
 	if (pid > 0) preload.child = pid;
 }
 
+/* preload_tick's next turn, which the loop used to reach through the
+ * menu-bar clock's wakeup each second. */
+static int preload_timeout(uint32_t now, int timeout)
+{
+	if (preload.child || preload.next >= preload.count || users.page) return timeout;
+	int t = (int)(preload.idle - now);
+	if (t < 0) t = 0;
+	return timeout < 0 || t < timeout ? t : timeout;
+}
+
 static void dump_stats(void)
 {
 	LOG("stats: %d windows, pointer %d,%d, rss %ld K", wm_nwins, wm_ptr_x, wm_ptr_y, rss_kb(getpid()));
@@ -4130,11 +4264,56 @@ static void shutdown_screen(void)
 	plat_present(full);
 }
 
+/* The handler sets a flag and writes a byte here, so a signal that comes
+ * while desk is busy outside poll() still ends the next poll at once. The
+ * loop can sleep up to a minute on a quiet desktop, so without this a
+ * child's exit or a SIGTERM could wait that long. */
+static int signal_pipe[2] = { -1, -1 };
+
 static void on_signal(int sig)
 {
+	int saved = errno;
 	if (sig == SIGUSR1) dump_flag = 1;
 	else if (sig == SIGCHLD) child_flag = 1;
 	else quit_flag = 1;
+	if (signal_pipe[1] >= 0) (void)!write(signal_pipe[1], "", 1);
+	errno = saved;
+}
+
+static void signal_pipe_drain(void)
+{
+	char buf[64];
+	while (read(signal_pipe[0], buf, sizeof buf) > 0)
+		;
+}
+
+/* A timer on the wall clock that the kernel cancels when the clock is set
+ * (Date & Time, set-clock's NTP step at boot, anything calling
+ * settimeofday): the menu-bar clock then reads the time again at once,
+ * instead of at the minute it worked out from the old time. */
+#ifndef TFD_TIMER_CANCEL_ON_SET
+#define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+#endif
+static int clock_step_fd = -1;
+
+static void clock_step_arm(void)
+{
+	struct timespec wall;
+	if (clock_step_fd < 0 || clock_gettime(CLOCK_REALTIME, &wall)) return;
+	struct itimerspec its = { .it_value = { wall.tv_sec + 365L * 86400, 0 } };
+	if (timerfd_settime(clock_step_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, NULL)) {
+		close(clock_step_fd);
+		clock_step_fd = -1;
+	}
+}
+
+static void clock_step_service(void)
+{
+	uint64_t ticks;
+	if (read(clock_step_fd, &ticks, sizeof ticks) < 0 && errno == EAGAIN) return;
+	/* ECANCELED: the clock was set; a value: a year went by. Either way. */
+	wm_clock_set();
+	clock_step_arm();
 }
 
 int desk_server_main(int argc, char **argv)
@@ -4207,6 +4386,9 @@ int desk_server_main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
 	sigaction(SIGUSR1, &sa, NULL);
+	if (pipe2(signal_pipe, O_CLOEXEC | O_NONBLOCK)) signal_pipe[0] = signal_pipe[1] = -1;
+	clock_step_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+	clock_step_arm();
 	sigaction(SIGCHLD, &sa, NULL);
 	child_flag = 1; /* reap clients that exited during a desktop exec */
 	signal(SIGPIPE, SIG_IGN);
@@ -4291,7 +4473,7 @@ int desk_server_main(int argc, char **argv)
 		update_quiet_hint(0);
 		update_input_hint(0);
 		pin_trace_tick(0);
-		struct pollfd pf[2 + MAX_INPUTS + MAX_CLIENTS];
+		struct pollfd pf[4 + MAX_INPUTS + MAX_CLIENTS];
 		int slot_of[MAX_CLIENTS], n = 0;
 		pf[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
 		for (int i = 0; i < ninputs; i++)
@@ -4304,11 +4486,8 @@ int desk_server_main(int argc, char **argv)
 			}
 		uint32_t now = now_ms();
 		int timeout = sound_timeout(now, tcp_timeout(now, wm_timeout(now)));
-		if (about_win) {
-			int t = (int)(about_next - now);
-			if (t < 0) t = 0;
-			if (timeout < 0 || t < timeout) timeout = t;
-		}
+		timeout = about_timeout(now, timeout);
+		timeout = preload_timeout(now, timeout);
 		if (remote_starting && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		timeout = input_timeout(now, launch_boost_timeout(now, sound_priority_timeout(now, timeout)));
 		timeout = quiet_hint_timeout(&quiet_hint, now, quiet_hold_ms, timeout);
@@ -4316,7 +4495,13 @@ int desk_server_main(int argc, char **argv)
 		timeout = users_timeout(now, timeout);
 		if (pin_trace.pending && (timeout < 0 || timeout > 1000)) timeout = 1000;
 		pf[n] = remote_poll();
-		int r = poll(pf, n+1, timeout);
+		pf[n + 1] = (struct pollfd){ signal_pipe[0], POLLIN, 0 };
+		pf[n + 2] = (struct pollfd){ clock_step_fd, POLLIN, 0 };
+		/* a flag set since the last poll: don't sleep on it */
+		if (child_flag || quit_flag || dump_flag) timeout = 0;
+		int r = poll(pf, n + 3, timeout);
+		if (r > 0 && pf[n + 1].revents) signal_pipe_drain();
+		if (r > 0 && pf[n + 2].revents) clock_step_service();
 		/* Service physical events before reaping children, reading
 		 * /proc, encoding remote pixels or processing client redraws. */
 		uint32_t input_checked = now_ms();
@@ -4384,10 +4569,7 @@ int desk_server_main(int argc, char **argv)
 		preload_tick(now);
 		tcp_tick(now);
 		sound_tick(now);
-		if (about_win && (int)(now - about_next) >= 0) {
-			about_draw();
-			about_next = now + 2000;
-		}
+		about_tick(now);
 	}
 	for (int i = 0; i < wm_nwins; i++) {
 		Client *c = wm_wins[i]->cl;

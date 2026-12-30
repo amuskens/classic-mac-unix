@@ -87,6 +87,19 @@ int about_bluebox_mac(pid_t outer, about_read_fn rd, pid_t *mac);
 /* The gray line under a Mac's row ("" for other programs). */
 void about_mac_note(const AboutRow *r, char *out, size_t len);
 
+/* Everything a row shows (its name, its figure and the gray note; the
+ * bar follows the figure), so about_draw redraws a row when any of it
+ * changes: VmRSS, VmSwap, the RAM size or "Starting". */
+void about_row_key(const AboutRow *r, char *out, size_t len);
+
+/* The next row's baseline after a row at Y: Y + 16, or Y + 29 when it
+ * has a note and the note's baseline (Y + 13) stays above BOTTOM. */
+int about_row_next(const AboutRow *r, int y, int bottom);
+
+/* Draws one row at baseline Y, its note under it while that stays above
+ * BOTTOM; returns about_row_next. Does not clear behind it. */
+int about_row_draw(Surface *s, const AboutRow *r, long total_kb, int y, int w, int bottom);
+
 /* Draws the rows from Y (the first baseline) down, in a window W wide,
  * while the baseline stays above BOTTOM; bars against TOTAL_KB (MemTotal).
  * Returns the next free baseline. */

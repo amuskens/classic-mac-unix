@@ -1,0 +1,417 @@
+Subject: [PATCH] m68k: Mac personality: give Line-A its own entry
+
+Line-A is the most frequent trap of a macbox: on the Quadra 610 about
+4,500 a second, each 16-18 us, so about 7 % of all CPU time.  Until now
+it entered at mactrap with the privilege violation, the illegal
+instruction and TRAP #n: eight scratch registers saved, the task's
+flags and vcpu pointer loaded through thread_info->task, the trace and
+virtual SR tests, then a format/vector dispatch with a taken branch to
+.Lmac_aline at the far end of the routine and another to the shared
+counter code.  About 17 instruction cache lines for one A-line.
+
+Give vector 10 its own entry, mac_aline, after mactrap and before
+ret_from_fork.  It gives the same results as mactrap's Line-A case
+(and as mac_fast() in macos.c, the portable C reference, unchanged):
+the same format $0 frame (virtual SR system byte | real CCR, the PC of
+the A-line, $0028) at A7-8, PC = vbr[10], the virtual SR unchanged,
+n_aline + 1 and n_ipl0 + 1 at virtual IPL 0 with M68K_MACOS_F_STATS,
+and the same cases left to the C path: real trace, virtual user mode
+or trace, an unmasked pending level, vbr[10] zero or odd, and any fault
+before the commit.  A Line-A in supervisor mode still goes to trap.
+
+The common case is one straight run of code from a 16-byte boundary:
+five scratch registers, no dispatch, no taken branch, about 11 lines.
+The vcpu pointer and the flags come from two new thread_info fields in
+the line that also holds the TIF flags, which the return reads anyway:
+macos_avcpu is the vcpu block when both M68K_MACOS_F_FASTASM and
+M68K_MACOS_F_ALINE are set, else 0, so one test replaces three.
+macos_publish() writes them from thread.macos_vcpu/macos_flags at each
+of the four places that change those (ENABLE, DISABLE, exec in
+flush_thread(), and a CLONE_VM thread or kernel thread in
+copy_thread()); a forked child gets the parent's copy with the rest of
+thread_info, as it gets the parent's thread fields.
+
+The exception table follows mactrap's rules: each MOVES store has an
+entry for itself and one for the instruction after it (68040
+write-back), MF_SYNC puts a NOP after each store on a kernel with
+68020/030 support (patch 0235), faults before the commit go to the C
+path with the registers restored, faults on the counters after the
+commit skip the counters.  tools/speed/check-mactrap-extable.py now
+checks [mactrap, ret_from_fork), the same range as the MacBoxSamples
+"mactrap" bucket (via.c), which therefore counts both entries.
+
+Costs: two words more per thread_info, kept only with
+CONFIG_M68K_MACOS_PERSONALITY; a second copy of the vcpu pointer and
+flags that every writer must keep in step (macos_publish()); and a
+second assembly routine that must stay equivalent to mac_fast() for
+Line-A.  Estimated gain on a 68040, not measured: 50-110 cycles per
+A-line, about 1-2 % of CPU.
+
+---
+--- a/arch/m68k/include/asm/processor.h
++++ b/arch/m68k/include/asm/processor.h
+@@ -175,6 +175,8 @@
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		     unsigned long arg4, unsigned long arg5);
++struct task_struct;
++void macos_publish(struct task_struct *p);
+ #define M68K_MACOS_CTL(op, a3, a4, a5)	m68k_macos_prctl(op, a3, a4, a5)
+ struct ksignal;
+ struct pt_regs;
+--- a/arch/m68k/include/asm/thread_info.h
++++ b/arch/m68k/include/asm/thread_info.h
+@@ -27,6 +27,16 @@
+ struct thread_info {
+ 	struct task_struct	*task;		/* main task structure */
+ 	unsigned long		flags;
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++	/*
++	 * Copies of thread.macos_vcpu/macos_flags for mac_aline (entry.S),
++	 * in the same 16-byte cache line as flags: macos_avcpu is the vcpu
++	 * block if both M68K_MACOS_F_FASTASM and M68K_MACOS_F_ALINE are set,
++	 * else 0.  Written only by macos_publish() (macos.c).
++	 */
++	unsigned long		macos_avcpu;
++	unsigned long		macos_aflags;
++#endif
+ 	int			preempt_count;	/* 0 => preemptable, <0 => BUG */
+ 	__u32			cpu;		/* should always be 0 on m68k */
+ 	unsigned long		tp_value;	/* thread pointer */
+--- a/arch/m68k/kernel/asm-offsets.c
++++ b/arch/m68k/kernel/asm-offsets.c
+@@ -70,6 +70,10 @@
+ 	/* offsets into the thread_info struct */
+ 	DEFINE(TINFO_PREEMPT, offsetof(struct thread_info, preempt_count));
+ 	DEFINE(TINFO_FLAGS, offsetof(struct thread_info, flags));
++#ifdef CONFIG_M68K_MACOS_PERSONALITY
++	DEFINE(TINFO_MACOS_AVCPU, offsetof(struct thread_info, macos_avcpu));
++	DEFINE(TINFO_MACOS_AFLAGS, offsetof(struct thread_info, macos_aflags));
++#endif
+ 
+ 	/* offsets into the pt_regs */
+ 	DEFINE(PT_OFF_D0, offsetof(struct pt_regs, d0));
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -125,12 +125,14 @@
+ 	jra	ret_from_exception
+ 
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+-	| Privilege violation and Line-A.  Like trap, but also saves the
+-	| switch_stack (d6-d7/a3-a6), because emulating MOVE <ea>,SR and
+-	| friends needs the complete user register file.  mac_trap_c may
+-	| modify any of it; RESTORE_SWITCH_STACK reloads the result.
++	| Privilege violation, illegal instruction and TRAP #n; Line-A
++	| enters at mac_aline below and shares the C path.  Like trap, but
++	| also saves the switch_stack (d6-d7/a3-a6), because emulating
++	| MOVE <ea>,SR and friends needs the complete user register file.
++	| mac_trap_c may modify any of it; RESTORE_SWITCH_STACK reloads the
++	| result.
+ 	|
+-	| Assembly fast path (M68K_MACOS_F_FASTASM): Line-A, and MOVE SR,-(SP),
++	| Assembly fast path (M68K_MACOS_F_FASTASM): MOVE SR,-(SP),
+ 	| MOVE (SP)+,SR, ORI/ANDI #imm,SR and MOVE #imm,SR, taken in virtual
+ 	| supervisor mode with no virtual interrupt to deliver, are handled
+ 	| here with eight scratch registers and no C call.  Same semantics as
+@@ -189,9 +191,7 @@
+ 	andil	#0xe0000000,%d0		| trace; else C path
+ 	cmpil	#0x20000000,%d0
+ 	jne	.Lmac_c_restore
+-	movew	%sp@(MF_FV),%d0
+-	cmpiw	#VEC_LINE10*4,%d0	| format $0, Line-A
+-	jeq	.Lmac_aline
++	movew	%sp@(MF_FV),%d0		| (Line-A enters at mac_aline)
+ 	cmpiw	#VEC_ILLEGAL*4,%d0	| format $0, illegal instruction
+ 	jeq	.Lmac_emulop
+ 	cmpiw	#VEC_PRIV*4,%d0		| format $0, privilege violation
+@@ -391,41 +391,6 @@
+ 	jne	.Lmac_c_restore
+ 	movel	#MACOS_CACR_VALUE,%sp@(4) | saved d1
+ 	jra	.Lmac_next
+-
+-.Lmac_aline:
+-	btst	#MACOS_F_ALINE_BIT,%d1
+-	jeq	.Lmac_c_restore
+-	tstb	%d2			| only the low byte holds IRQ levels
+-	jeq	1f
+-	bfextu	%d2{#5:#3},%d3		| bits 26..24 = virtual IPL
+-	addql	#1,%d3
+-	moveb	%d2,%d4
+-	lsrb	%d3,%d4			| higher levels: C delivers the IRQ
+-	jne	.Lmac_c_restore
+-1:
+-.Lmf6:	movesl	%a1@(MACOS_VCPU_VBR),%a0
+-.Lmf7:	movesl	%a0@(VEC_LINE10*4),%d0	| handler = vbr[10]
+-	tstl	%d0
+-	jeq	.Lmac_c_restore
+-	btst	#0,%d0
+-	jne	.Lmac_c_restore
+-	| The hardware frame already has the guest layout and a verified
+-	| format/vector of $0028. Merge the virtual SR into the upper
+-	| byte. Keep the original IPL in d2 for the post-commit counter.
+-	movel	%sp@(MF_SR),%d3		| hardware SR : PC high
+-	andil	#0x001fffff,%d3		| CCR : PC high
+-	andil	#0xf7000000,%d2		| virtual system bits
+-	orl	%d2,%d3
+-	movel	%sp@(MF_PC+2),%d4	| PC low : format and vector
+-	movel	%usp,%a0
+-.Lmf8:	movesl	%d4,%a0@-
+-.Lmf8n:	MF_SYNC
+-.Lmf10:	movesl	%d3,%a0@-		| also the writeback fixup for .Lmf8
+-.Lmf10n: MF_SYNC
+-	movel	%a0,%usp		| commit; the virtual SR is unchanged
+-	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
+-	moveq	#MACOS_VCPU_N_ALINE,%d0
+-	jra	.Lmac_count
+ 
+ 	| Emulator trap (M68K_MACOS_F_EMULOP): an illegal instruction $71xx
+ 	| in the guest range is a call into the process's own emulator:
+@@ -504,12 +469,6 @@
+ 	.long	.Lmf18,.Lmac_c_restore
+ 	.long	.Lmf19,.Lmac_c_restore
+ 	.long	.Lmf20,.Lmac_c_restore
+-	.long	.Lmf6,.Lmac_c_restore
+-	.long	.Lmf7,.Lmac_c_restore
+-	.long	.Lmf8,.Lmac_c_restore
+-	.long	.Lmf8n,.Lmac_c_restore	| the same address as .Lmf10
+-	.long	.Lmf10,.Lmac_c_restore	| without MF_SYNC
+-	.long	.Lmf10n,.Lmac_c_restore
+ 	.long	.Lmf15,.Lmac_c_restore
+ 	.long	.Lmf16,.Lmac_c_restore
+ 	.long	.Lmf17,.Lmac_c_restore
+@@ -534,7 +493,126 @@
+ 	addql	#4,%sp
+ 	RESTORE_SWITCH_STACK
+ 	addql	#4,%sp
++	jra	ret_from_exception
++
++	| Line-A (vector 10 only).  The same results as mac_fast() for
++	| VEC_LINE10, as mactrap's Line-A case had: push a format $0 frame
++	| (virtual SR system byte | real CCR, the A-line PC, $0028) on the
++	| guest stack and continue at vbr[10]; count n_aline and n_ipl0
++	| with M68K_MACOS_F_STATS.  Everything else goes to the C path
++	| (.Lmac_c) with the task state untouched.
++	|
++	| Kept apart from mactrap so that the common case is one straight
++	| run of code from a cache-line boundary (no format/vector dispatch,
++	| no taken branch), with five scratch registers instead of eight
++	| (fewer kernel stack lines to write and read back), and the vcpu
++	| pointer and flags read from thread_info's first line (see
++	| macos_publish()) instead of a dependent load of task->thread.
++	| A 68020-060 Line-A frame is always format $0, vector offset $28,
++	| so the hardware frame's last longword is copied as it is.
++	|
++	| Exception table: as for mactrap.  Every MOVES store has a second
++	| entry for the instruction after it (68040 write-back), and
++	| MF_SYNC waits for the store on a kernel with 020/030 support.
++	|
++#define MA_SR	20			/* exception frame after the moveml */
++#define MA_PC	22
++	| The rare cases, out of line and before the entry, so that the
++	| branches to them from the straight run are short ones.
++.Lma_pending:				| d2.b != 0: a level above the mask?
++	bfextu	%d2{#5:#3},%d0		| bits 26..24 = virtual IPL
++	addql	#1,%d0
++	moveb	%d2,%d1
++	lsrb	%d0,%d1			| drop bit 0 and the masked levels
++	jne	.Lma_c_restore		| C delivers the interrupt
++	jra	.Lma_nopend
++.Lma_odd:
++	btst	#5,%sp@			| Line-A in supervisor mode (a kernel
++	jne	trap			| bug): trap_c, as without us
++	jra	.Lmac_c			| traced: the C path, nothing saved yet
++.Lma_c_restore:
++	moveml	%sp@+,%d0-%d2/%a0-%a1
++	jra	.Lmac_c
++
++	.balign	16
++ENTRY(mac_aline)
++	tstb	%sp@			| SR system byte 0: user mode, no real
++	jne	.Lma_odd		| trace (M and IPL are 0 in user mode)
++	moveml	%d0-%d2/%a0-%a1,%sp@-
++	movel	%sp,%d0
++	andw	#-THREAD_SIZE,%d0
++	movel	%d0,%a0			| thread_info
++	movel	%a0@(TINFO_MACOS_AVCPU),%d1	| vcpu if F_FASTASM and F_ALINE
++	jeq	.Lma_c_restore
++	moveal	%d1,%a1
++.Lma1:	movesl	%a1@,%d2		| d2 = virtual SR : pending levels
++.Lma2:	movesl	%a1@(MACOS_VCPU_VBR),%a0	| same line; read before the tests
++	movel	%d2,%d0			| virtual supervisor mode, no virtual
++	andil	#0xe0000000,%d0		| trace; else C path
++	cmpil	#0x20000000,%d0
++	jne	.Lma_c_restore
++	tstb	%d2			| any pending level: out of line
++	jne	.Lma_pending
++.Lma_nopend:
++.Lma3:	movesl	%a0@(VEC_LINE10*4),%d0	| handler = vbr[10]
++	movel	%usp,%a0
++	movel	%sp@(MA_PC+2),%d1	| PC low : format $0, vector offset $28
++	tstl	%d0
++	jeq	.Lma_c_restore
++	btst	#0,%d0
++	jne	.Lma_c_restore
++.Lma4:	movesl	%d1,%a0@-
++.Lma4n:	MF_SYNC
++	movel	%sp@(MA_SR),%d1		| 0 : CCR : PC high (system byte is 0)
++	andil	#0xf7000000,%d2		| virtual system byte; IPL kept for n_ipl0
++	orl	%d2,%d1
++.Lma5:	movesl	%d1,%a0@-
++.Lma5n:	MF_SYNC
++	movel	%a0,%usp		| commit; the virtual SR is unchanged
++	movel	%d0,%sp@(MA_PC)		| (S already set, no trace)
++	movel	%sp,%d0
++	andw	#-THREAD_SIZE,%d0
++	movel	%d0,%a0			| thread_info again, for .Lma_ret
++	btst	#MACOS_F_STATS_BIT,%a0@(TINFO_MACOS_AFLAGS+3)
++	jeq	.Lma_ret
++.Lma6:	movesl	%a1@(MACOS_VCPU_N_ALINE),%d1
++	addql	#1,%d1
++.Lma7:	movesl	%d1,%a1@(MACOS_VCPU_N_ALINE)
++.Lma7n:	MF_SYNC
++	andil	#0x07000000,%d2		| trapped at virtual IPL 0
++	jne	.Lma_ret
++.Lma8:	movesl	%a1@(MACOS_VCPU_N_IPL0),%d1
++	addql	#1,%d1
++.Lma9:	movesl	%d1,%a1@(MACOS_VCPU_N_IPL0)
++.Lma9n:	MF_SYNC
++.Lma_ret:				| a0 = thread_info
++	tstb	%a0@(TINFO_FLAGS+3)	| work before user mode?  As in
++	jne	.Lma_work		| ret_from_exception.
++	moveml	%sp@+,%d0-%d2/%a0-%a1
++	rte
++
++.Lma_work:
++	moveml	%sp@+,%d0-%d2/%a0-%a1
++	SAVE_ALL_INT
++	GET_CURRENT(%d0)
+ 	jra	ret_from_exception
++
++	.section __ex_table,"a"
++	.align	4
++	.long	.Lma1,.Lma_c_restore
++	.long	.Lma2,.Lma_c_restore
++	.long	.Lma3,.Lma_c_restore
++	.long	.Lma4,.Lma_c_restore
++	.long	.Lma4n,.Lma_c_restore	| .Lma4 write-back, or its MF_SYNC
++	.long	.Lma5,.Lma_c_restore
++	.long	.Lma5n,.Lma_c_restore
++	.long	.Lma6,.Lma_ret		| counters: after the commit, skip them
++	.long	.Lma7,.Lma_ret
++	.long	.Lma7n,.Lma_ret
++	.long	.Lma8,.Lma_ret
++	.long	.Lma9,.Lma_ret
++	.long	.Lma9n,.Lma_ret
++	.previous
+ #endif
+ 
+ 	| After a fork we jump here directly from resume,
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -47,6 +47,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
++#include <linux/sched/task_stack.h>
+ #include <linux/uaccess.h>
+ #include <linux/capability.h>
+ #include <linux/signal.h>
+@@ -579,7 +580,10 @@
+ 	return insn >= t->macos_trap_lo && insn < t->macos_trap_hi;
+ }
+ 
+-/* Entered from mactrap (entry.S): privilege violation, Line-A, TRAP #1..#15. */
++/*
++ * Entered from mactrap (entry.S): privilege violation, TRAP #1..#15; and
++ * from mac_aline: Line-A.
++ */
+ asmlinkage void mac_trap_c(struct frame *fp)
+ {
+ 	struct pt_regs *regs = &fp->ptregs;
+@@ -1121,6 +1125,21 @@
+ 	return 0;
+ }
+ 
++/*
++ * Copy thread.macos_vcpu/macos_flags into thread_info, where mac_aline
++ * (entry.S) finds them in the line it reads for the TIF flags anyway.
++ * Call after every change of either field.
++ */
++void macos_publish(struct task_struct *p)
++{
++	struct thread_info *ti = task_thread_info(p);
++	unsigned long f = p->thread.macos_flags;
++	const unsigned long fast = M68K_MACOS_F_FASTASM | M68K_MACOS_F_ALINE;
++
++	ti->macos_aflags = f;
++	ti->macos_avcpu = (f & fast) == fast ? p->thread.macos_vcpu : 0;
++}
++
+ int m68k_macos_prctl(unsigned long op, unsigned long arg3,
+ 		     unsigned long arg4, unsigned long arg5)
+ {
+@@ -1149,6 +1168,7 @@
+ 			return -EFAULT;
+ 		t->macos_vcpu = arg3;
+ 		t->macos_flags = arg4;
++		macos_publish(current);
+ 		return 0;
+ 	case PR_M68K_MACOS_DISABLE:
+ 		if (arg3 || arg4 || arg5)
+@@ -1158,6 +1178,7 @@
+ 		t->macos_trap_lo = 0;
+ 		t->macos_trap_hi = 0;
+ 		t->macos_virq.block = 0;
++		macos_publish(current);
+ 		m68k_macos_tick_release(current);
+ 		return 0;
+ 	case PR_M68K_MACOS_TRAPS:
+--- a/arch/m68k/kernel/process.c
++++ b/arch/m68k/kernel/process.c
+@@ -98,6 +98,7 @@
+ 	/* exec: the new image has not asked for the Mac personality */
+ 	current->thread.macos_vcpu = 0;
+ 	current->thread.macos_flags = 0;
++	macos_publish(current);
+ #ifdef CONFIG_PROC_FS
+ 	memset(&current->thread.macos_profile, 0, sizeof(current->thread.macos_profile));
+ #endif
+@@ -187,6 +188,7 @@
+ 		p->thread.macos_trap_lo = 0;
+ 		p->thread.macos_trap_hi = 0;
+ 		p->thread.macos_virq.block = 0;
++		macos_publish(p);	/* the copied thread_info had the parent's */
+ 	}
+ 	/* the tick is the registering thread's alone */
+ 	p->thread.macos_virq.tick_interval = 0;
+--- a/arch/m68k/kernel/vectors.c
++++ b/arch/m68k/kernel/vectors.c
+@@ -40,6 +40,7 @@
+ #endif
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ asmlinkage void mactrap(void);
++asmlinkage void mac_aline(void);
+ #endif
+ 
+ e_vector vectors[256];
+@@ -94,7 +95,7 @@
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ 	/* see arch/m68k/kernel/macos.c */
+ 	vectors[VEC_PRIV] = mactrap;
+-	vectors[VEC_LINE10] = mactrap;
++	vectors[VEC_LINE10] = mac_aline;	/* entry.S: Line-A only */
+ 	/* M68K_MACOS_F_EMULOP; trap_c() as before for everything else */
+ 	if (vectors[VEC_ILLEGAL] == trap)
+ 		vectors[VEC_ILLEGAL] = mactrap;
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -801,7 +801,8 @@
+ }
+ 
+ /* Sample once per VIA tick. Never copy a PC or touch user memory.
+- * ret_from_fork follows mactrap in entry.S. In fpsp040/Makefile the
++ * ret_from_fork follows mactrap and mac_aline in entry.S, so the
++ * mactrap bucket counts both. In fpsp040/Makefile the
+  * first routine is bindec and the last object is skeleton.o.
+  */
+ static inline void via_macbox_sample(void)

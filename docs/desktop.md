@@ -1654,7 +1654,10 @@ these menus in a disposable QEMU overlay.
 * desktop pattern, overlapping windows with striped title bars, a close box,
   drop shadows, click-to-front, outline dragging;
 * About This Computer: kernel, CPU, memory, and one bar per program with its
-  resident size (like About This Macintosh), refreshed every 2 s. The
+  resident size (like About This Macintosh), refreshed every 2 s while it
+  is in front and every 6 s behind another window, redrawing only the
+  lines whose figures changed (none while the screen is off; for a Mac
+  that includes its RAM size, what is swapped out and "Starting"). The
   Bluebox and the app Macs come right after the Desktop, so the bottom of
   the window cuts off other programs first (four Macs fit), with a gray
   line under each: its Mac OS RAM size

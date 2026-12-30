@@ -162,28 +162,52 @@ void about_mac_note(const AboutRow *r, char *out, size_t len)
 		 r->mac == ABOUT_BLUEBOX ? "Mac OS" : "App Mac", ram, swap);
 }
 
-int about_rows_draw(Surface *s, const AboutRow *rows, int n, long total_kb, int y, int w, int bottom)
+/* The figure right of a row's name: its K, or why there is none. */
+static void about_row_amount(const AboutRow *r, char *out, size_t len)
+{
+	if (r->kb >= 0)
+		snprintf(out, len, "%ld K", r->kb);
+	else
+		snprintf(out, len, "%s", r->starting ? "starting" : "?");
+}
+
+void about_row_key(const AboutRow *r, char *out, size_t len)
+{
+	char amount[24], note[96];
+	about_row_amount(r, amount, sizeof amount);
+	about_mac_note(r, note, sizeof note);
+	snprintf(out, len, "%s|%s|%s", r->name, amount, note);
+}
+
+int about_row_next(const AboutRow *r, int y, int bottom)
+{
+	char note[96];
+	about_mac_note(r, note, sizeof note);
+	return *note && y + 13 < bottom ? y + 29 : y + 16;
+}
+
+int about_row_draw(Surface *s, const AboutRow *r, long total_kb, int y, int w, int bottom)
 {
 	char line[96];
-	for (int i = 0; i < n && y < bottom; i++, y += 16) {
-		const AboutRow *r = &rows[i];
-		gfx_text(s, 12, y, r->name, C_BLACK, 0);
-		if (r->kb >= 0)
-			snprintf(line, sizeof line, "%ld K", r->kb);
-		else
-			snprintf(line, sizeof line, "%s", r->starting ? "starting" : "?");
-		gfx_text(s, 150 - gfx_text_width(line, 0), y, line, r->kb >= 0 ? C_BLACK : C_GRAY5, 0);
-		Rect bar = { 162, y - 9, w - 12, y + 1 };
-		gfx_frame(s, bar, C_BLACK);
-		int fill = total_kb > 0 && r->kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * r->kb / total_kb) : 0;
-		if (fill > bar.x1 - bar.x0 - 2) fill = bar.x1 - bar.x0 - 2;
-		if (fill < 1 && r->kb > 0) fill = 1;
-		gfx_fill(s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
-		about_mac_note(r, line, sizeof line);
-		if (*line && y + 13 < bottom) {
-			y += 13;
-			gfx_text(s, 24, y, line, C_GRAY5, 0);
-		}
-	}
+	gfx_text(s, 12, y, r->name, C_BLACK, 0);
+	about_row_amount(r, line, sizeof line);
+	gfx_text(s, 150 - gfx_text_width(line, 0), y, line, r->kb >= 0 ? C_BLACK : C_GRAY5, 0);
+	Rect bar = { 162, y - 9, w - 12, y + 1 };
+	gfx_frame(s, bar, C_BLACK);
+	int fill = total_kb > 0 && r->kb > 0 ? (int)((long long)(bar.x1 - bar.x0 - 2) * r->kb / total_kb) : 0;
+	if (fill > bar.x1 - bar.x0 - 2) fill = bar.x1 - bar.x0 - 2;
+	if (fill < 1 && r->kb > 0) fill = 1;
+	gfx_fill(s, (Rect){ bar.x0 + 1, bar.y0 + 1, bar.x0 + 1 + fill, bar.y1 - 1 }, C_BAR);
+	about_mac_note(r, line, sizeof line);
+	int next = about_row_next(r, y, bottom);
+	if (next > y + 16)
+		gfx_text(s, 24, y + 13, line, C_GRAY5, 0);
+	return next;
+}
+
+int about_rows_draw(Surface *s, const AboutRow *rows, int n, long total_kb, int y, int w, int bottom)
+{
+	for (int i = 0; i < n && y < bottom; i++)
+		y = about_row_draw(s, &rows[i], total_kb, y, w, bottom);
 	return y;
 }
