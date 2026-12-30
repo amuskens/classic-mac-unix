@@ -148,6 +148,28 @@ It then sets the virtual S bit, clears virtual T, and continues at
 CPU switches from USP to ISP. Before the first handler instruction, a pending
 virtual interrupt above the mask is taken, as on hardware. No signal is involved.
 
+The normal kernel does not count individual trap words or expose
+`/proc/m68k_aline_hist`. The historical diagnostic patch is archived as
+`tools/speed/diagnostics/0236-aline-hist-54213d3.patch`, outside the build
+series. It targets main `54213d3` and must be ported to the separate Line-A
+entry before use on newer kernels. Its measured findings are recorded in
+[quadra-speed.md](quadra-speed.md); they do not justify permanent counting
+overhead in the normal kernel.
+
+With that diagnostic patch, every A-line trap delivered this way, by the
+assembly fast path or by `mac_fast()`, is counted by trap word in a global
+array of 4096 counters (the word's low 12 bits, flag bits included), with or
+without `M68K_MACOS_F_STATS`. `cat /proc/m68k_aline_hist` (root) prints
+`AXXX count` for each nonzero entry; writing anything to it clears them.
+`tools/speed/aline-hist.py before.txt after.txt --seconds N` prints the
+traps made between two dumps, most frequent first, with rates. The cost is
+one more MOVES load (the trap word) and an `ADDQ` to kernel memory per trap;
+it is not yet measured on a real Mac, so a benchmark score from a kernel
+with the diagnostic is not comparable with one without it: use such a run for the
+trap mix only. Only traps the kernel delivers are counted, summed over all
+MacBox processes; a trap handed to macbox as SIGILL (a traced task, or
+`M68K_MACOS_F_ALINE` not set) is not.
+
 ### 2.5 Privilege violations
 
 If the virtual S bit is 0, the instruction is reflected to virtual vector 8

@@ -1,0 +1,177 @@
+Subject: [PATCH] m68k: Mac personality: count A-line traps by trap word in /proc/m68k_aline_hist
+
+On a Quadra 610 Speedometer's CPU test makes 4,000-5,000 A-line traps
+a second, and the MacBox thread spends about 8% of its time in
+mactrap's assembly and about 4% elsewhere in the kernel.  The vcpu
+counters say how many traps there are, not which: to decide which
+Toolbox and OS calls to keep out of the kernel we need the mix.
+
+Keep a global array of 4096 unsigned ints, m68k_aline_hist, indexed by
+the low 12 bits of the trap word (A000-AFFF; the OS trap flag bits are
+part of the index, so _NewPtr A11E and _NewPtrClear A31E are separate).
+Every A-line trap the personality delivers to a guest's vector 10 is
+counted once, by the path that delivers it:
+
+ - the assembly fast path (.Lmac_aline) reads the trap word with one
+   more MOVES load before the commit point, in D5, which that path did
+   not use.  A fault on it is like a fault on the other loads there:
+   the C path handles the trap.  After the commit it adds 1 to
+   m68k_aline_hist[D5], kernel memory, which cannot fault.
+ - mac_fast(), the C reference, does the same with get_user() after
+   its commit, and skips the count if the word cannot be read.
+
+The count does not depend on M68K_MACOS_F_STATS (macbox always sets it
+anyway).  Cost on the fast path, for every task with the personality:
+a MOVEA, a MOVES.W load of the word just executed (on a 68040 usually
+a data cache miss, since the word came through the instruction cache),
+an ANDI.W and an ADDQ.L to memory.  Estimated (not measured) at a few
+tens of clocks per trap, at 5,000 traps a second under 1% of a 25 MHz
+68040.  It is a diagnostic patch; drop it once the mix is known.  The
+array is 16 kB of BSS.
+
+/proc/m68k_aline_hist (0600, root): reading prints "AXXX count" for
+every nonzero entry; writing anything clears all of them.  There is no
+locking: m68k Macs are uniprocessors, the assembly increment is a
+single read-modify-write instruction, and the C increment can at worst
+lose a count to preemption between its load and its store.  On SMP the
+counts would be approximate.  tools/speed/aline-hist.py compares two
+dumps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/m68k/kernel/entry.S |  5 ++++
+ arch/m68k/kernel/macos.c | 65 ++++++++++++++++++++++++++++++++++++++++
+ arch/m68k/kernel/traps.h |  2 ++
+ 3 files changed, 72 insertions(+)
+
+diff --git a/arch/m68k/kernel/entry.S b/arch/m68k/kernel/entry.S
+index bd9a61f3d..a8927a594 100644
+--- a/arch/m68k/kernel/entry.S
++++ b/arch/m68k/kernel/entry.S
+@@ -409,6 +409,8 @@ ENTRY(mactrap)
+ 	jeq	.Lmac_c_restore
+ 	btst	#0,%d0
+ 	jne	.Lmac_c_restore
++	moveal	%sp@(MF_PC),%a0		| the trap word, for m68k_aline_hist
++.Lmf21:	movesw	%a0@,%d5		| (a load: precise, no MF_SYNC)
+ 	| The hardware frame already has the guest layout and a verified
+ 	| format/vector of $0028. Merge the virtual SR into the upper
+ 	| byte. Keep the original IPL in d2 for the post-commit counter.
+@@ -424,6 +426,8 @@ ENTRY(mactrap)
+ .Lmf10n: MF_SYNC
+ 	movel	%a0,%usp		| commit; the virtual SR is unchanged
+ 	movel	%d0,%sp@(MF_PC)		| (S already set, no trace)
++	andiw	#0x0fff,%d5		| m68k_aline_hist[word & $fff]++, kernel
++	addql	#1,%za0@(m68k_aline_hist,%d5:w:4) | memory: cannot fault
+ 	moveq	#MACOS_VCPU_N_ALINE,%d0
+ 	jra	.Lmac_count
+ 
+@@ -506,6 +510,7 @@ ENTRY(mactrap)
+ 	.long	.Lmf20,.Lmac_c_restore
+ 	.long	.Lmf6,.Lmac_c_restore
+ 	.long	.Lmf7,.Lmac_c_restore
++	.long	.Lmf21,.Lmac_c_restore
+ 	.long	.Lmf8,.Lmac_c_restore
+ 	.long	.Lmf8n,.Lmac_c_restore	| the same address as .Lmf10
+ 	.long	.Lmf10,.Lmac_c_restore	| without MF_SYNC
+diff --git a/arch/m68k/kernel/macos.c b/arch/m68k/kernel/macos.c
+index 72c5a22a7..6e7a9d455 100644
+--- a/arch/m68k/kernel/macos.c
++++ b/arch/m68k/kernel/macos.c
+@@ -83,6 +83,68 @@ void arch_proc_pid_thread_features(struct seq_file *m, struct task_struct *task)
+ }
+ #endif
+ 
++/*
++ * Every A-line trap the personality delivers to a guest's vector 10, by
++ * the low 12 bits of the trap word (A000-AFFF), from all tasks together.
++ * The assembly fast path (entry.S, .Lmac_aline) and mac_fast() below both
++ * count, with or without M68K_MACOS_F_STATS.  No locking: the m68k Macs
++ * are uniprocessors, the assembly increment is one ADDQ to memory, and
++ * the C one could at worst lose a count to preemption between its load
++ * and store; on SMP counts would be lost.  32 bits, wrapping.
++ * /proc/m68k_aline_hist (root only): reading prints "AXXX count" for
++ * each nonzero entry, writing anything clears them all.
++ */
++unsigned int m68k_aline_hist[4096];
++
++static void mac_aline_count(unsigned long pc)
++{
++	u16 word;
++
++	if (!get_user(word, (u16 __user *)pc))
++		m68k_aline_hist[word & 0xfff]++;
++}
++
++#ifdef CONFIG_PROC_FS
++static int aline_hist_show(struct seq_file *m, void *v)
++{
++	unsigned int i, n;
++
++	for (i = 0; i < ARRAY_SIZE(m68k_aline_hist); i++) {
++		n = READ_ONCE(m68k_aline_hist[i]);
++		if (n)
++			seq_printf(m, "A%03X %u\n", i, n);
++	}
++	return 0;
++}
++
++static int aline_hist_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, aline_hist_show, NULL);
++}
++
++static ssize_t aline_hist_write(struct file *file, const char __user *buf,
++				size_t count, loff_t *ppos)
++{
++	memset(m68k_aline_hist, 0, sizeof(m68k_aline_hist));
++	return count;
++}
++
++static const struct proc_ops aline_hist_proc_ops = {
++	.proc_open	= aline_hist_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_write	= aline_hist_write,
++	.proc_release	= single_release,
++};
++
++static int __init aline_hist_init(void)
++{
++	proc_create("m68k_aline_hist", 0600, NULL, &aline_hist_proc_ops);
++	return 0;
++}
++device_initcall(aline_hist_init);
++#endif
++
+ #define SR_T1	M68K_MACOS_SR_T1
+ #define SR_T0	M68K_MACOS_SR_T0
+ #define SR_S	M68K_MACOS_SR_S
+@@ -503,6 +565,7 @@ static noinline bool mac_fast(struct pt_regs *regs, int vector,
+ 	 * this hot path (it is a measurable share of a trap on a 68030).
+ 	 */
+ 	struct mctx c __attribute__((__uninitialized__));
++	unsigned long trap_pc = regs->pc;
+ 	u32 w;
+ 	int ret;
+ 
+@@ -558,6 +621,8 @@ static noinline bool mac_fast(struct pt_regs *regs, int vector,
+ 	if (c.flush)
+ 		flush_icache();		/* 040: CPUSHA BC; 020/030: CACR CI only
+ 					 * (the 030 data cache is write-through) */
++	if (vector == VEC_LINE10)
++		mac_aline_count(trap_pc);	/* as .Lmac_aline; no F_STATS */
+ 
+ 	if (flags & M68K_MACOS_F_STATS) {
+ 		mac_count(vector == VEC_LINE10 ? &vcpu->n_aline :
+diff --git a/arch/m68k/kernel/traps.h b/arch/m68k/kernel/traps.h
+index 57d3d080c..ac4ddda24 100644
+--- a/arch/m68k/kernel/traps.h
++++ b/arch/m68k/kernel/traps.h
+@@ -13,4 +13,6 @@ asmlinkage void trap_c(struct frame *fp);
+ #ifdef CONFIG_M68K_MACOS_PERSONALITY
+ asmlinkage void mac_trap_c(struct frame *fp);
+ asmlinkage int mac_syscall_c(struct pt_regs *regs);
++/* A-line traps by trap word & 0xfff (macos.c, entry.S): /proc/m68k_aline_hist */
++extern unsigned int m68k_aline_hist[4096];
+ #endif
