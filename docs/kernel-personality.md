@@ -148,6 +148,16 @@ It then sets the virtual S bit, clears virtual T, and continues at
 CPU switches from USP to ISP. Before the first handler instruction, a pending
 virtual interrupt above the mask is taken, as on hardware. No signal is involved.
 
+Diagnostic (patch 0236): every A-line trap delivered this way, by the
+assembly fast path or by `mac_fast()`, is counted by trap word in a global
+array of 4096 counters (the word's low 12 bits, flag bits included), with or
+without `M68K_MACOS_F_STATS`. `cat /proc/m68k_aline_hist` (root) prints
+`AXXX count` for each nonzero entry; writing anything to it clears them.
+`tools/speed/aline-hist.py before.txt after.txt --seconds N` prints the
+traps made between two dumps, most frequent first, with rates. The cost is
+one more MOVES load (the trap word) and an `ADDQ` to kernel memory per trap;
+it is not yet measured on a real Mac.
+
 ### 2.5 Privilege violations
 
 If the virtual S bit is 0, the instruction is reflected to virtual vector 8
