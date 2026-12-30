@@ -1,0 +1,407 @@
+Subject: [PATCH] hrtimer: run the low-resolution queues at the tick's own clock read
+
+With patch 0177, a periodic tick's hrtimer_run_queues() skips only when
+no hrtimer is due within three ticks of the coarse time, and otherwise
+reads the clock through ktime_get_update_offsets_now() although the same
+tick's update_wall_time() has read it a few microseconds before.  A
+thread that sleeps for 20 ms in poll() therefore makes three full runs,
+each with a VIA read, of which one does work.  On a Quadra 610 a timed
+wake costs about 1.19 ms, most of it the I-cache refill of an 18 KB
+path.  Counted in QEMU (q800, wakepath plugin, the same kernel with the
+switch below at 1 and 0), this patch takes 495 kernel instructions, 69
+I-cache line fills (cache model) and 6.2 VIA accesses off each such
+wake, about 2k of its 29k cycles by the wake-path model.  These are
+counts and a model, not a measurement on a Mac.
+
+__timekeeping_advance() now keeps its clock read in the timekeeper
+(tick_cycles, with the jiffy it was made in, tick_jiffies; copied to
+the real timekeeper by timekeeping_update_tick() and the full update).
+ktime_get_update_offsets_tick() turns it into the monotonic time under
+tk_core.seq, without reading the clock, and takes the offsets on a
+clock_was_set_seq change and the leap second adjustment exactly as
+ktime_get_update_offsets_now() does.  hrtimer_run_queues() takes that
+time as now.  It skips the tick when no clock was set, expires_next and
+softirq_expires_next are both later, and the first timer of no hard
+base has passed its soft expiry (hrtimer_lowres_soft_due(): expires_next
+holds hard expiries, and __hrtimer_run_queues() runs a timer once its
+soft expiry has passed).  Otherwise it runs the queues at it, without a
+second read.  The tick's read is less than one interval (about 1.1 ticks
+at most with ADJ_TICK) past the coarse time, so a tick with nothing due
+within 1.125 ticks of the coarse time is still decided by 0177's
+ktime_lowres_none_due(), and only the one or two ticks before an expiry
+pay for the conversion.
+
+Nothing runs early: the tick's read is never later than the current
+time, and the VIA clocksource never returns less than its last value
+(patch 0002), so every later read is at least the tick's.  A clock set,
+a clocksource change and resume move cycle_last to a newer read, and set
+tick_cycles to it too; the helper also refuses a read from another
+jiffy or one not within an interval of cycle_last (a NO_HZ CPU that
+does not keep time, a tick that found less than an interval to
+accumulate), and then the tick reads the clock as with 0177.  NTP
+changes nothing: timekeeping_adjust() keeps the time at the tick's read
+continuous when it changes mult.
+
+Trade-offs, all inside the hrtimer range contract:
+- A timer that comes due between the tick's clock read and its hrtimer
+  run (the rest of the timekeeping update and the process accounting,
+  tens of microseconds) runs a tick later, as if the tick had come that
+  much earlier.  A thread that re-arms right after its wake for a whole
+  number of ticks can sit in that window on every round; so can one
+  whose slack reaches back into it.
+- A timer whose slack is more than 1.125 ticks less the phase of the
+  tick's read in the interval (fixed at boot, anywhere in the tick) may
+  run a tick after its soft expiry, never after the first tick past its
+  hard expiry.  For poll() and select() the slack is 0.1% of the
+  timeout and at least 50 us: about one boot in 200 for a short poll,
+  one in 10 for a 1 s one, and then only when its soft-to-hard window
+  straddles that point.  0177 has the same for a slack of more than
+  about two ticks.
+
+hrtimer_lowres_tick_clock=0 on the command line, or 0 in
+/sys/module/kernel/parameters/hrtimer_lowres_tick_clock, goes back to
+0177's coarse-time skip with a clock read, so the two can be compared
+on one kernel without a reboot.  hrtimer_lowres_skip=0 still runs every
+tick in full.
+
+---
+diff --git a/include/linux/timekeeper_internal.h b/include/linux/timekeeper_internal.h
+--- a/include/linux/timekeeper_internal.h
++++ b/include/linux/timekeeper_internal.h
+@@ -97,6 +97,9 @@ struct tk_read_base {
+  * @ntp_err_mult:		Multiplication factor for scaled math conversion
+  * @skip_second_overflow:	Flag used to avoid updating NTP twice with same second
+  * @tai_offset:			The current UTC to TAI offset in seconds
++ * @tick_cycles:		The clocksource value the last tick read; never
++ *				earlier than tkr_mono.cycle_last
++ * @tick_jiffies:		The jiffy in which the last tick read it
+  *
+  * Note: For timespec(64) based interfaces wall_to_monotonic is what
+  * we need to add to xtime (or xtime corrected for sub jiffy times)
+@@ -180,6 +183,8 @@ struct timekeeper {
+ 	u32			ntp_err_mult;
+ 	u32			skip_second_overflow;
+ 	s32			tai_offset;
++	u64			tick_cycles;
++	unsigned long		tick_jiffies;
+ };
+ 
+ #ifdef CONFIG_GENERIC_TIME_VSYSCALL
+diff --git a/kernel/time/hrtimer.c b/kernel/time/hrtimer.c
+--- a/kernel/time/hrtimer.c
++++ b/kernel/time/hrtimer.c
+@@ -634,6 +634,29 @@ static inline ktime_t hrtimer_update_base(struct hrtimer_cpu_base *base)
+ 	return now;
+ }
+ 
++/*
++ * hrtimer_update_base() at the time of this tick's clock read, without
++ * reading the clock: see ktime_get_update_offsets_tick().  False when that
++ * read is not at hand; then nothing has changed.
++ */
++static inline bool hrtimer_update_base_tick(struct hrtimer_cpu_base *base,
++					    ktime_t *now)
++{
++	ktime_t *offs_real = &base->clock_base[HRTIMER_BASE_REALTIME].offset;
++	ktime_t *offs_boot = &base->clock_base[HRTIMER_BASE_BOOTTIME].offset;
++	ktime_t *offs_tai = &base->clock_base[HRTIMER_BASE_TAI].offset;
++
++	if (!ktime_get_update_offsets_tick(now, &base->clock_was_set_seq,
++					   offs_real, offs_boot, offs_tai))
++		return false;
++
++	base->clock_base[HRTIMER_BASE_REALTIME_SOFT].offset = *offs_real;
++	base->clock_base[HRTIMER_BASE_BOOTTIME_SOFT].offset = *offs_boot;
++	base->clock_base[HRTIMER_BASE_TAI_SOFT].offset = *offs_tai;
++
++	return true;
++}
++
+ /*
+  * Is the high resolution mode active ?
+  */
+@@ -766,6 +789,16 @@ static inline void hrtimer_switch_to_hres(void) { }
+ static bool hrtimer_lowres_skip __read_mostly = true;
+ core_param(hrtimer_lowres_skip, hrtimer_lowres_skip, bool, 0644);
+ 
++/*
++ * hrtimer_lowres_tick_clock=0 on the command line (or 0 written to
++ * /sys/module/kernel/parameters/hrtimer_lowres_tick_clock) makes the
++ * periodic tick's hrtimer_run_queues() read the clock again, and skip only
++ * when nothing is due within three ticks of the coarse time.  It has no
++ * effect while hrtimer_lowres_skip is 0.  See hrtimer_run_queues().
++ */
++static bool hrtimer_lowres_tick_clock __read_mostly = true;
++core_param(hrtimer_lowres_tick_clock, hrtimer_lowres_tick_clock, bool, 0644);
++
+ static void retrigger_next_event(void *arg)
+ {
+ 	struct hrtimer_cpu_base *base = this_cpu_ptr(&hrtimer_bases);
+@@ -1989,6 +2022,31 @@ retry:
+ }
+ #endif /* !CONFIG_HIGH_RES_TIMERS */
+ 
++/*
++ * Would __hrtimer_run_queues(cpu_base, now, ..., HRTIMER_ACTIVE_HARD) run a
++ * timer?  It runs the first timer of a base once its soft expiry has
++ * passed, while expires_next holds hard expiries.
++ */
++static bool hrtimer_lowres_soft_due(struct hrtimer_cpu_base *cpu_base,
++				    ktime_t now)
++{
++	unsigned int active = cpu_base->active_bases & HRTIMER_ACTIVE_HARD;
++	struct hrtimer_clock_base *base;
++
++	for_each_active_base(base, cpu_base, active) {
++		struct timerqueue_node *node = timerqueue_getnext(&base->active);
++		struct hrtimer *timer;
++
++		if (!node)
++			continue;
++		timer = container_of(node, struct hrtimer, node);
++		if (ktime_add(now, base->offset) >=
++		    hrtimer_get_softexpires_tv64(timer))
++			return true;
++	}
++	return false;
++}
++
+ /*
+  * Called from run_local_timers in hardirq context every jiffy
+  */
+@@ -2032,18 +2090,63 @@ void hrtimer_run_queues(void)
+ 	 * time plus three ticks, nothing is due, and the clock need not be
+ 	 * read: a timer due sooner than that is checked as before, so none
+ 	 * runs later than before.
++	 *
++	 * With hrtimer_lowres_tick_clock (the default) the coarse time
++	 * decides only the ticks with nothing due within 1.125 ticks of it.
++	 * For the others, this tick's update_wall_time() has just read the
++	 * clock, a few microseconds ago.  Take the time of that read as
++	 * now: it is never later than the current time, so no timer runs
++	 * early.  Skip the tick when no clock was set since the bases took
++	 * their offsets, expires_next and softirq_expires_next are both
++	 * later than now, and the first timer of no hard base has passed
++	 * its soft expiry (expires_next holds hard expiries, and
++	 * __hrtimer_run_queues() runs a timer once its soft one has
++	 * passed); otherwise run the queues at now.  Either way the clock
++	 * is not read again.
++	 *
++	 * The tick's read is less than one interval past the coarse time:
++	 * a tick, or about 1.1 ticks at most with adjtimex's ADJ_TICK, NTP
++	 * and adjtime() slewing.  So that margin skips no due timer, nor one
++	 * whose soft expiry has passed if its slack is less than the margin
++	 * less the read's phase in the interval (which is fixed at boot).
++	 * One with more slack may run a tick after its soft expiry, never
++	 * after the tick past its hard one.  A timer that comes due between
++	 * the clock read and this point runs a tick later, as if the tick
++	 * had come that much earlier.  Without a read of this jiffy
++	 * (update_wall_time() had less than an interval to accumulate) take
++	 * the slow way below.
+ 	 */
+-	if (hrtimer_lowres_skip &&
+-	    ktime_lowres_none_due(cpu_base->clock_was_set_seq,
+-				  min(cpu_base->expires_next,
+-				      cpu_base->softirq_expires_next),
+-				  3 * TICK_NSEC)) {
++	if (hrtimer_lowres_skip && hrtimer_lowres_tick_clock) {
++		ktime_t expires = min(cpu_base->expires_next,
++				      cpu_base->softirq_expires_next);
++		unsigned int cwsseq = cpu_base->clock_was_set_seq;
++
++		/* Most ticks: as cheaply as 0177, without the conversion */
++		if (ktime_lowres_none_due(cwsseq, expires,
++					  TICK_NSEC + TICK_NSEC / 8)) {
++			raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
++			return;
++		}
++		if (hrtimer_update_base_tick(cpu_base, &now)) {
++			if (cwsseq == cpu_base->clock_was_set_seq &&
++			    ktime_before(now, expires) &&
++			    !hrtimer_lowres_soft_due(cpu_base, now)) {
++				raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
++				return;
++			}
++			goto run;
++		}
++	} else if (hrtimer_lowres_skip &&
++		   ktime_lowres_none_due(cpu_base->clock_was_set_seq,
++					 min(cpu_base->expires_next,
++					     cpu_base->softirq_expires_next),
++					 3 * TICK_NSEC)) {
+ 		raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
+ 		return;
+ 	}
+ 
+ 	now = hrtimer_update_base(cpu_base);
+-
++run:
+ 	if (!ktime_before(now, cpu_base->softirq_expires_next)) {
+ 		cpu_base->softirq_expires_next = KTIME_MAX;
+ 		cpu_base->softirq_activated = 1;
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -322,6 +322,8 @@ static void tk_setup_internals(struct timekeeper *tk, struct clocksource *clock)
+ 	tk->tkr_raw.clock = clock;
+ 	tk->tkr_raw.mask = clock->mask;
+ 	tk->tkr_raw.cycle_last = tk->tkr_mono.cycle_last;
++	/* A read of the old clocksource means nothing to the new one */
++	tk->tick_cycles = tk->tkr_mono.cycle_last;
+ 
+ 	/* Do the ns -> cycle conversion first, using original mult */
+ 	tmp = NTP_INTERVAL_LENGTH;
+@@ -793,6 +795,8 @@ static void timekeeping_update_tick(struct tk_data *tkd)
+ 	rtk->ntp_error			= tk->ntp_error;
+ 	rtk->ntp_err_mult		= tk->ntp_err_mult;
+ 	rtk->skip_second_overflow	= tk->skip_second_overflow;
++	rtk->tick_cycles		= tk->tick_cycles;
++	rtk->tick_jiffies		= tk->tick_jiffies;
+ 
+ 	if (unlikely(tk_shadow_check)) {
+ 		static struct timekeeper ref;	/* under tkd->lock */
+@@ -882,6 +886,7 @@ static void timekeeping_forward_now(struct timekeeper *tk)
+ 				  tk->tkr_mono.clock->max_raw_delta);
+ 	tk->tkr_mono.cycle_last = cycle_now;
+ 	tk->tkr_raw.cycle_last  = cycle_now;
++	tk->tick_cycles = cycle_now;
+ 
+ 	while (delta > 0) {
+ 		u64 max = tk->tkr_mono.clock->max_cycles;
+@@ -2093,6 +2098,7 @@ void timekeeping_resume(void)
+ 	/* Re-base the last cycle value */
+ 	tks->tkr_mono.cycle_last = cycle_now;
+ 	tks->tkr_raw.cycle_last  = cycle_now;
++	tks->tick_cycles = cycle_now;
+ 
+ 	tks->ntp_error = 0;
+ 	timekeeping_suspended = 0;
+@@ -2452,13 +2458,14 @@ static bool __timekeeping_advance(struct tk_data *tkd, enum timekeeping_adv_mode
+ 	struct timekeeper *real_tk = &tkd->timekeeper;
+ 	unsigned int clock_set = 0;
+ 	int shift = 0, maxshift;
+-	u64 offset, orig_offset;
++	u64 cycles, offset, orig_offset;
+ 
+ 	/* Make sure we're fully resumed: */
+ 	if (unlikely(timekeeping_suspended))
+ 		return false;
+ 
+-	offset = clocksource_delta(tk_clock_read(&tk->tkr_mono),
++	cycles = tk_clock_read(&tk->tkr_mono);
++	offset = clocksource_delta(cycles,
+ 				   tk->tkr_mono.cycle_last, tk->tkr_mono.mask,
+ 				   tk->tkr_mono.clock->max_raw_delta);
+ 	orig_offset = offset;
+@@ -2466,6 +2473,15 @@ static bool __timekeeping_advance(struct tk_data *tkd, enum timekeeping_adv_mode
+ 	if (offset < real_tk->cycle_interval && mode == TK_ADV_TICK)
+ 		return false;
+ 
++	/*
++	 * Keep this read for the periodic tick's hrtimer_run_queues(), which
++	 * follows in the same jiffy: see ktime_get_update_offsets_tick().
++	 * The accumulation below leaves cycle_last at most this value.
++	 * clocksource_delta() returned 0 for a read behind cycle_last.
++	 */
++	tk->tick_cycles = offset ? cycles : tk->tkr_mono.cycle_last;
++	tk->tick_jiffies = jiffies;
++
+ 	/*
+ 	 * A periodic tick, or a NO_HZ tick that was not late, has exactly
+ 	 * one cycle_interval to accumulate.  The loop below would make one
+@@ -2744,6 +2760,80 @@ ktime_t ktime_get_update_offsets_now(unsigned int *cwsseq, ktime_t *offs_real,
+ 	return base;
+ }
+ 
++/**
++ * ktime_get_update_offsets_tick - hrtimer helper for the periodic tick
++ * @now:	where to put the monotonic time of the tick's clock read
++ * @cwsseq:	pointer to check and store the clock was set sequence number
++ * @offs_real:	pointer to storage for monotonic -> realtime offset
++ * @offs_boot:	pointer to storage for monotonic -> boottime offset
++ * @offs_tai:	pointer to storage for monotonic -> clock tai offset
++ *
++ * Like ktime_get_update_offsets_now(), but without reading the clock: @now
++ * is the time at which this jiffy's update_wall_time() read it.  That is
++ * earlier than the current time by the time the tick has run since, so a
++ * timer found due at @now is due, and none runs early.  The offsets, the
++ * clock_was_set_seq and the leap second adjustment are taken as
++ * ktime_get_update_offsets_now() takes them.
++ *
++ * Returns false, and changes nothing, when there is no read of the
++ * current jiffy (update_wall_time() found less than one interval to
++ * accumulate, or this CPU does not keep time) or the read is not at most
++ * one interval past cycle_last.  The caller then reads the clock.
++ */
++bool ktime_get_update_offsets_tick(ktime_t *now, unsigned int *cwsseq,
++				   ktime_t *offs_real, ktime_t *offs_boot,
++				   ktime_t *offs_tai)
++{
++	struct timekeeper *tk = &tk_core.timekeeper;
++	ktime_t base, real, boot, tai;
++	unsigned int seq, cws;
++	bool valid, leap;
++	u64 delta;
++
++	do {
++		seq = read_seqcount_begin(&tk_core.seq);
++
++		delta = (tk->tick_cycles - tk->tkr_mono.cycle_last) &
++			tk->tkr_mono.mask;
++		valid = tk->tick_jiffies == jiffies &&
++			delta < tk->cycle_interval;
++		/*
++		 * Less than one interval: a 32-bit delta, and one 32 x 32 bit
++		 * multiply where timekeeping_cycles_to_ns() has a 64 x 32 one.
++		 */
++		base = ktime_add_ns(tk->tkr_mono.base,
++				    ((u64)(u32)delta * tk->tkr_mono.mult +
++				     tk->tkr_mono.xtime_nsec) >> tk->tkr_mono.shift);
++
++		cws = tk->clock_was_set_seq;
++		if (cws != *cwsseq) {
++			real = tk->offs_real;
++			boot = tk->offs_boot;
++			tai = tk->offs_tai;
++		} else {
++			real = *offs_real;
++		}
++		/* Handle leapsecond insertion adjustments */
++		leap = base >= tk->next_leap_ktime;
++		if (unlikely(leap))
++			real = ktime_sub(tk->offs_real, ktime_set(1, 0));
++	} while (read_seqcount_retry(&tk_core.seq, seq));
++
++	if (!valid)
++		return false;
++
++	if (cws != *cwsseq) {
++		*cwsseq = cws;
++		*offs_real = real;
++		*offs_boot = boot;
++		*offs_tai = tai;
++	} else if (unlikely(leap)) {
++		*offs_real = real;
++	}
++	*now = base;
++	return true;
++}
++
+ /**
+  * ktime_lowres_none_due - may the periodic hrtimer run skip this tick?
+  * @cwsseq:	the clock_was_set_seq the hrtimer bases last took offsets for
+diff --git a/kernel/time/timekeeping.h b/kernel/time/timekeeping.h
+--- a/kernel/time/timekeeping.h
++++ b/kernel/time/timekeeping.h
+@@ -9,6 +9,11 @@ extern ktime_t ktime_get_update_offsets_now(unsigned int *cwsseq,
+ 					    ktime_t *offs_boot,
+ 					    ktime_t *offs_tai);
+ 
++extern bool ktime_get_update_offsets_tick(ktime_t *now, unsigned int *cwsseq,
++					  ktime_t *offs_real,
++					  ktime_t *offs_boot,
++					  ktime_t *offs_tai);
++
+ extern bool ktime_lowres_none_due(unsigned int cwsseq, ktime_t expires,
+ 				  u64 margin_ns);
+ 

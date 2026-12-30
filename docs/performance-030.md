@@ -454,6 +454,7 @@ m68k:68030`), and they run in every macbox test above.
 | `M68K_HZ=100 scripts/build.sh` (build) | 60 (portable), 100 (quadra) | the kernel's tick rate; see "A 60 Hz kernel tick" below |
 | `timekeeping_shadow_full=1` (kernel) | off | every tick copies the whole shadow timekeeper again, as before patch 0176 (also at run time); see "The lean tick" below |
 | `hrtimer_lowres_skip=0` (kernel) | on | every tick reads the clock and walks the hrtimer queues again, as before patch 0177 (also at run time) |
+| `hrtimer_lowres_tick_clock=0` (kernel) | on | the tick's hrtimer run reads the clock again and skips only with nothing due within three ticks, as with 0177 before patch 0240 (also at run time); see "The hrtimer run at the tick's clock read" below |
 | `cgroup_cputime=on` (kernel) | off (portable), on (quadra) | cgroup base CPU time accounting again, as before patch 0178 ([sched-overhead.md](sched-overhead.md)) |
 | `fair_server=on` (kernel) | lazy | the fair server starts with the first fair task again, as before patch 0179 ([sched-overhead.md](sched-overhead.md)) |
 | `tcp_orphan_timer=on` (kernel) | off | the 100 ms TCP orphan count timer again, as before patch 0180 |
@@ -1385,6 +1386,100 @@ Not tested: adjtimex (BusyBox's applet crashes in this image, so the
 frequency-adjust path of 0176 ran only in its full-copy branch by code
 reading), the TCP orphan path (the test made no orphan), a real Mac.
 Results: `out/030-round5/tick/`.
+
+## The hrtimer run at the tick's clock read (patch 0240)
+
+A timed wake costs the Quadra 610 about 1.19 ms, about 29k cycles. By the
+QEMU counts and a cache model, most of that is the I-cache refill of an
+18 KB path (`out/wake-path/`). With 0177 a thread that sleeps 20 ms in
+`poll()` still makes three full hrtimer runs. 0177 skips only when nothing
+is due within three ticks of the coarse time, and each run reads the VIA
+again although the same tick's `update_wall_time()` read it a few
+microseconds before.
+
+0240 keeps that read in the timekeeper (`tick_cycles`, `tick_jiffies`).
+Ticks with nothing due within 1.125 ticks of the coarse time are still
+decided by 0177's check. The read is less than one interval past the
+coarse time: a tick, about 1.1 at most with `ADJ_TICK`. For the one or two
+ticks before an expiry, `ktime_get_update_offsets_tick()` turns the read
+into the time. The tick is skipped when every hard expiry is later than
+that time and no base's first timer has passed its soft expiry. Otherwise
+the queues run at that time, with no second read.
+
+No timer runs early: the read is never later than now, and 0002 keeps the
+VIA clock from going back. A clock set, a clocksource change and resume
+move `tick_cycles` on with `cycle_last`. A read from another jiffy is
+refused, and then the tick reads the clock as with 0177.
+
+What is left of the difference from 0177 is the time between the tick's
+read and its hrtimer run (the rest of the timekeeping update and the
+process accounting). A timer that comes due in that window runs a tick
+later. A thread that re-arms for a whole number of ticks right after its
+wake can sit in that window on every round. The 60 Hz QEMU run below shows
+this for nanosleep. A timer with a slack of more than about a tick can also
+run a tick after its soft expiry, never after the tick past its hard one.
+
+QEMU q800, `-icount shift=6`, the same quadra kernel booted with
+`hrtimer_lowres_tick_clock` 1 and 0, wakepath plugin and `wakecnt -n 400
+-t 20 -r 3`, thread waker, per wake over the background (counts, not
+timings of a 68040):
+
+| | 0177 (`tick_clock=0`) | 0240 | difference |
+|---|---:|---:|---:|
+| kernel instructions | 5,074 | 4,579 | -495 |
+| kernel I-line misses (model) | 1,122 | 1,053 | -69 |
+| kernel D-line misses (model) | 319 | 311 | -9 |
+| I/O accesses (VIA1, in `mac_read_clk`) | 10.07 | 3.91 | -6.2 |
+| `ktime_get_update_offsets_now` from `hrtimer_run_queues` | 3.0 | 0 | |
+| `ktime_get_update_offsets_tick` from `hrtimer_run_queues` | 0 | 2.07 | |
+| background, kernel instructions per million guest instructions | 15,809 | 15,821 | noise (about ±100) |
+
+With the wake-path model's costs (CPI 1.5, 13 cycles a line fill, 6 a
+writeback, 40 a VIA access) that is about 2.0k cycles a wake, about 80 µs
+of the 1.19 ms. The proc waker gives 5,292 and 4,788.
+
+Two earlier versions were counted the same way:
+
+- **Every tick converted the read.** It saved 825 instructions a wake but
+  cost about 95 a tick.
+- **The cheap check took a margin of one interval and compared hard
+  expiries only.** It saved 605 instructions and 123 I-line misses a wake,
+  about 3.2k cycles. But a timer then ran at the first tick after its hard
+  expiry, not its soft one. In a 60 Hz loop of whole-tick sleeps that
+  moved every wake a tick later.
+
+Sleeps of 5 ms to 0.5 s were run with nanosleep, `poll()` and absolute
+`clock_nanosleep(CLOCK_MONOTONIC)`, switched between 1 and 0 at run time,
+under `timekeeping_shadow_check=1`, four rounds of three, with
+`-icount shift=6,sleep=off` so that virtual time does not follow the host:
+
+- **Early wakes and warnings:** no sleep woke early on either kernel, and
+  `dmesg` had no warning.
+- **Quadra kernel (100 Hz):** the two sides agree, apart from a few
+  single sleeps that moved by up to 1 ms either way. The 5 ms nanosleep,
+  whose phase varies, averaged 14.6 ms (on) and 15.9 ms (off).
+- **Portable kernel (60 Hz, 68030 build, on the q800):**
+  - The sleeps that are a whole number of ticks (50 to 500 ms) land on
+    either side of a tick on both settings. `poll()` and the absolute
+    sleeps average 1.1 ms (on) and 2.1 ms (off) late.
+  - nanosleep, which gets one more jiffy from `CONFIG_TIME_LOW_RES`,
+    averages 29.1 ms (on) and 25.7 ms (off) late. That is the
+    read-to-run window above.
+- **Clock sets:**
+  - A set of +1 h woke a `CLOCK_REALTIME` sleeper due at the set one tick
+    later.
+  - A sleeper due 1 s after the set was not early.
+  - A set of -1 h did not wake a sleeper that it had moved an hour away.
+  - A sleeper armed after that set woke 1.5 s plus at most a tick later.
+
+Results: `out/wake-path/patches/0240/` and `0240-030/` (`v1` to `v4` are
+the earlier versions).
+
+Not tested: a real Mac; adjtimex, leap seconds, suspend and a clocksource
+change, which were only read in the code; a NO_HZ or SMP kernel. The
+Quadra A/B is `wake-probe -l reg -m thread -t 20` with
+`hrtimer_lowres_tick_clock` toggled between rounds. The model expects
+about 80 µs less a wake.
 
 ## personality_test on a real 68030 (IIcx, patch 0235)
 
