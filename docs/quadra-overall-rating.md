@@ -103,3 +103,82 @@ Snapshot SSH commands have a 45-second bound; an unsuccessful snapshot
 leaves the attempt incomplete with its error in the JSON record. The
 pre-Return snapshot is deliberately later than the CPU-only harness's
 default snapshot. Compare runs using the same full-rating protocol.
+
+## December 31: fresh guest and HFS diagnosis
+
+The monitor-connected reboot returned to the same `q90ce2bd2` build, but
+Mac OS again supplied a 32 by 32 screen at `0x76b0`. Linux rejected that
+address inside its kernel image, `/proc/fb` was empty, and `/dev/fb0` was
+absent. The physical display was not restored. After the controller Mac's
+software update, the Quadra reconnected with that same boot and MacBox
+PID 253, a 6 MB guest using `box501-db0707dead1abfd6` and its persistent
+`system.delta`. No new kernel or MacBox binary was deployed for these tests.
+
+A Disk-and-Math diagnostic selected the inspected **Copland System root**
+and completed both tests: Disk 3.237 and Math 14.052, one iteration each.
+CPU and Graphics were unchecked, so this is not a full rating.
+
+`HFSProbe` then ran in that same process and overlay. It reported volume
+reference -1, driver reference -63, filesystem ID 0, attributes `0040`,
+and 59,278 free allocation blocks of 3,584 bytes. Speedometer's temporary
+file was absent (`GetFInfo` returned -43). For the probe's separate owned
+file, Create, Open, contiguous allocation, Close and Delete all returned
+zero. The 1 MiB allocation rounded to 1,050,112 bytes. Fallback allocation
+was not needed. The visible probe window was clipped in the integrated
+desktop. An early low-memory mailbox read did not contain its magic;
+its complete report was later recovered through a read-only search of the
+same guest's memory. The initial read may have preceded application startup;
+no mailbox context-switching defect was established.
+
+The next fresh full warm-up completed all four tests, with one iteration
+per component and a new overall rating:
+
+| Condition | CPU | Graphics | Disk | Math | Overall |
+|---|---:|---:|---:|---:|---:|
+| Headless HFS full warm-up | 0.799 | 0.916 | 3.576 | 13.909 | 1.122 |
+
+The same process/start time and 14.4 seconds of new user CPU time were
+recorded around this warm-up. Across 302.395 seconds, guest Ticks advanced
+at 60.1564/s and heartbeat at 60.1498/s. Monotonic and realtime elapsed
+values agreed exactly to the logged millisecond; the correct MacBox
+Microseconds trap received 32 calls. A separate isolated host-clock check
+measured 120.350 seconds against a client latency bracket of
+120.0021–121.1154 seconds, a target/client ratio of 0.99368–1.00290.
+
+These observations exclude a permanent inability to allocate the HFS test
+file in this guest. They do not identify the earlier failure's cause:
+there was a clean guest exit and reboot before this successful diagnostic,
+and the earlier failing file-operation state was not captured. The result
+is a single headless warm-up, not a five-run series or a matched native
+physical-display comparison.
+
+The first following counted attempt failed again: CPU 0.802, Graphics
+0.899 and Math 14.015 each completed one iteration, but Disk recorded
+0 with zero iterations. The displayed overall 1.122 was retained from
+the warm-up. The driver rejected it and stopped the series; there were
+no valid counted runs at that point.
+
+A probe launched immediately afterward in the same guest again found no
+existing benchmark temporary file and succeeded at all its owned-file
+operations. The absence of that file does not distinguish an early
+setup failure from cleanup after a later error. Read-only inspection
+while Speedometer's own modal dialog was active confirmed its saved
+Standard File reply: accepted, volume -1, and the expected 13-byte
+filename. The known constant filename separately validated the A5-relative
+address interpretation. Sampling CurrentA5 while another application is
+active is insufficient; an earlier idle-context read returned unrelated
+zero-filled data and was discarded.
+
+Inspection of the application's `RunTests` code found an earlier possible
+skip: it allocates a 64 KiB handle before the CPU and Graphics stages;
+Disk is skipped if that handle register is null. A read-only heap capture
+after the failure walked coherently through 496 blocks to the zone limit.
+Its free-block sum matched the zone's 935,168-byte free count, and its
+largest free block was 927,216 bytes. There was no allocated block with a
+64 KiB payload. This does not establish that the earlier allocation
+failed: the snapshot was later, and the handle can also be disposed
+normally. No out-of-memory or register-clobber cause has been proved.
+The requested-iteration words were all one when subsequently inspected
+in the reopened dialog; the original pre-run screenshot also showed one
+for every field. Exact allocation and File Manager return values during
+a failing attempt remain the needed discriminator.
